@@ -1,3 +1,4 @@
+import { executionOptions, validateExecutionSettings, allowedThinking } from '../execution-options.mjs';
 import { proposedTask, validateNewTask } from '../intake.mjs';
 import { validCheckoutDiagnostic } from '../checkout-diagnostic.mjs';
 import { executionFailureCategories } from '../execution-failure.mjs';
@@ -38,7 +39,12 @@ const specFields = ['title', 'objective', 'classification', 'prerequisites', 're
 const canEditSpec = lifecycle => futureSpecStates.has(lifecycle.state) || claimStates.has(lifecycle.state) ||
   ['proposed', 'blocked', 'paused'].includes(lifecycle.state);
 const editableSpec = task => Object.fromEntries(specFields.filter(key => Object.hasOwn(task, key)).map(key => [key, task[key]]));
-const canConfigureExecution = lifecycle => lifecycle.executor === 'codex' &&
+const executors = ['codex','codex_cloud'];
+const cloudTaskIdPattern = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+const cloudWorkerPrefix = 'cloud:';
+const isCloudPulse = state => state.startsWith(cloudWorkerPrefix);
+const pulseState = state => isCloudPulse(state) ? state.slice(cloudWorkerPrefix.length) : state;
+const canConfigureExecution = lifecycle => executors.includes(lifecycle.executor) &&
   (claimStates.has(lifecycle.state) || lifecycle.state === 'paused');
 const failure = (status, error) => ({ status, body: { error } });
 const success = (body, status = 200) => ({ status, body });
@@ -93,6 +99,10 @@ function waitState(task,lifecycle,rows,now,checks) {
   const blockers=(checks??prerequisiteStatus(task,lifecycle,rows))
     .filter(check=>check.status!=='satisfied').map(({type,id,state})=>({type,id,state}));
   return {state:blockers.length?'blocked':lifecycle.start_at>now?'scheduled':'ready',blockers};
+}
+
+export function storedTaskPrerequisites(row, rows) {
+  return prerequisiteStatus(record(row), details(row), rows);
 }
 
 export function storedTaskDispatch(row, rows, now) {
@@ -187,6 +197,14 @@ function reviewedEvidence(task, evidence, revision) {
 }
 
 function executionSettings(lifecycle,action,now) {
+  const model=Object.hasOwn(action,'execution_model')?action.execution_model:lifecycle.execution_model;
+  const thinking=Object.hasOwn(action,'execution_thinking')?action.execution_thinking:lifecycle.execution_thinking;
+  if (model!==undefined && model!==null && typeof model!=='string') throw Error('Invalid Model');
+  if (thinking!==undefined && thinking!==null && typeof thinking!=='string') throw Error('Invalid Thinking level');
+  validateExecutionSettings(action.type==='admit'?action.executor:lifecycle.executor,model,thinking);
+  if ((lifecycle.resume_attempt_id||lifecycle.attempts.at(-1)?.state==='paused') && ((model??undefined)!==lifecycle.execution_model || (thinking??undefined)!==lifecycle.execution_thinking))
+    throw Error('A resumed conversation retains its original Model and Thinking');
+
   const start=action.start_at===undefined ? lifecycle.start_at??now
     : action.start_at===null ? now
     : typeof action.start_at==='string' && scheduledDate.test(action.start_at) ? Date.parse(action.start_at) : NaN;
@@ -197,12 +215,18 @@ function executionSettings(lifecycle,action,now) {
     throw Error('Maximum attempt duration must be a whole number from 1 to 30 minutes');
   }
   if (typeof cancel!=='boolean') throw Error('Invalid dependency cancellation policy');
-  return {start_at:start,max_attempt_minutes:minutes,cancel_with_dependency:cancel};
+  return {start_at:start,max_attempt_minutes:minutes,cancel_with_dependency:cancel,execution_model:model??undefined,execution_thinking:thinking??undefined};
 }
 
 function commandChange(task, lifecycle, { action, now, rows, access, nextVersion, priority, operationId }) {
   const type = action?.type;
   const current = lifecycle.state;
+  if (lifecycle.executor==='codex_cloud') {
+    if(current==='running' && ['pause','cancel'].includes(type))
+      return failure(409,'Control the active run in Codex Cloud; ECC cannot stop the provider task');
+    if(['addendum','accept','recover_candidate','continue_candidate'].includes(type))
+      return failure(409,'Cloud reviews cannot be accepted or resumed as native candidates');
+  }
   if (type === 'associate') {
     const { kind, uri, revision } = action.reference ?? {};
     const links = lifecycle.links ?? [];
@@ -263,7 +287,7 @@ function commandChange(task, lifecycle, { action, now, rows, access, nextVersion
     return { lifecycle: { ...lifecycle, addenda: [...addenda, addendum] }, addendum };
   }
   if (type === 'admit' && ['proposed', 'blocked'].includes(current) && !lifecycle.executor) {
-    if (action.executor !== 'codex') return failure(400, 'Unsupported executor');
+    if (!executors.includes(action.executor)) return failure(400, 'Unsupported executor');
     const prereqs=action.prerequisites??[];
     if (!Array.isArray(prereqs) || prereqs.length>100 ||
         !prereqs.every(item=>task.prerequisites.capabilities.includes(item))) {
@@ -276,7 +300,7 @@ function commandChange(task, lifecycle, { action, now, rows, access, nextVersion
     } catch (error) { return failure(400,error.message); }
   }
   if (type==='configure_execution' && canConfigureExecution(lifecycle)) {
-    if (!['start_at','max_attempt_minutes','cancel_with_dependency'].some(key=>Object.hasOwn(action,key))) {
+    if (!['start_at','max_attempt_minutes','cancel_with_dependency','execution_model','execution_thinking'].some(key=>Object.hasOwn(action,key))) {
       return failure(400,'Choose an execution setting to update');
     }
     try { return {lifecycle:{...lifecycle,...executionSettings(lifecycle,action,now)}}; }
@@ -470,7 +494,29 @@ function workerChange(lifecycle, body, now) {
     return failure(409, 'Attempt lease is stale or invalid');
   }
   const report = body.report;
+  const cloud=active.executor==='codex_cloud';
+  if (report?.cloud_task_id!==undefined) {
+    if (!cloud || typeof report.cloud_task_id!=='string' || !cloudTaskIdPattern.test(report.cloud_task_id) ||
+      (active.cloud_task_id && active.cloud_task_id!==report.cloud_task_id)) return failure(400,'Invalid or changed Cloud task ID');
+    active.cloud_task_id=report.cloud_task_id;
+  }
+  if (cloud && (report?.session_id!==undefined || report?.execution_identity!==undefined ||
+      report?.branch!==undefined || report?.revision!==undefined || report?.candidate_revision!==undefined ||
+      addendumReports.has(report?.type) || report?.result==='candidate')) {
+    return failure(400,'Cloud review cannot masquerade as a native candidate or session');
+  }
+  if (report?.type==='finished' && report.result==='cloud_review') {
+    if (!cloud || !active.cloud_task_id || lifecycle.state!=='running' ||
+        typeof report.cloud_summary_sha256!=='string' || !/^[a-f0-9]{64}$/.test(report.cloud_summary_sha256) ||
+        !Number.isSafeInteger(report.cloud_summary_bytes) || report.cloud_summary_bytes<0 ||
+        report.cloud_summary_bytes>2_000_000) return failure(400,'Invalid Cloud review receipt');
+    active.cloud_review={summary_sha256:report.cloud_summary_sha256,summary_bytes:report.cloud_summary_bytes,base_verified:false};
+    active.state='verifying';
+    active.finished_at=timestamp(now);
+    return {lifecycle:{...lifecycle,state:'verifying'},addenda:deferAddenda(lifecycle,active)};
+  }
   if (addendumReports.has(report?.type)) return workerAddenda(lifecycle, active, body, now);
+  if (cloud && report?.type==='finished') return failure(400,'Cloud completion requires a review receipt');
   if (!report || !['heartbeat', 'finished', 'failed', 'stopped'].includes(report.type)) return failure(400, 'Invalid attempt report');
   if (report.session_id !== undefined && (typeof report.session_id !== 'string' ||
       !sessionPattern.test(report.session_id) || (active.session_id && active.session_id !== report.session_id) ||
@@ -479,13 +525,16 @@ function workerChange(lifecycle, body, now) {
   }
   if (report.session_id) active.session_id = report.session_id;
   if (report.execution_identity!==undefined) {
-    const {provider,model,source}=report.execution_identity??{};
+    const {provider,model,source,thinking}=report.execution_identity??{};
     const token=value=>typeof value==='string'&&/^[a-zA-Z0-9_.:-]{1,100}$/.test(value);
     if (!active.session_id||!token(provider)||!token(model)||source!=='codex_app_server_thread_start'||
-        (active.execution_identity&&(active.execution_identity.provider!==provider||active.execution_identity.model!==model))) {
+        ((active.execution_model&&active.execution_model!==model)||(active.execution_thinking&&active.execution_thinking!==thinking))||
+        (thinking!==undefined && !allowedThinking.includes(thinking) && !['minimal','none'].includes(thinking))||
+        (active.execution_identity&&(active.execution_identity.provider!==provider||active.execution_identity.model!==model ||
+          (active.execution_identity.thinking!==undefined && active.execution_identity.thinking!==thinking)))) {
       return failure(400,'Invalid or changed executor model identity');
     }
-    active.execution_identity={provider,model,source};
+    active.execution_identity={provider,model,source,...(thinking!==undefined?{thinking}:{})};
   }
   if (report.branch !== undefined && (typeof report.branch !== 'string' || report.branch.length > 200 ||
       !/^[\w/.-]+$/.test(report.branch) || (active.branch && active.branch !== report.branch))) {
@@ -559,13 +608,15 @@ async function recoverWorkerCandidate(lifecycle, body, now) {
   return { lifecycle:{...lifecycle,state:'verifying',recovered_candidate:true}, previousFailure, previousFailureKind };
 }
 
-export async function readTaskRows({ db, owner, namespace, now = Date.now(), reconcileExpired = true }) {
+export async function readTaskRows({ db, owner, namespace, now = Date.now(), reconcileExpired = true, taskIds }) {
   const query = (sql, ...args) => db.prepare(sql).bind(...args);
-  const result = await query('SELECT * FROM proposals WHERE owner_id = ? AND namespace = ? ORDER BY created_at DESC, task_id DESC',
-    owner, namespace).all();
+  const constraint = taskIds ? ' AND task_id IN (SELECT value FROM json_each(?))' : '';
+  const scope = taskIds ? [owner, namespace, JSON.stringify(taskIds)] : [owner, namespace];
+  const result = await query('SELECT * FROM proposals WHERE owner_id = ? AND namespace = ?' + constraint +
+    ' ORDER BY created_at DESC, task_id DESC', ...scope).all();
   if (result.results.some(row => record(row).prerequisites?.merged_task_ids?.length)) {
     const verified = await query(`SELECT task_id, task_attempt_id, COALESCE(json_extract(record, '$.task.head_sha'), head_sha) AS head_sha FROM integration_runs
-      WHERE owner_id = ? AND namespace = ? AND task_id IS NOT NULL AND state IN ('merged', 'deployed')`, owner, namespace).all();
+      WHERE owner_id = ? AND namespace = ? AND task_id IS NOT NULL AND state IN ('merged', 'deployed')` + constraint, ...scope).all();
     const revisions = new Map();
     for (const { task_id, task_attempt_id, head_sha } of verified.results) {
       if (!revisions.has(task_id)) revisions.set(task_id, []);
@@ -629,8 +680,9 @@ const workerOperations = new Set(['claim', 'report', 'worker_pulse', 'recover_wo
 const workerStates = new Set(['available', 'busy', 'claim_rejected', 'task_connection_unavailable',
   'storage_guard_timeout', 'storage_reserve_denied', 'storage_guard_unavailable']);
 const workerFreshnessMs = 60_000;
+export const workerLivenessMaxAgeMs = 86_400_000;
 
-export async function taskOperation({ db, owner, namespace, body, access, validate, revision, repository, projectId, projectAware = false, now = Date.now() }) {
+export async function taskOperation({ db, owner, namespace, body, access, validate, revision, repository, projectId, projectAware = false, cloudEnabled = false, selectorsEnabled = false, now = Date.now() }) {
   if (!body || !['list', 'get', 'register', 'command', ...workerOperations].includes(body.op)) return failure(400, 'Invalid Task operation');
   if (projectAware && [body.repository, body.fields?.repository, body.action?.fields?.repository].some(value => value !== undefined && value !== repository)) {
     return failure(400, 'Repository differs from the configured application');
@@ -641,6 +693,15 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
   if (!['list', 'get', 'worker_pulse'].includes(body.op) && !operationId.test(body.operation_id)) return failure(400, 'Operation UUID required');
   if (['get', 'command', 'report','recover_worker_candidate'].includes(body.op) && !taskId(body.task_id)) return failure(400, 'Invalid Task ID');
 
+  if (body.op==='command' && ['execution_model','execution_thinking'].some(key=>Object.hasOwn(body.action??{},key)) &&
+      (!selectorsEnabled || !['admit','configure_execution'].includes(body.action?.type)))
+    return failure(409,'Model and Thinking selection is not available for this operation');
+  const executor=body.executor ?? 'codex';
+  if (['claim','worker_pulse'].includes(body.op) && !executors.includes(executor)) return failure(400,'Unsupported executor');
+  if ((!cloudEnabled && executor==='codex_cloud' && ['claim','worker_pulse'].includes(body.op)) ||
+      (!cloudEnabled && body.op==='command' && body.action?.type==='admit' && body.action.executor==='codex_cloud')) {
+    return failure(409,'Cloud Codex is not configured for this application');
+  }
   const query = (sql, ...args) => db.prepare(sql).bind(...args);
   if (body.op === 'worker_pulse') {
     if (!operationId.test(body.worker_id) || !workerStates.has(body.worker_state) || !validWorkerScope(body.task_ids) ||
@@ -648,7 +709,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
       return failure(400, 'Invalid worker observation');
     }
     await query('DELETE FROM task_worker_liveness WHERE owner_id = ? AND namespace = ? AND seen_at < ?',
-      owner, namespace, now - 86_400_000).run();
+      owner, namespace, now - workerLivenessMaxAgeMs).run();
     await query(`
       INSERT INTO task_worker_liveness (owner_id, namespace, worker_id, seen_at, state, task_scope, conversation_continuation,
         last_error, last_error_at)
@@ -658,7 +719,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
         last_error = COALESCE(excluded.last_error, task_worker_liveness.last_error),
         last_error_at = COALESCE(excluded.last_error_at, task_worker_liveness.last_error_at)
       WHERE excluded.seen_at >= task_worker_liveness.seen_at
-    `, owner, namespace, body.worker_id, now, body.worker_state,
+    `, owner, namespace, body.worker_id, now, executor==='codex_cloud' ? cloudWorkerPrefix+body.worker_state : body.worker_state,
       body.task_ids ? JSON.stringify(body.task_ids) : null, body.conversation_continuation === undefined ? null : Number(body.conversation_continuation),
       ...(['available', 'busy'].includes(body.worker_state) ? [null, null] : [body.worker_state, now])).run();
     return success({ seen_at: timestamp(now) });
@@ -678,19 +739,42 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
   const slotsInUse = () => [...rows.values()].filter(row => details(row).attempts.at(-1)?.state === 'running').length;
   const observeDispatch = async row => {
     const { results } = await query(`
-      SELECT seen_at, state, task_scope, conversation_continuation, last_error, last_error_at FROM task_worker_liveness
+      SELECT worker_id, seen_at, state, task_scope, conversation_continuation, last_error, last_error_at FROM task_worker_liveness
       WHERE owner_id = ? AND namespace = ? ORDER BY seen_at DESC LIMIT 20
     `, owner, namespace).all();
-    const matching = row ? results.filter(worker => (!worker.task_scope || JSON.parse(worker.task_scope).includes(row.task_id)) &&
-      (!needsContinuation(details(row)) || worker.conversation_continuation === 1)) : results;
+    const eligible = results.filter(worker => row
+      ? isCloudPulse(worker.state) === (details(row).executor === 'codex_cloud')
+      : !isCloudPulse(worker.state));
+    const matching = row ? eligible.filter(worker => (!worker.task_scope || JSON.parse(worker.task_scope).includes(row.task_id)) &&
+      (!needsContinuation(details(row)) || worker.conversation_continuation === 1)) : eligible;
     const slots = slotsInUse();
+    const assignments = new Map();
+    if (!row) for (const taskRow of rows.values()) {
+      const attempt = details(taskRow).attempts.at(-1);
+      if (attempt?.state !== 'running') continue;
+      const key = attempt.worker_id ?? null;
+      if (!assignments.has(key)) assignments.set(key, []);
+      assignments.get(key).push(taskRow.task_id);
+    }
+    const workers = row ? [] : results.map(worker => ({
+      id: worker.worker_id, seen_at: timestamp(worker.seen_at), state: pulseState(worker.state),
+      fresh: now - worker.seen_at < workerFreshnessMs, task_ids: assignments.get(worker.worker_id) ?? [],
+    }));
+    const observed = new Set(workers.map(worker => worker.id));
+    for (const [id, task_ids] of assignments) if (!observed.has(id)) {
+      workers.push({ id, fresh: false, task_ids });
+    }
     const lastError = matching.filter(worker => worker.last_error_at != null)
       .sort((a, b) => b.last_error_at - a.last_error_at)[0];
     return {
       last_seen_at: matching.length ? timestamp(matching[0].seen_at) : null,
-      states: matching.filter(worker => now - worker.seen_at < workerFreshnessMs).map(worker => worker.state),
+      states: matching.filter(worker => now - worker.seen_at < workerFreshnessMs).map(worker => pulseState(worker.state)),
+      ...(cloudEnabled ? { cloud_available: results.some(worker => isCloudPulse(worker.state) &&
+        pulseState(worker.state) === 'available' && now - worker.seen_at < workerFreshnessMs) } : {}),
       active_slots: slots,
       total_slots: taskExecutionCapacity,
+      ...(!row ? { workers, active_workers: assignments.size - Number(assignments.has(null)),
+        unassigned_slots: assignments.get(null)?.length ?? 0 } : {}),
       ...(lastError ? { last_error: { state: lastError.last_error, at: timestamp(lastError.last_error_at) } } : {}),
       ...(row && results.some(worker => now - worker.seen_at < workerFreshnessMs) &&
         !matching.some(worker => now - worker.seen_at < workerFreshnessMs) ? { no_matching_worker: true } : {}),
@@ -721,10 +805,10 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
     const tasks = [...rows.values()].map(summary);
     return success({ tasks: tasks.filter(item => body.state === undefined
       ? body.include_archived === true || item.lifecycle.state !== 'archived' : item.lifecycle.state === body.state),
-    ...(access === 'owner' ? { worker_dispatch: await observeDispatch() } : {}) });
+    ...(access === 'owner' ? { worker_dispatch: await observeDispatch(), execution_targets:cloudEnabled ? executors : ['codex'], execution_options:selectorsEnabled ? executionOptions : undefined } : {}) });
   }
   if (body.op === 'get') return currentRow ? success({
-    ...await view(currentRow), ...(access === 'owner' ? { worker_dispatch: await observeDispatch(currentRow) } : {}),
+    ...await view(currentRow), ...(access === 'owner' ? { worker_dispatch: await observeDispatch(currentRow), execution_targets:cloudEnabled ? executors : ['codex'], execution_options:selectorsEnabled ? executionOptions : undefined } : {}),
   }) : failure(404, 'Task not found');
 
   if (body.op === 'claim' && body.worker_id !== undefined && !operationId.test(body.worker_id)) return failure(400, 'Invalid worker identity');
@@ -828,7 +912,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
   if (body.op === 'claim') {
     const running = slotsInUse();
 
-    const admitted = [...rows.values()].filter(row => row.engine && details(row).executor === 'codex' &&
+    const admitted = [...rows.values()].filter(row => row.engine && details(row).executor === executor &&
       claimStates.has(details(row).state));
     for (const row of admitted) {
       const lifecycle = details(row);
@@ -843,7 +927,9 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
     const candidate = admitted.filter(row => !body.task_ids || body.task_ids.includes(row.task_id)).map(row => rows.get(row.task_id))
       .filter(row => {
         const lifecycle=details(row);
-        return !blockedTasks.has(row.task_id)&&(!needsContinuation(lifecycle)||body.conversation_continuation===true)&&
+        return !blockedTasks.has(row.task_id)&&
+          (!(lifecycle.execution_model||lifecycle.execution_thinking)||body.execution_selectors===true)&&
+          (!needsContinuation(lifecycle)||body.conversation_continuation===true)&&
           waitState(record(row),lifecycle,rows,now).state==='ready';
       })
       .sort((a, b) => priorities.indexOf(b.priority) - priorities.indexOf(a.priority) ||
@@ -859,6 +945,8 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
       id: 'attempt_' + crypto.randomUUID(), attempt_number: lifecycle.attempts.length + 1, executor: lifecycle.executor,
       revision: lifecycle.followup_revision ?? task.revision, state: 'running', started_at: timestamp(now), lease: crypto.randomUUID(),
       lease_until: Math.min(now + leaseMs, deadline), deadline, spec_version: lifecycle.spec_version ?? 1,
+      ...(lifecycle.execution_model ? {execution_model:lifecycle.execution_model} : {}),
+      ...(lifecycle.execution_thinking ? {execution_thinking:lifecycle.execution_thinking} : {}),
       ...(body.live_addenda === true ? { live_addenda: true } : {}),
       ...(body.worker_id ? { worker_id: body.worker_id } : {}),
       ...(body.recovery_commitment ? {recovery_commitment:body.recovery_commitment} : {}),
@@ -901,6 +989,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
   if (body.op === 'command' && body.expected_version !== currentRow.version) return conflict();
   const task = record(currentRow);
   const lifecycle = details(currentRow);
+  if(body.op==='recover_worker_candidate' && lifecycle.executor==='codex_cloud') return failure(409,'Cloud reviews cannot be recovered as native candidates');
   const change = body.op === 'command'
     ? commandChange(task, lifecycle, { action: body.action, now, rows, access, nextVersion: currentRow.version + 1,
       priority: currentRow.priority, operationId: body.operation_id })

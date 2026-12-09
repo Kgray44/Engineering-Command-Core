@@ -52,20 +52,20 @@ export function executionActions({ lifecycle, attempts = [] }, { publishedIntake
   const attemptsThisCycle = lifecycle.cycle_attempts ?? attempts.length;
   if (publishedIntake) return ['proposed', 'blocked'].includes(state) ? ['admit'] : [];
   const result = [];
-  if (lifecycle.can_addendum===true) result.push('addendum');
+  if (lifecycle.can_addendum===true && lifecycle.executor!=='codex_cloud') result.push('addendum');
   if (lifecycle.can_configure_execution===true) result.push('configure_execution');
   if (['proposed', 'blocked'].includes(state) && !lifecycle.executor) result.push('admit');
-  if (['admitted', 'queued', 'scheduled', 'running'].includes(state)) result.push('pause');
+  if (['admitted', 'queued', 'scheduled', 'running'].includes(state) && !(state==='running'&&lifecycle.executor==='codex_cloud')) result.push('pause');
   if (state === 'paused' && attemptsThisCycle < 3) result.push('resume');
-  if (state === 'failed' && attempts.at(-1)?.state === 'orphaned') result.push('recover_candidate');
+  if (state === 'failed' && lifecycle.executor!=='codex_cloud' && attempts.at(-1)?.state === 'orphaned') result.push('recover_candidate');
   if (state === 'failed' && attemptsThisCycle > 0 && attemptsThisCycle < 3) result.push('retry');
   if (state === 'verifying') {
-    result.push('accept');
+    if (lifecycle.executor==='codex_cloud') result.push('reject'); else result.push('accept');
     const attempt = attempts.at(-1);
     if (attempt?.candidate_revision && attempt.candidate_revision === attempt.revision) result.push('reject');
   }
   if (lifecycle.can_continue_candidate === true) result.push('continue_candidate');
-  if (!['completed', 'failed', 'cancelled', 'superseded', 'archived', 'cancelling'].includes(state)) result.push('cancel');
+  if (!['completed', 'failed', 'cancelled', 'superseded', 'archived', 'cancelling'].includes(state) && !(state==='running'&&lifecycle.executor==='codex_cloud')) result.push('cancel');
   if (['completed','proposed','blocked','failed','cancelled','superseded'].includes(state)) result.push('archive');
   if (state === 'completed' || state === 'archived' && lifecycle.evidence?.length) result.unshift('reopen');
   return result;

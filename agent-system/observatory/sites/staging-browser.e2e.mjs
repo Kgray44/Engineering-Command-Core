@@ -87,3 +87,75 @@ test('Projects workspace performs live project and Task mutations through the sh
   assert.equal(await search.inputValue(), 'synthetic');
   assert.equal(part.sqlite.prepare("SELECT count(*) AS count FROM proposals WHERE project_id IS NOT NULL").get().count, 1);
 });
+
+async function browserStage(t, options = {}) {
+  const part = openPartition(':memory:');
+  let stage;
+  let browser;
+  t.after(async () => {
+    try {
+      await browser?.close();
+    } finally {
+      try { await stage?.close(); } finally { part.sqlite.close(); }
+    }
+  });
+  applyMigrations(part.sqlite);
+  part.sqlite.prepare('INSERT INTO application_partition VALUES (1, ?, ?, ?)')
+    .run(options.applicationId ?? 'aetherwake', options.applicationRepository ?? 'synthetic/observatory', 'engineering');
+  const dist = new URL('../dist/', import.meta.url);
+  const assets = { '/': { type: 'text/html', content: await readFile(new URL('index.html', dist), 'utf8') } };
+  for (const file of await readdir(new URL('assets/', dist))) {
+    assets['/assets/' + file] = { type: file.endsWith('.css') ? 'text/css' : 'text/javascript',
+      content: await readFile(new URL('assets/' + file, dist), 'utf8') };
+  }
+  stage = await startStage(part, { assets, ...options });
+  browser = await chromium.launch({ headless: true, executablePath: process.env.OBSERVATORY_BROWSER_EXECUTABLE });
+  const page = await browser.newPage({ reducedMotion: 'no-preference', viewport: { width: 1080, height: 780 }, ...options.browser,
+    extraHTTPHeaders: { authorization: 'Bearer ' + stage.proof } });
+  page.setDefaultTimeout(7000);
+  return { stage, page, part, browser };
+}
+
+test('execution selectors save distinct Local and Cloud settings from task admission', {timeout:40_000}, async t=>{
+  const {stage,page}=await browserStage(t,{cloudEnabled:true,selectorsEnabled:true});
+  const route='/api/task-engine/v1';
+  const register=async title=>(await stage.run(route,{op:'register',operation_id:crypto.randomUUID(),
+    fields:{title,objective:'Read source without changes',primary:'research',profile_id:'backend',criteria:['Read exact source']}})).body.task.id;
+  const pulse=(await stage.run('/mcp',{jsonrpc:'2.0',id:9,method:'tools/call',params:{
+    name:'task_engine_v1',arguments:{worker_key:'w'.repeat(64),application_id:'aetherwake',request:{
+      op:'worker_pulse',worker_id:crypto.randomUUID(),worker_state:'available',executor:'codex_cloud',
+    }},
+  }})).body.result.structuredContent;
+  assert.equal(pulse.status,200);
+  const one=await register('Model selector Local');
+  const two=await register('Model selector Cloud');
+  const admit=async(id)=>{
+    await page.goto(stage.origin+'/#tasks/'+id);
+    await page.getByRole('button',{name:'Admit to Codex queue',exact:true}).click();
+    return page.getByRole('form',{name:'Admit to Codex queue'});
+  };
+  const local=await admit(one);
+  const displayed=await local.locator('select[name=execution_model] option').evaluateAll(options=>options.map(o=>o.value));
+  assert.deepEqual(displayed,['','gpt-6.2-sol','gpt-6.2-astra','gpt-6.1-terra','gpt-6.1-sol','gpt-6-astra','gpt-6-sol','gpt-6-luna','gpt-5.6-luna']);
+  await local.locator('select[name=execution_model]').selectOption('gpt-6.2-sol');
+  assert.equal(await local.locator('option[value=ultra]').count(),1);
+  await local.locator('select[name=execution_model]').selectOption('gpt-5.6-luna');
+  assert.equal(await local.locator('option[value=ultra]').count(),0);
+  await local.locator('select[name=execution_thinking]').selectOption('low');
+  await local.getByRole('button',{name:'Confirm',exact:true}).click();
+  await page.getByText(/Recorded at version/).waitFor();
+  let record=(await stage.run(route,{op:'get',task_id:one})).body;
+  assert.equal(record.lifecycle.execution_model,'gpt-5.6-luna');
+  assert.equal(record.lifecycle.execution_thinking,'low');
+  const cloud=await admit(two);
+  await cloud.locator('select[name=execution_target]').selectOption('codex_cloud');
+  await cloud.getByText('Thinking level is managed by Codex Cloud.').waitFor();
+  assert.deepEqual(await cloud.locator('select[name=execution_model] option').evaluateAll(options=>options.map(o=>o.value)),displayed);
+  assert.equal(await cloud.locator('select[name=execution_thinking]').count(),0);
+  await cloud.locator('select[name=execution_model]').selectOption('gpt-6.2-astra');
+  await cloud.getByRole('button',{name:'Confirm',exact:true}).click();
+  await page.getByText(/Recorded at version/).waitFor();
+  record=(await stage.run(route,{op:'get',task_id:two})).body;
+  assert.equal(record.lifecycle.execution_model,'gpt-6.2-astra');
+  assert.equal(record.lifecycle.execution_thinking,undefined);
+});

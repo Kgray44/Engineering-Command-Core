@@ -55,6 +55,9 @@ export function taskExecutionStatus({taskId,state,attempt,events=[],audits=[]}) 
     };
   }
   if (!activeExecution.has(state)) {
+    if(state==='verifying' && attempt.cloud_review)
+      return {title:'Cloud result ready to review',tone:'neutral',at:attempt.finished_at,
+        description:'Open the Cloud task to review its result. No merge candidate was created.'};
     if (state==='verifying'&&['recovered','worker_recovered'].includes(attempt.candidate_origin)) {
       const recovered=audits.findLast(receipt=>receipt.kind==='recover_candidate'&&receipt.attempt_id===attempt.id);
       return {title:'Recovered candidate ready for review',tone:'neutral',at:recovered?.at,
@@ -131,8 +134,10 @@ export function buildTaskTimeline({task, attempts=[], events=[], audits=[], evid
     if (receipt.target_id && receipt.target_id !== task.id) continue;
     const operation = receipt.kind ?? receipt.type ?? 'operation';
     if (operation === 'heartbeat') continue;
-    add({id:'audit:'+receipt.operation_id,at:receipt.at,type:'Audit',title:operation==='reopen'&&receipt.previous_state==='verifying'
-        ?'Another round requested':receiptTitles[operation]??humanize(operation),
+    add({id:'audit:'+receipt.operation_id,at:receipt.at,type:'Audit',title:attemptById.get(receipt.attempt_id)?.cloud_review && operation==='finished'
+        ?'Cloud result ready to review':attemptById.get(receipt.attempt_id)?.cloud_review && operation==='reject'
+          ?'Cloud result dismissed':operation==='reopen'&&receipt.previous_state==='verifying'
+          ?'Another round requested':receiptTitles[operation]??humanize(operation),
       milestone:operation==='accept', attemptId:attemptById.has(receipt.attempt_id)?receipt.attempt_id:null,
       description:humanize(receipt.state),activityType:operation,outcome:receipt.state,
       executor:attemptById.get(receipt.attempt_id)?.executor??attemptById.get(receipt.attempt_id)?.provider,

@@ -1,3 +1,4 @@
+import { validateExecutionSettings } from '../../agent-system/observatory/execution-options.mjs';
 import { execFile, spawn } from 'node:child_process';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { lstat, mkdtemp, readdir, readFile, realpath, rename, rm, rmdir, unlink, writeFile } from 'node:fs/promises';
@@ -250,8 +251,78 @@ function gitProvisioningIdentity(settings) {
 
 // Only worker-approved claims can reach this provisioner. The Task controls the
 // pinned revision; the worker owns the origin and every filesystem destination.
+export function validCodexProjectId(value) {
+  return typeof value==='string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[47][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(value);
+}
+
+export function checkStagingDispatch({mode, application, repository, scope, workerId, appServer,
+  author, verification, repairEnabled, ciAutomation, integrationGit}) {
+  const applicationMatches = (application === 'aetherwake' && repository === 'Kgray44/Aetherwake') ||
+    (application === 'voyagewright' && repository === 'Kgray44/treasurehuntSoT');
+  const admitted = mode === 'owner_admitted' && scope === undefined && author && !verification && applicationMatches;
+  const fixed = mode === undefined && Array.isArray(scope) && scope.length > 0;
+  // The private server accepts claims only for its owner, repository, app, and admitted tasks.
+  if (repairEnabled || ciAutomation || integrationGit || !appServer || !workerId || !(fixed || admitted)) {
+    throw Error('Staged worker requires an explicit identity and either fixed Task scope or owner-admitted dispatch');
+  }
+}
+
+function sparseProvisioningDirectories(value) {
+  if (value === undefined) return undefined;
+  if (!Array.isArray(value) || !value.length || value.length > 40 || new Set(value).size !== value.length ||
+      value.some(dir => typeof dir !== 'string' || dir.length > 200 ||
+        dir.split('/').some(part => !/^[A-Za-z0-9_.][A-Za-z0-9_. -]*$/.test(part) ||
+          ['.', '..', '.git'].includes(part.toLowerCase()) || /[ .]$/.test(part)))) {
+    throw Error('Invalid sparse provisioning directories');
+  }
+  return value;
+}
+
+export function planVoyagewrightLifecycle({root,registry,cli,task,attempt,sparseDirectories,peakBytes}) {
+  if (![root,registry,cli].every(p => typeof p === 'string' && isAbsolute(p)) ||
+      !taskIdPattern.test(task?.id ?? '') || task?.repository !== 'Kgray44/treasurehuntSoT' ||
+      !provisionRevision.test(attempt?.revision ?? '') || !Number.isSafeInteger(peakBytes) ||
+      peakBytes < 256*1024**2 || peakBytes > 12*1024**3 || !sparseProvisioningDirectories(sparseDirectories)) {
+    throw Error('Invalid VoyageWright lifecycle provisioning configuration or claim');
+  }
+  const workspace=join(root,task.id), branch='codex/aads-task-'+task.id.slice(5);
+  return {workspace,branch,args:[cli,'create','--state',dirname(registry),'--path',workspace,
+    '--task',task.id,'--branch',branch,'--peak-bytes',String(peakBytes),'--sparse',sparseDirectories.join(','),
+    '--generated','node_modules,.next']};
+}
+
+async function provisionVoyagewrightLifecycle(input) {
+  const {root,registry,cli,task,attempt,signal,observe=(_name,action)=>action()}=input;
+  const plan=planVoyagewrightLifecycle(input);
+  const record=JSON.parse(await readFile(registry,'utf8'));
+  const canonical=await realpath(record.config?.canonical);
+  if (record.config.repository!==task.repository ||
+      !repositoryMatches(await git(canonical,'remote','get-url','origin'),task.repository) ||
+      !(await lstat(cli)).isFile()) throw Error('VoyageWright host lifecycle identity did not match');
+  const existing=await lstat(plan.workspace).catch(error=>{if(error.code!=='ENOENT')throw error;return null;});
+  if (!existing) {
+    if ((await git(canonical,'rev-parse','refs/remotes/origin/main'))!==attempt.revision) {
+      await observe('checkout_fetch',()=>git(canonical,'fetch','--no-tags','--filter=blob:none','origin','main:refs/remotes/origin/main'));
+    }
+    if ((await git(canonical,'rev-parse','refs/remotes/origin/main'))!==attempt.revision)
+      throw Error('VoyageWright lifecycle requires the exact pinned main revision');
+    const env={...process.env,GIT_TERMINAL_PROMPT:'0'};
+    for (const key of ['AADS_TASK_WORKER_KEY','COMMAND_CORE_SITE_SERVICE_TOKEN','AADS_INTEGRATION_PUSH_TOKEN']) delete env[key];
+    await observe('checkout_materialization',()=>runFile(process.execPath,plan.args,{cwd:root,env,signal,
+      windowsHide:true,timeout:180_000,maxBuffer:128*1024}));
+  } else if (!existing.isDirectory() || existing.isSymbolicLink()) throw Error('Invalid retained VoyageWright lifecycle checkout');
+  const linked=await registeredGitCheckout(plan.workspace,task.id,registry,task.repository);
+  const identity=await checkoutIdentity(plan.workspace,attempt.revision,{repository:task.repository,linkedCheckout:linked});
+  if (identity.branch !== plan.branch || identity.revision !== attempt.revision ||
+      (identity.dirty && !attempt.resume_session_id)) throw Error('VoyageWright lifecycle checkout identity drift');
+  return {workspace:plan.workspace,linkedCheckout:linked,
+    note:'The Windows host ran the authoritative VoyageWright lifecycle manager and ReserveGuard before provisioning this exact task. Its active registered workspace has a finite approved peak of '+input.peakBytes+' bytes. Use it; do not create a second checkout. A sandbox WMI denial is not a new host measurement. If you need an allocation beyond this approved peak or a fresh host reserve check, stop and report it rather than bypassing admission.'};
+}
+
 export async function provisionTaskWorkspace({ root, task, attempt, interruptedCheckout, author, signal,
-  repository = aetherwakeRepository, cloneOrigin = repositoryOrigin(repository), gitCache, observe = (_name, action) => action() }) {
+  repository = aetherwakeRepository, cloneOrigin = repositoryOrigin(repository), gitCache,
+  sparseDirectories, observe = (_name, action) => action() }) {
+  sparseDirectories = sparseProvisioningDirectories(sparseDirectories);
   if (!taskIdPattern.test(task?.id ?? '') || task.repository !== repository ||
       !provisionRevision.test(attempt?.revision ?? '')) throw Error('Invalid Task checkout identity');
   const { name, email } = gitProvisioningIdentity(author);
@@ -302,11 +373,12 @@ export async function provisionTaskWorkspace({ root, task, attempt, interruptedC
   try {
     await run('initialize repository', '-c', 'core.longpaths=true', 'init', '--quiet');
     if (process.platform==='win32') await run('configure long paths', 'config','--local','core.longpaths','true');
+    if (sparseDirectories) await run('set sparse provisioning origin', 'remote', 'add', 'origin', cloneOrigin);
     await observe('checkout_fetch',async () => {
       const fetchPinned = (source, origin) => run(source, 'fetch','--quiet','--depth=1','--no-tags',origin,attempt.revision);
       // A promisor clone may contain the commit but lack trees or blobs. Its
       // upload-pack deliberately cannot fetch those objects on our behalf.
-      const completeCache = gitCache && await git(gitCache,'config','--get-regexp','^remote\\..*\\.promisor$')
+      const completeCache = !sparseDirectories && gitCache && await git(gitCache,'config','--get-regexp','^remote\\..*\\.promisor$')
         .then(() => false, error => error.code === 1);
       const available = completeCache && await git(gitCache,'cat-file','-t',attempt.revision).catch(() => null);
       if (available === 'commit') {
@@ -320,7 +392,10 @@ export async function provisionTaskWorkspace({ root, task, attempt, interruptedC
       }
       for (let attemptNumber=1; ; attemptNumber++) {
         try {
-          await fetchPinned('fetch from configured origin', cloneOrigin);
+          if (sparseDirectories) {
+            await run('fetch sparse tree from configured origin', 'fetch','--quiet','--depth=1','--no-tags',
+              '--filter=blob:none','origin',attempt.revision);
+          } else await fetchPinned('fetch from configured origin', cloneOrigin);
           return;
         } catch (error) {
           error.tries = attemptNumber;
@@ -333,11 +408,16 @@ export async function provisionTaskWorkspace({ root, task, attempt, interruptedC
     if (pinned.stdout.trim() !== 'commit') {
       throw checkoutFailure('verify pinned commit', {checkoutCategory:'revision_unavailable'});
     }
-    await run('set repository origin', 'remote', 'add', 'origin', repositoryOrigin(repository));
+    if (sparseDirectories) {
+      await run('configure sparse working tree', 'sparse-checkout','set','--cone','--',...sparseDirectories);
+    } else await run('set repository origin', 'remote', 'add', 'origin', repositoryOrigin(repository));
     await run('set Git author name', 'config', '--local', 'user.name', name);
     await run('set Git author email', 'config', '--local', 'user.email', email);
     await observe('checkout_materialization',() => run('materialize pinned branch', '-c',
       'core.hooksPath=' + join(staging, '.git', 'aads-disabled-hooks'), 'switch', '--quiet', '-c', branch, attempt.revision));
+    if (sparseDirectories && cloneOrigin !== repositoryOrigin(repository)) {
+      await run('restore canonical repository origin', 'remote','set-url','origin',repositoryOrigin(repository));
+    }
     const candidate = await checkoutIdentity(staging, attempt.revision, { repository })
       .catch(error=>{ throw checkoutFailure('verify materialized checkout',error); });
     if (candidate.branch !== branch || candidate.revision !== attempt.revision || candidate.dirty) {
@@ -512,11 +592,22 @@ async function prepareObjectiveSource(workspace, task, attempt, linkedCheckout) 
   return linkedCheckout ? absolute : path;
 }
 
+function codexTaskTitle(task) {
+  const label=String(task.title??'').replace(/[\u0000-\u001f\u007f]+/g,' ').replace(/\s+/g,' ').trim();
+  return Array.from(label||('ECC task '+task.id)).slice(0,160).join('');
+}
+
 export function codexTaskPrompt(task, attempt, { objectiveSource, executionNotes = [] } = {}) {
   const references = [...new Set((task.requirements??[]).map(({kind,uri,revision})=>
     '- '+kind+' '+uri+(revision?' @ '+revision:'')))];
   const deliverables = [...new Set(task.deliverables??[])];
   return [
+    codexTaskTitle(task),
+    objectiveSource
+      ? 'Read the complete objective field from the claim-scoped JSON file '+objectiveSource+
+        ' before acting. If output is bounded, read it in consecutive chunks through the end. Retain all mandatory requirements and refer back to the same source when needed.'
+      : task.objective,
+    '',
     'Carry out the approved engineering Task in this dedicated checkout only.',
     'Follow repository governance and the current sandbox. Make scoped changes and run relevant tests.',
     'Use targeted repository searches and governance sections. Keep command output focused and reuse facts already read unless the source changed or needs independent verification.',
@@ -524,11 +615,6 @@ export function codexTaskPrompt(task, attempt, { objectiveSource, executionNotes
     'External actions, publication, acceptance and changes to execution authorization require explicit separate approval.',
     'Only when useful, share a standalone progress message: Development note [finding|warning|follow_up|decision]: <one short sentence>. Pick one category. No secrets, paths, URLs or raw outputs.',
     'Task: ' + task.id + ' (' + attempt.id + ')',
-    task.title,
-    objectiveSource
-      ? 'Read the complete objective field from the claim-scoped JSON file '+objectiveSource+
-        ' before acting. If output is bounded, read it in consecutive chunks through the end. Retain all mandatory requirements and refer back to the same source when needed.'
-      : task.objective,
     ...executionNotes,
     ...(references.length ? ['Task requirements and input references:', ...references,
       'Consult these references through permitted tools and existing access. A reference does not grant access.'] : []),
@@ -590,7 +676,9 @@ export async function executeAppServer(connector, {cwd,task,attempt,onSession,on
     });
     if (metrics.length) await onUsage(metrics,scope);
   }
-  let result=await connector.runWorkspaceTurn({cwd,prompt:codexTaskPrompt(task,attempt,{objectiveSource,executionNotes}),
+  const model=attempt.execution_model, thinking=attempt.execution_thinking;
+  validateExecutionSettings('codex',model,thinking);
+  let result=await connector.runWorkspaceTurn({cwd,model,thinking,title:codexTaskTitle(task),prompt:codexTaskPrompt(task,attempt,{objectiveSource,executionNotes}),
     resumeSessionId:attempt.resume_session_id,signal,onSession,onDevelopmentNote,onTurnStarted,onTurnFinished,
     onUsageSnapshot:onUsage&&((usage,scope)=>recordUsage(usage,'fresh_thread_progress',scope))});
   async function publishProfile(turn, ordinal) {
@@ -611,7 +699,7 @@ export async function executeAppServer(connector, {cwd,task,attempt,onSession,on
       catch { console.error('App Server token telemetry could not be recorded.'); }
       const instructions = checkpoint.addenda.map(({ id, text }) => ({ id, text }));
       result = await connector.runWorkspaceTurn({
-        cwd, resumeSessionId: result.sessionId, signal, onSession, onDevelopmentNote, onTurnStarted, onTurnFinished,
+        cwd, model, thinking, resumeSessionId: result.sessionId, signal, onSession, onDevelopmentNote, onTurnStarted, onTurnFinished,
         captureFreshThreadUsage: !attempt.resume_session_id,
         onUsageSnapshot:onUsage&&((usage,scope)=>recordUsage(usage,'fresh_thread_progress',scope)),
         prompt: [
@@ -827,9 +915,15 @@ export async function runClaim({ claim, send, workspace, executable, signal, adm
     if (prepareWorkspace) {
       provisioning = true;
       provisioningStarted = performance.now();
-      workspace = await measureStage('checkout_provisioning','context',
+      const prepared = await measureStage('checkout_provisioning','context',
         () => prepareWorkspace({ task, attempt, interruptedCheckout:claim.interrupted_checkout, signal:workerSignal,
           observe:(name,action) => measureStage(name,'context',action) }));
+      if (typeof prepared === 'string') workspace=prepared;
+      else {
+        workspace=prepared.workspace;
+        linkedCheckout=prepared.linkedCheckout;
+        if (prepared.note) claim={...claim,execution_notes:[...(claim.execution_notes??[]),prepared.note]};
+      }
       provisioning = false;
     }
     workerSignal.throwIfAborted();
@@ -939,7 +1033,12 @@ export async function runClaim({ claim, send, workspace, executable, signal, adm
       signal: workerSignal });
   } catch (error) {
     const checkout = provisioning && (error?.checkoutFailure ? error : checkoutFailure('prepare checkout',error));
-    outcome = {ok:false, ...(checkout ? {checkout, checkoutDuration:Math.round(performance.now()-provisioningStarted)} : {})};
+    const modelFailure = new Map([
+      ['codex_catalog_unavailable','The Local Codex worker could not verify its model catalog. The selected override was not used.'],
+      ['codex_settings_unsupported','This Local Codex worker does not offer the selected model or thinking level. No fallback was run.'],
+      ['codex_settings_mismatch','Codex did not confirm the selected model or thinking level. No fallback was run.'],
+    ]).get(error?.code);
+    outcome = {ok:false, ...(modelFailure ? {modelFailure} : {}), ...(checkout ? {checkout, checkoutDuration:Math.round(performance.now()-provisioningStarted)} : {})};
   } finally {
     if (telemetryStarted) executionEnd = {at:new Date().toISOString(),monotonic:performance.now()};
   }
@@ -998,6 +1097,7 @@ export async function runClaim({ claim, send, workspace, executable, signal, adm
           (outcome.checkout.category === 'reconciliation_required' ? ' Retained files need reconciliation before retry.'
             : outcome.checkout.retryable ? ' Transient failure. Check the environment before retrying.'
             : ' Correct the reported operation before authorizing retry.')
+        : outcome?.modelFailure ? outcome.modelFailure
         : outcome?.providerStatus==='disconnected' ? 'The Codex App Server disconnected before reporting a terminal turn.'
         : outcome?.providerStatus==='interrupted' ? 'Codex reported that the turn was interrupted.'
         : outcome?.providerStatus==='failed' ? 'Codex reported a failed turn.'
@@ -1013,7 +1113,7 @@ export async function runClaim({ claim, send, workspace, executable, signal, adm
         ...(checkout.tries ? {fetch_attempts:checkout.tries} : {}),
       } : null;
       const failure_kind=interruptionKind ?? (signal.aborted?'worker':workerSignal.aborted?'time_limit':
-        checkout?'checkout':outcome?.providerStatus?'provider':'worker');
+        checkout?'checkout':(outcome?.providerStatus||outcome?.modelFailure)?'provider':'worker');
       await terminal('failed', {failure,failure_kind,...(diagnostic ? {checkout_diagnostic:diagnostic} : {})});
     }
   } finally {
@@ -1089,6 +1189,9 @@ async function main(configPath) {
     }
   }
   const author = config.auto_provision ? gitProvisioningIdentity(config.auto_provision) : null;
+  const sparseDirectories = sparseProvisioningDirectories(config.auto_provision?.sparse_directories);
+  if (sparseDirectories && (app !== 'voyagewright' || !config.worker_mcp_url ||
+      repository !== 'Kgray44/treasurehuntSoT')) throw Error('Sparse provisioning requires the VoyageWright staging profile');
   let gitCache;
   if (config.provision_git_cache!==undefined) {
     if (!author||!isAbsolute(config.provision_git_cache)) throw Error('Invalid provisioning Git cache configuration');
@@ -1099,7 +1202,12 @@ async function main(configPath) {
   }
   const workspaces = new Map();
   const linkedWorkspaces = new Map();
-  const workspaceRegistry = config.voyagewright_workspace_registry;
+  const lifecycleManager=config.voyagewright_lifecycle;
+  if (lifecycleManager!==undefined && (!author || !sparseDirectories || app!=='voyagewright' ||
+      !config.worker_mcp_url || ![lifecycleManager.registry,lifecycleManager.cli].every(p=>typeof p==='string' && isAbsolute(p)) ||
+      !Number.isSafeInteger(lifecycleManager.peakBytes) || lifecycleManager.peakBytes<256*1024**2 ||
+      lifecycleManager.peakBytes>12*1024**3)) throw Error('Invalid VoyageWright lifecycle staging profile');
+  const workspaceRegistry = config.voyagewright_workspace_registry ?? lifecycleManager?.registry;
   if (workspaceRegistry !== undefined && (typeof workspaceRegistry !== 'string' || !isAbsolute(workspaceRegistry) ||
       !config.worker_mcp_url || app !== 'voyagewright' || repository !== 'Kgray44/treasurehuntSoT')) {
     throw Error('A Voyagewright staging worker and absolute lifecycle registry path are required for linked checkouts');
@@ -1119,6 +1227,11 @@ async function main(configPath) {
   const scope = config.auto_provision?.task_ids ?? (author ? undefined : [...workspaces.keys()]);
   const appServer = config.executor_transport === 'app_server';
   const stagingModel = config.staging_codex_model;
+  const stagingProjectId = config.staging_codex_project_id;
+  if (stagingProjectId !== undefined && (!config.worker_mcp_url || !appServer ||
+      config.staging_claim_mode!=='owner_admitted' || !validCodexProjectId(stagingProjectId))) {
+    throw Error('Codex project routing requires a private owner-admitted App Server worker and a local project ID');
+  }
   if (stagingModel !== undefined && (!config.worker_mcp_url || !appServer ||
       typeof stagingModel !== 'string' || !/^[a-zA-Z0-9_.-]{1,100}$/.test(stagingModel))) {
     throw Error('A valid model override requires a staged App Server worker');
@@ -1128,10 +1241,9 @@ async function main(configPath) {
   const stagedTransport = config.worker_mcp_url === undefined ? null : openCommandCoreStageConnector({
     endpoint: config.worker_mcp_url, application: app, workerKey: credential, siteServiceToken,
   });
-  if (stagedTransport && (repairEnabled || ciAutomation || integrationGit || !scope?.length ||
-      config.executor_transport !== 'app_server' || !config.worker_id)) {
-    throw Error('Staged worker requires an explicit identity, Task scope and App Server execution');
-  }
+  if (stagedTransport) checkStagingDispatch({mode:config.staging_claim_mode, application:app, repository,
+    scope, workerId:config.worker_id, appServer, author, verification, repairEnabled, ciAutomation, integrationGit});
+  else if (config.staging_claim_mode !== undefined) throw Error('Staged worker dispatch mode requires the private staging connection');
   if (ciAutomation && verification) throw Error('Automatic CI reruns require a live worker');
   if (repairEnabled && repository !== aetherwakeRepository) throw Error('No source-repair adapter configured for this application');
   if (repairEnabled && (!appServer || !author || verification)) throw Error('Source repair requires a live App Server worker with isolated checkout provisioning');
@@ -1270,7 +1382,7 @@ async function main(configPath) {
           readTask:id=>recovery.call({request:{op:'get',task_id:id},...(verification?{verification}:{})}),
           recoverCandidate:async marker=>{
             const workspace = workspaces.get(taskId) ?? join(root,taskId);
-            const custody = linked ? await registeredGitCheckout(workspace,taskId,workspaceRegistry,repository) : undefined;
+            const custody = (linked || lifecycleManager) ? await registeredGitCheckout(workspace,taskId,workspaceRegistry,repository) : undefined;
             if (!await prepareRecoveredCandidate(workspace,marker,repository,custody)) return false;
             const request={op:'recover_worker_candidate',task_id:taskId,attempt_id:marker.attemptId,
               operation_id:marker.recoveryOperationId,candidate_recovery:{key:marker.recoveryKey,
@@ -1298,6 +1410,7 @@ async function main(configPath) {
           await control.ready(signal);
           const recoveryKey=appServer?randomBytes(32).toString('hex'):undefined;
           const request = { op:'claim', operation_id:randomUUID(), worker_id:workerId, conversation_continuation:appServer,
+            ...(appServer?{execution_selectors:true}:{}),
             ...(recoveryKey?{recovery_commitment:createHash('sha256').update(recoveryKey).digest('hex')}:{}),
             live_addenda:appServer, separate_execution_notes:true, ...(scope ? { task_ids:scope } : {}) };
           const result = await send(request).catch(error => {
@@ -1308,9 +1421,13 @@ async function main(configPath) {
           if (result.claim && !signal.aborted) {
             const workspace = workspaces.get(result.claim.task.id);
             const taskId = result.claim.task.id;
-            const linkedCheckout = linkedWorkspaces.get(taskId);
+            let linkedCheckout = linkedWorkspaces.get(taskId);
             const telemetryDirectory = await workerTelemetryDirectory(root,taskId,workspace,linkedCheckout);
-            const job = runClaim({ claim:result.claim, send, workspace, executable:config.codex_bin, signal, recoveryKey,
+            const selectedClaim = sparseDirectories && !workspace ? {...result.claim,
+              execution_notes: [...(result.claim.execution_notes ?? []),
+                'This checkout omits large asset and evidence directories by default. An omitted path is not absent from Git. If directly needed and permitted, expand only the required directory with git sparse-checkout add -- <path>; do not disable sparse checkout or fetch unrelated assets.'] }
+              : result.claim;
+            const job = runClaim({ claim:selectedClaim, send, workspace, executable:config.codex_bin, signal, recoveryKey,
               verificationNamespace:verification ?? null,managedConnection,telemetryDirectory,linkedCheckout,
               identify: async (path, revision) => checkoutIdentity(path, revision, { repository,
                 linkedCheckout: linkedCheckout ? await registeredGitCheckout(path,taskId,workspaceRegistry,repository) : undefined }),
@@ -1318,7 +1435,7 @@ async function main(configPath) {
                   execute:async options=>{
                     // The persistent conversation belongs to this attempt process.
                     // Release its Desktop session when the turn exits.
-                    const executor=openObservatoryConnector({cwd:options.cwd,executable:config.codex_bin,
+                    const executor=openObservatoryConnector({cwd:options.cwd,executable:config.codex_bin,projectId:stagingProjectId,
                       ...(stagingModel ? { spawnProcess: (file, args, settings) =>
                         spawn(file, [...args, '-c', 'model=' + JSON.stringify(stagingModel)], settings) } : {}) });
                     try {
@@ -1328,7 +1445,12 @@ async function main(configPath) {
                     finally { executor.close(); }
                   },providerStream:'codex_app_server',
               } : {}),
-              ...(workspace ? {} : {prepareWorkspace:input => provisionTaskWorkspace({root, author, gitCache, repository, ...input})}),
+              ...(workspace ? {} : {prepareWorkspace:async input => {
+                if (!lifecycleManager) return provisionTaskWorkspace({root, author, gitCache, repository, sparseDirectories, ...input});
+                const provisioned=await provisionVoyagewrightLifecycle({root, sparseDirectories,...lifecycleManager,...input});
+                linkedCheckout=provisioned.linkedCheckout;
+                return provisioned;
+              }}),
               admitStorage }).catch(() => {
                 console.error('Attempt reporting failed. The Task lease will require reconciliation.');
               }).finally(() => active.delete(job));

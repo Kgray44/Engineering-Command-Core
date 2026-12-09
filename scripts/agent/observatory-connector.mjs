@@ -32,6 +32,7 @@ function connectorEnvironment() {
   const env = { ...process.env };
   delete env.AADS_TASK_WORKER_KEY;
   delete env.AADS_INTEGRATION_PUSH_TOKEN;
+  delete env.COMMAND_CORE_SITE_SERVICE_TOKEN;
   return env;
 }
 
@@ -50,7 +51,7 @@ export async function openLocalRepairConnector({ cwd, executable, signal, spawnP
 }
 
 export function openObservatoryConnector({ signal, cwd = process.cwd(), tool = telemetryTool, executable = 'codex',
-  spawnProcess = spawn, localOnly = false, disabledMcpServers = [] } = {}) {
+  spawnProcess = spawn, localOnly = false, disabledMcpServers = [], projectId } = {}) {
   const env = connectorEnvironment();
   const child = spawnProcess(executable, ['app-server','--listen','stdio://',
     '-c','sandbox_workspace_write.network_access=false','-c','sandbox_workspace_write.writable_roots=[]',
@@ -105,6 +106,8 @@ export function openObservatoryConnector({ signal, cwd = process.cwd(), tool = t
           // A lost tool reply is ambiguous and confined to this RPC. Other
           // attempts still need this initialized transport to renew their leases.
           finish(null,Object.assign(Error('Observatory tool reply timed out'),{code:'connector_tool_timeout'}));
+        } else if (method === 'thread/name/set') {
+          finish(null,Error('Codex did not acknowledge the optional thread name'));
         } else close();
       }, timeout);
       function finish(response, error) {
@@ -121,7 +124,7 @@ export function openObservatoryConnector({ signal, cwd = process.cwd(), tool = t
     });
   }
   const initialized = (async () => {
-    await rpc('initialize', { clientInfo: { name: 'aads_telemetry', title: 'AADS Telemetry', version: '1.0.0' } }, startupTimeoutMs);
+    await rpc('initialize', { clientInfo: { name: 'aads_telemetry', title: 'AADS Telemetry', version: '1.0.0' }, ...(projectId ? {capabilities:{experimentalApi:true}} : {}) }, startupTimeoutMs);
     send({ method: 'initialized' });
   })();
   initialized.catch(() => {});
@@ -141,16 +144,39 @@ export function openObservatoryConnector({ signal, cwd = process.cwd(), tool = t
     return started.thread.id;
   }
   const identifier = value => typeof value==='string'&&/^[a-zA-Z0-9_.:-]{1,100}$/.test(value);
-  async function runWorkspaceTurn({cwd:workspace,prompt,resumeSessionId,signal:runSignal,onSession,
+  const settingsError=(code,message)=>Object.assign(Error(message),{code});
+  async function checkCodexOptions(model,thinking,runSignal) {
+    let cursor;
+    try {
+      for(let page=0;page<5;page++) {
+        const result=await rpc('model/list',{limit:100,includeHidden:false,...(cursor?{cursor}:{})},startupTimeoutMs,runSignal);
+        if(!Array.isArray(result?.data))throw Error('Invalid model list');
+        const entry=result.data.find(item=>item.model===model);
+        if(entry) {
+          if(!thinking || entry.supportedReasoningEfforts?.some(option=>option.reasoningEffort===thinking))return;
+          break;
+        }
+        if(typeof result.nextCursor!=='string'||!result.nextCursor||result.nextCursor===cursor)break;
+        cursor=result.nextCursor;
+      }
+    } catch {
+      runSignal.throwIfAborted();
+      throw settingsError('codex_catalog_unavailable','The Local Codex model catalog could not be verified');
+    }
+    throw settingsError('codex_settings_unsupported','The Local Codex worker does not offer the selected model and thinking level');
+  }
+  async function runWorkspaceTurn({cwd:workspace,prompt,title,resumeSessionId,signal:runSignal,onSession,
     onDevelopmentNote,onTurnStarted,onTurnAccepted,onTurnFinished,onUsageSnapshot,onUsageBudget,
-    captureFreshThreadUsage = !resumeSessionId}) {
+    captureFreshThreadUsage = !resumeSessionId, model, thinking}) {
     runSignal.throwIfAborted();
     await initialized;
-    const settings={cwd:workspace,sandbox:'workspace-write',approvalPolicy:'never'};
+    if(model)await checkCodexOptions(model,thinking,runSignal);
+    const settings={cwd:workspace,sandbox:'workspace-write',approvalPolicy:'never',
+      ...(model?{model}:{}),...(thinking?{config:{model_reasoning_effort:thinking}}:{})};
     const started=await rpc(resumeSessionId?'thread/resume':'thread/start',
-      resumeSessionId?{...settings,threadId:resumeSessionId}:{...settings,ephemeral:false},startupTimeoutMs);
+      resumeSessionId?{...settings,threadId:resumeSessionId}:{...settings,ephemeral:false,...(projectId?{projectId}:{})},startupTimeoutMs);
     const id=started?.thread?.id;
-    if (!identifier(id)||(resumeSessionId&&id!==resumeSessionId)||started.thread.ephemeral===true||started.sandbox?.type!=='workspaceWrite'||started.sandbox.networkAccess!==false||
+    if (!identifier(id)||(resumeSessionId&&id!==resumeSessionId)||started.thread.ephemeral===true||started.sandbox?.type!=='workspaceWrite'||started.sandbox.networkAccess!==false||(started.cwd&&relative(workspace,started.cwd)!=='')||
         !started.sandbox.writableRoots?.every(root=>relative(workspace,root)==='')) {
       throw Error('App Server workspace policy was not confirmed');
     }
@@ -164,8 +190,17 @@ export function openObservatoryConnector({ signal, cwd = process.cwd(), tool = t
         throw Error('Local-only repair requires every MCP server to be explicitly disabled');
       }
     }
+    if ((model && started.model!==model) || (thinking && started.reasoningEffort!==thinking))
+      throw settingsError('codex_settings_mismatch','App Server did not confirm the requested Model or Thinking level');
+    if(!model&&thinking)await checkCodexOptions(started.model,thinking,runSignal);
     const identity=identifier(started.model)&&identifier(started.modelProvider)
-      ? {model:started.model,provider:started.modelProvider,source:'codex_app_server_thread_start'} : undefined;
+      ? {model:started.model,provider:started.modelProvider,source:'codex_app_server_thread_start',
+          ...(identifier(started.reasoningEffort)?{thinking:started.reasoningEffort}:{})} : undefined;
+    if (!resumeSessionId && typeof title==='string' && title.trim()) {
+      // App Server builds without title setting still get a task-specific prompt prefix.
+      await rpc('thread/name/set',{threadId:id,name:title},2000).catch(()=>{});
+    }
+    runSignal.throwIfAborted();
     await onSession(id,identity);
     runSignal.throwIfAborted();
     let turnId, usage, finish, usageWrite, publishedUsage;
@@ -242,7 +277,7 @@ export function openObservatoryConnector({ signal, cwd = process.cwd(), tool = t
     runSignal.addEventListener('abort',abort,{once:true});
     try {
       runSignal.throwIfAborted();
-      const turn=await rpc('turn/start',{threadId:id,input:[{type:'text',text:prompt}]},startupTimeoutMs);
+      const turn=await rpc('turn/start',{threadId:id,input:[{type:'text',text:prompt}],...(model?{model}:{}),...(thinking?{effort:thinking}:{})},startupTimeoutMs);
       turnId=turn.turn.id;
       if (!identifier(turnId)) throw Error('App Server turn identity was not confirmed');
       const early=earlyTurns.get(turnId);
