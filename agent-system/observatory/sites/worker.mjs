@@ -9,6 +9,7 @@ import { changeProposal, operationId as UUID, proposalControl } from './proposal
 import { ciAccess, ciStatus, integrationCIRerunner, submitCI } from './ci-controls.mjs';
 import { integrationAccess, integrationOperation, integrationPath } from './integration-runs.mjs';
 import { githubIntegration } from './github-integration.mjs';
+import { readPublicCheckEvidence } from './public-check-evidence.mjs';
 import { combinedTelemetry, ingestTaskTelemetry, sha256, telemetryBaseline } from './task-telemetry.mjs';
 import { createOpenAIModelPricing } from './openai-pricing.mjs';
 import { telemetryTaskId } from '../telemetry-delta.mjs';
@@ -74,6 +75,15 @@ export function createWorker({ assets, validate, sourceRevision, validateEvent, 
 
     if (integrations) {
       if (owner !== env.OBSERVATORY_TASK_ENGINE_OWNER_ID) return error('Integration owner access required', 403);
+      if (readOnly && application && url.searchParams.has('check_evidence')) {
+        const query = url.searchParams;
+        if (query.size !== 3 || query.get('check_evidence') !== 'public' ||
+            !/^[1-9]\d*$/.test(query.get('pr_number') ?? '') || !isRevision(query.get('head_sha'))) {
+          return error('Invalid public check evidence query', 400);
+        }
+        const evidence = await readPublicCheckEvidence(fetcher, repository, Number(query.get('pr_number')), query.get('head_sha'));
+        return json(evidence.body, evidence.status);
+      }
       const access = { ...integrationAccess(env, owner, namespace), ci_enabled: ciAccess(env, owner, verification).enabled };
       let body;
       try {
