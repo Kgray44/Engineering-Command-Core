@@ -88,6 +88,34 @@ test('Projects workspace performs live project and Task mutations through the sh
   assert.equal(part.sqlite.prepare("SELECT count(*) AS count FROM proposals WHERE project_id IS NOT NULL").get().count, 1);
 });
 
+async function browserStage(t, options = {}) {
+  const part = openPartition(':memory:');
+  let stage;
+  let browser;
+  t.after(async () => {
+    try {
+      await browser?.close();
+    } finally {
+      try { await stage?.close(); } finally { part.sqlite.close(); }
+    }
+  });
+  applyMigrations(part.sqlite);
+  part.sqlite.prepare('INSERT INTO application_partition VALUES (1, ?, ?, ?)')
+    .run(options.applicationId ?? 'aetherwake', options.applicationRepository ?? 'synthetic/observatory', 'engineering');
+  const dist = new URL('../dist/', import.meta.url);
+  const assets = { '/': { type: 'text/html', content: await readFile(new URL('index.html', dist), 'utf8') } };
+  for (const file of await readdir(new URL('assets/', dist))) {
+    assets['/assets/' + file] = { type: file.endsWith('.css') ? 'text/css' : 'text/javascript',
+      content: await readFile(new URL('assets/' + file, dist), 'utf8') };
+  }
+  stage = await startStage(part, { assets, ...options });
+  browser = await chromium.launch({ headless: true, executablePath: process.env.OBSERVATORY_BROWSER_EXECUTABLE });
+  const page = await browser.newPage({ reducedMotion: 'no-preference', viewport: { width: 1080, height: 780 }, ...options.browser,
+    extraHTTPHeaders: { authorization: 'Bearer ' + stage.proof } });
+  page.setDefaultTimeout(7000);
+  return { stage, page, part, browser };
+}
+
 test('execution selectors save distinct Local and Cloud settings from task admission', {timeout:40_000}, async t=>{
   const {stage,page}=await browserStage(t,{cloudEnabled:true,selectorsEnabled:true});
   const route='/api/task-engine/v1';
