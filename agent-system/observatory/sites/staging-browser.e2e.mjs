@@ -32,12 +32,42 @@ test('Projects workspace performs live project and Task mutations through the sh
   await enteredWithBlur;
   await page.waitForFunction(() => getComputedStyle(document.querySelector('.project-portfolio .metric')).filter === 'none');
   assert.equal(await page.locator('.sidebar').evaluate(node => getComputedStyle(node).backdropFilter), 'blur(22px)');
+  await page.getByRole('button', { name: 'New category', exact: true }).click();
+  await page.getByLabel('Category name', { exact: true }).fill('Spatial systems');
+  await page.getByLabel('Category description', { exact: true }).fill('Related projects');
+  await page.getByRole('button', { name: 'Create category', exact: true }).click();
+  await page.getByRole('button', { name: 'Spatial systems', exact: true }).waitFor();
+  await page.getByRole('button', { name: 'New category', exact: true }).click();
+  await page.getByLabel('Category name', { exact: true }).fill('Device systems');
+  await page.getByRole('button', { name: 'Create category', exact: true }).click();
+  await page.getByRole('region', { name: 'Device systems', exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Move Device systems up' }).click();
+  await page.waitForFunction(() => [...document.querySelectorAll('.project-category')]
+    .map(item => item.getAttribute('aria-label'))[0] === 'Device systems');
   await page.getByRole('button', { name: 'New project', exact: true }).click();
   await page.getByLabel('Name', { exact: true }).fill('Synthetic browser project');
   await page.getByLabel('Objective', { exact: true }).fill('Prove a Project owns its newly registered Tasks');
+  await page.getByLabel('Project category', { exact: true }).selectOption({ label: 'Spatial systems' });
   await page.getByRole('button', { name: 'Create project', exact: true }).click();
   await page.getByRole('heading', { name: 'Synthetic browser project', exact: true }).waitFor();
   const projectHash = new URL(page.url()).hash;
+  await page.getByRole('button', { name: 'New subproject', exact: true }).click();
+  await page.getByLabel('Name', { exact: true }).fill('Synthetic subproject');
+  await page.getByLabel('Objective', { exact: true }).fill('Prove independent child project records');
+  await page.getByRole('button', { name: 'Create subproject', exact: true }).click();
+  await page.getByRole('heading', { name: 'Synthetic subproject', exact: true }).waitFor();
+  const childHash = new URL(page.url()).hash;
+  await page.getByRole('button', { name: 'New project task', exact: true }).click();
+  await page.getByLabel('Task title').fill('Synthetic subproject task');
+  await page.getByLabel('Tangible objective').fill('Prove the child owns a task independently');
+  await page.getByLabel('Acceptance criteria').fill('The task appears directly in the child project');
+  await page.getByRole('button', { name: 'Create Task', exact: true }).click();
+  await page.waitForURL(/#tasks\/task_/);
+  await page.goto(stage.origin + '/' + childHash);
+  await page.getByRole('link', { name: 'Synthetic subproject task', exact: true }).waitFor();
+  await page.getByRole('navigation', { name: 'Project hierarchy' }).getByRole('link', { name: 'Synthetic browser project' }).click();
+  await page.getByRole('heading', { name: 'Synthetic browser project', exact: true }).waitFor();
+  assert.equal(await page.getByRole('link', { name: 'Synthetic subproject task', exact: true }).count(), 0);
   const sectionNav = page.getByRole('navigation', { name: 'Jump to Project section' });
   const historyHeading = page.locator('#project-history h2');
   assert.equal(await historyHeading.count(), 1, 'Below-fold content mounts before scrolling');
@@ -72,6 +102,18 @@ test('Projects workspace performs live project and Task mutations through the sh
   await page.getByText('0 of 1 Tasks complete · 0 running · 0 blocked · 0 verifying', { exact: true }).waitFor();
   await page.getByRole('link', { name: 'All projects' }).click();
   await page.getByText('0/1 Tasks complete · 0 running · 0 blocked · 0/1 milestones accepted', { exact: true }).waitFor();
+  const category = page.getByRole('combobox', { name: 'Category' });
+  await category.selectOption({ label: 'Uncategorized' });
+  await page.getByText('No Projects match these filters.', { exact: true }).waitFor();
+  await category.selectOption({ label: 'Spatial systems' });
+  const group = page.getByRole('region', { name: 'Spatial systems', exact: true });
+  const child = group.getByRole('link', { name: /Synthetic subproject/ });
+  await child.waitFor();
+  await group.getByRole('button', { name: 'Spatial systems', exact: true }).click();
+  await child.waitFor({ state: 'hidden' });
+  await group.getByRole('button', { name: 'Spatial systems', exact: true }).click();
+  await child.waitFor();
+  await page.getByRole('button', { name: 'Reset filters' }).click();
   const explorer = page.getByRole('navigation', { name: 'Project activity views' });
   const search = page.getByRole('searchbox', { name: 'Search projects' });
   await explorer.getByRole('button', { name: /Archived/ }).click();
@@ -85,7 +127,15 @@ test('Projects workspace performs live project and Task mutations through the sh
   await page.getByRole('button', { name: 'Refresh records' }).click();
   assert.equal((await refresh).status(), 200);
   assert.equal(await search.inputValue(), 'synthetic');
-  assert.equal(part.sqlite.prepare("SELECT count(*) AS count FROM proposals WHERE project_id IS NOT NULL").get().count, 1);
+  await page.getByRole('button', { name: 'Reset filters' }).click();
+  const deviceGroup = page.getByRole('region', { name: 'Device systems', exact: true });
+  await group.getByRole('link', { name: /Synthetic browser project/ })
+    .dragTo(deviceGroup.getByRole('button', { name: 'Device systems', exact: true }));
+  await deviceGroup.getByRole('link', { name: /Synthetic browser project/ }).waitFor();
+  await deviceGroup.getByRole('link', { name: /Synthetic subproject/ }).waitFor();
+  await page.reload();
+  await deviceGroup.getByRole('link', { name: /Synthetic subproject/ }).waitFor();
+  assert.equal(part.sqlite.prepare("SELECT count(*) AS count FROM proposals WHERE project_id IS NOT NULL").get().count, 2);
 });
 
 async function browserStage(t, options = {}) {

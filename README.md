@@ -35,3 +35,30 @@ A scoped native worker configuration uses `repository`, `application_id` and `co
 The owner-private [Phase 1B Sites runbook](PHASE1B-SITES.md) describes the two-Site deployment and its single shared engine.
 
 After an approved cutover, common fixes land in this repository. Keep Aetherwake's pinned original source as the recovery fallback until the owner authorizes retirement. Apply any essential pre-cutover production fixes in Aetherwake and port the exact reviewed source delta to Command Core.
+
+## Organize work with categories and subprojects
+
+**Categories organize work; subprojects own work.** In Projects, create named categories with a description, icon, and color. Expand or collapse category groups, filter the library by category, and organize root projects with drag and drop or the library controls. Category progress includes each project and its nested work once. Uncategorized is a view, not a category record.
+
+Make one Project a subproject by setting its parent. For example, the **Device Integration** category can contain **Client Capture**, with **Capture Lens** nested under Client Capture and **CAP-01**, **CAP-02**, and **CAP-03** as milestones of Capture Lens. Link tasks to the Project or subproject that owns them. Each Project retains its own milestones, dependencies, acceptance, and history. The parent rollup includes descendants without moving their work. A subproject inherits the category of its root; to give it an independent category, move it back to the top level. Existing Project IDs and Task, milestone, and history relationships are preserved.
+
+### Use categories from Codex or ChatGPT
+
+Use ECC's **owner-authenticated** MCP connection and call `projects_v1` with `{ "application_id": "voyagewright", "request": { ... } }`. The equivalent authenticated HTTP endpoint is `POST /api/projects`; list and detail also support `GET /api/projects` and `GET /api/projects/<project UUID>`. Worker credentials are not authorized for these owner operations. Examples below show the inner `request`:
+
+| Goal | Request |
+| --- | --- |
+| List categories and Projects | `{"op":"list"}` |
+| Filter one category | `{"op":"list","category_id":"<category UUID>"}` |
+| Filter uncategorized | `{"op":"list","category_id":null}` |
+| Create a category | `{"op":"category_create","id":"<new UUID>","fields":{"name":"Device Integration","description":"Sensor and device programs","icon":"🧭","color":"#7bd4d6"}}` |
+| Edit a category | `{"op":"category_update","id":"<category UUID>","expected_version":1,"fields":{"name":"Spatial Intelligence"}}` |
+| Order categories | `{"op":"category_reorder","category_ids":["<category UUID>","<second category UUID>"]}` |
+| Move a root to a category | `{"op":"update","id":"<project UUID>","expected_version":1,"fields":{"category_id":"<category UUID>"}}` |
+| Create a subproject | `{"op":"create","id":"<new UUID>","fields":{"name":"Capture Lens","objective":"Ship the capture workflow","parent_project_id":"<parent UUID>"}}` |
+| Reparent a Project | `{"op":"update","id":"<project UUID>","expected_version":1,"fields":{"parent_project_id":"<parent UUID>"}}` |
+| Detach and assign a category | `{"op":"update","id":"<project UUID>","expected_version":1,"fields":{"parent_project_id":null,"category_id":"<category UUID>"}}` |
+| Order Projects within a category | `{"op":"project_reorder","parent_project_id":null,"category_id":"<category UUID>","project_ids":["<first project UUID>","<second project UUID>"]}` |
+| Order the children of a Project | `{"op":"project_reorder","parent_project_id":"<parent UUID>","category_id":null,"project_ids":["<child UUID>","<second child UUID>"]}` |
+
+Use the latest returned versions for edits. Pass the complete set of IDs for the scope when reordering, including archived Projects; order requests change order only, not membership. Read through `list` to discover the categories and each Project's current position. Project list records are flat, with `parent_project_id` as the link to the parent and `category_id` as the directly assigned category on root Projects. `progress` is direct and `aggregate_progress` includes descendants. Read Project detail with `{"op":"get","id":"<project UUID>"}` for breadcrumbs and linked work. For HTTP filtering, use `GET /api/projects?category_id=<category UUID>` or `GET /api/projects?category_id=` for uncategorized. All operations stay within the selected application's owner and data scope.

@@ -298,3 +298,194 @@ test('staging worker transport claims only in its own partition with both ingres
   const claimed = await worker.call({ request: claim, worker_key: 'never-sent-in-the-body' }, tool);
   assert.equal(claimed.claim.task.id, taskId);
 });
+
+const projectFixture = { name: 'Synthetic project', objective: 'Keep work organized' };
+const categoryFixture = { name: 'Device Integration', description: 'Sensors and on-device systems', icon: '🧭', color: '#7bd4d6' };
+const sortedIds = rows => rows.map(row => row.id).sort();
+
+function projectClient(t) {
+  const { call, rpc } = setup(t);
+  const write = (request, app = 0) => call(app, '/api/projects', request);
+  const get = (id, app = 0) => call(app, '/api/projects/' + id);
+  const list = (app = 0) => call(app, '/api/projects');
+  const external = async (request, app = 0, verification) => (await rpc(0, 'projects_v1', {
+    application_id: fixture[app].id, request, ...(verification && { verification }),
+  })).body.result.structuredContent;
+  const category = async (fields = {}, app = 0) => {
+    const id = crypto.randomUUID();
+    assert.equal((await write({ op: 'category_create', id, fields: { ...categoryFixture, ...fields } }, app)).status, 201);
+    return id;
+  };
+  const create = async (fields = {}, app = 0) => {
+    const id = crypto.randomUUID();
+    assert.equal((await write({ op: 'create', id, fields: { ...projectFixture, ...fields } }, app)).status, 201);
+    return id;
+  };
+  return { call, write, get, list, external, category, create };
+}
+
+test('Project categories round-trip through HTTP and MCP without crossing application or verification scope', async t => {
+  const { call, write, list, create, external, category } = projectClient(t);
+  const unassigned = await create();
+  const id = crypto.randomUUID();
+  assert.equal((await external({ op: 'category_create', id, fields: categoryFixture })).status, 201);
+  let item = (await list()).body.categories.find(row => row.id === id);
+  assert.deepEqual(Object.fromEntries(Object.keys(categoryFixture).map(key => [key, item[key]])), categoryFixture);
+  assert.equal(item.version, 1);
+  const categorized = await create({ category_id: id });
+  const nested = await create({ parent_project_id: categorized });
+  const nestedUnassigned = await create({ parent_project_id: unassigned });
+  const peerCategory = await category({ name: 'Peer category' }, 1);
+  assert.deepEqual(sortedIds((await external({ op: 'list', category_id: id })).projects), [categorized, nested].sort());
+  assert.deepEqual(sortedIds((await call(0, '/api/projects?category_id=' + id)).body.projects), [categorized, nested].sort());
+  assert.deepEqual(sortedIds((await external({ op: 'list', category_id: null })).projects), [unassigned, nestedUnassigned].sort());
+  assert.deepEqual(sortedIds((await external({ op: 'list' }, 1)).categories), [peerCategory]);
+  assert.deepEqual((await external({ op: 'list' }, 0, crypto.randomUUID())).categories, []);
+  const bad = await write({ op: 'create', id: crypto.randomUUID(), fields: { ...projectFixture, category_id: peerCategory } });
+  assert.ok(bad.status >= 400 && bad.status < 500);
+  assert.equal((await write({ op: 'category_update', id, expected_version: 1, fields: { name: 'Denied' } }, 1)).status, 404);
+  assert.equal((await call(0, '/api/projects', { op: 'category_update', id, expected_version: 1, fields: { name: 'Denied' } }, 'unassigned')).status, 403);
+  assert.equal((await external({ op: 'category_update', id, expected_version: 1, fields: { name: 'Device Intelligence' } })).status, 200);
+  assert.equal((await external({ op: 'category_update', id, expected_version: 1, fields: { name: 'Stale' } })).status, 409);
+  item = (await list()).body.categories.find(row => row.id === id);
+  assert.equal(item.name, 'Device Intelligence');
+  assert.equal(item.color, categoryFixture.color);
+  const discovery = await call(0, '/mcp', { jsonrpc: '2.0', id: 1, method: 'tools/list' });
+  const schema = discovery.body.result.tools.find(tool => tool.name === 'projects_v1').inputSchema.properties.request.properties;
+  for (const op of ['category_create', 'category_update', 'category_reorder', 'project_reorder']) assert.ok(schema.op.enum.includes(op));
+  for (const key of ['category_id', 'parent_project_id', 'category_ids', 'project_ids']) assert.ok(schema[key], key);
+});
+
+test('Reparenting preserves Project records and rejects cycles and foreign references', async t => {
+  const { write, get, create, external, category } = projectClient(t);
+  const category_id = await category();
+  const parent = await create({ name: 'Client Capture', category_id });
+  const child = await create({ name: 'Capture Lens', parent_project_id: parent });
+  const grandchild = await create({ name: 'Nested program', parent_project_id: child });
+  const peer = await create({ name: 'Foreign parent' }, 1);
+  const milestone_id = crypto.randomUUID();
+  assert.equal((await write({ op: 'milestone', id: child, milestone_id, name: 'CAP-01',
+    acceptance: 'Evidence is independently reviewed', status: 'planned' })).status, 201);
+  const registered = await write({ op: 'register_task', id: child, operation_id: crypto.randomUUID(), fields: taskFields });
+  assert.equal(registered.status, 201);
+  const task = registered.body.task.id;
+  const grandchildDetail = (await get(grandchild)).body;
+  assert.deepEqual(grandchildDetail.breadcrumbs.map(item => item.id), [parent, child]);
+  const away = await write({ op: 'update', id: parent, expected_version: 1, fields: { parent_project_id: grandchild } });
+  assert.ok(away.status >= 400 && away.status < 500);
+  for (const parent_project_id of [child, peer]) {
+    const invalid = await write({ op: 'update', id: child, expected_version: 1, fields: { parent_project_id } });
+    assert.ok(invalid.status >= 400 && invalid.status < 500);
+  }
+  const childDetail = (await get(child)).body;
+  const moved = await external({ op: 'update', id: child, expected_version: childDetail.project.version,
+    fields: { parent_project_id: null, category_id } });
+  assert.equal(moved.status, 200);
+  const after = (await get(child)).body;
+  assert.equal(after.project.id, child);
+  assert.equal(after.project.parent_project_id, null);
+  assert.equal(after.project.category_id, category_id);
+  assert.deepEqual(after.breadcrumbs, []);
+  assert.deepEqual(after.tasks.map(item => item.id), [task]);
+  assert.deepEqual(after.milestones.map(item => item.id), [milestone_id]);
+  assert.ok(childDetail.history.every(item => after.history.some(event =>
+    event.kind === item.kind && event.version === item.version && event.occurred_at === item.occurred_at)));
+  assert.equal((await get(parent)).body.project.parent_project_id, null);
+  assert.equal((await get(grandchild)).body.project.parent_project_id, child);
+  const joined = await external({ op: 'update', id: child, expected_version: after.project.version,
+    fields: { parent_project_id: parent } });
+  assert.equal(joined.status, 200);
+  assert.equal((await get(child)).body.project.category_id, null, 'A child inherits the parent category');
+});
+
+test('Project and category rollups count each nested Project task once', async t => {
+  const { write, list, get, create, category } = projectClient(t);
+  const cat = await category();
+  const root = await create({ name: 'Root', category_id: cat });
+  const child = await create({ name: 'Child', parent_project_id: root });
+  const leaf = await create({ name: 'Leaf', parent_project_id: child });
+  const independent = await create({ name: 'Independent', category_id: cat });
+  const outside = await create({ name: 'Outside' });
+  for (const id of [root, child, leaf, leaf, independent, outside]) {
+    assert.equal((await write({ op: 'register_task', id, operation_id: crypto.randomUUID(), fields: taskFields })).status, 201);
+  }
+  const snapshot = (await list()).body;
+  const byId = new Map(snapshot.projects.map(project => [project.id, project]));
+  assert.equal(byId.get(root).progress.tasks.total, 1);
+  assert.equal(byId.get(root).aggregate_progress.tasks.total, 4);
+  assert.equal(byId.get(child).aggregate_progress.tasks.total, 3);
+  assert.equal(byId.get(leaf).aggregate_progress.tasks.total, 2);
+  assert.equal((await get(root)).body.aggregate_progress.tasks.total, 4);
+  assert.equal(snapshot.categories.find(item => item.id === cat).progress.tasks.total, 5);
+});
+
+test('Category and sibling ordering can be set by MCP and reject incomplete or wrong-scope moves', async t => {
+  const { write, list, create, external, category } = projectClient(t);
+  const first = await category({ name: 'First' });
+  const second = await category({ name: 'Second' });
+  const root1 = await create({ name: 'One', category_id: first });
+  const root2 = await create({ name: 'Two', category_id: first });
+  const peer = await create({ name: 'Not a sibling', category_id: second });
+  const sibling1 = await create({ name: 'Child one', parent_project_id: root1 });
+  const sibling2 = await create({ name: 'Child two', parent_project_id: root1 });
+  assert.equal((await external({ op: 'category_reorder', category_ids: [second, first] })).status, 200);
+  assert.equal((await external({ op: 'project_reorder', category_id: first, parent_project_id: null, project_ids: [root2, root1] })).status, 200);
+  assert.equal((await external({ op: 'project_reorder', category_id: null, parent_project_id: root1, project_ids: [sibling2, sibling1] })).status, 200);
+  const state = async () => {
+    const snapshot = (await list()).body;
+    const ordered = rows => rows.map(({ id, position, version }) => [id, position, version]).sort();
+    return [ordered(snapshot.categories), ordered(snapshot.projects)];
+  };
+  const beforeInvalidReorder = await state();
+  for (const request of [
+    { op: 'category_reorder', category_ids: [first] },
+    { op: 'category_reorder', category_ids: [first, first] },
+    { op: 'project_reorder', category_id: first, parent_project_id: null, project_ids: [root1, peer] },
+    { op: 'project_reorder', category_id: null, parent_project_id: root1, project_ids: [sibling1] },
+  ]) {
+    const result = await write(request);
+    assert.ok(result.status >= 400 && result.status < 500);
+    assert.deepEqual(await state(), beforeInvalidReorder);
+  }
+  const { categories, projects } = (await list()).body;
+  const index = new Map(projects.map(project => [project.id, project.position]));
+  assert.ok(index.get(root2) < index.get(root1));
+  assert.ok(index.get(sibling2) < index.get(sibling1));
+  assert.ok(categories.find(item => item.id === second).position < categories.find(item => item.id === first).position);
+});
+
+test('Concurrent sibling reparenting cannot commit a mutual cycle', async t => {
+  const { write, get, create } = projectClient(t);
+  const a = await create({ name: 'A' });
+  const b = await create({ name: 'B' });
+  const results = await Promise.all([[a, b], [b, a]].map(([id, parent_project_id]) =>
+    write({ op: 'update', id, expected_version: 1, fields: { parent_project_id } })));
+  assert.equal(results.filter(result => result.status === 200).length, 1);
+  assert.ok(results.some(result => result.status >= 400 && result.status < 500));
+  const projects = await Promise.all([a, b].map(id => get(id)));
+  assert.equal(projects.filter(result => result.body.project.parent_project_id === null).length, 1);
+});
+
+test('The hierarchy migration leaves old Project metadata, milestones and versioned history unchanged', t => {
+  const sqlite = new DatabaseSync(':memory:');
+  t.after(() => sqlite.close());
+  const migration = '0021_project_hierarchy';
+  for (const { tag } of journal.entries) {
+    if (tag === migration) break;
+    sqlite.exec(readFileSync(new URL('./drizzle/' + tag + '.sql', import.meta.url), 'utf8'));
+  }
+  const id = crypto.randomUUID();
+  const scope = ['synthetic-owner', 'live'];
+  const at = '2026-12-01T00:00:00.000Z';
+  const metadata = JSON.stringify({ ...projectFixture, priority: 'normal', repositories: ['synthetic/one'] });
+  sqlite.prepare("INSERT INTO projects (owner_id, namespace, id, status, metadata, created_at, updated_at) VALUES (?, ?, ?, 'planned', ?, ?, ?)")
+    .run(...scope, id, metadata, at, at);
+  sqlite.prepare("INSERT INTO milestones (owner_id, namespace, id, project_id, name, acceptance, status, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'planned', ?)")
+    .run(...scope, crypto.randomUUID(), id, 'Old milestone', 'Existing evidence requirements', at);
+  const rows = table => sqlite.prepare('SELECT * FROM ' + table).all();
+  const tables = ['projects', 'project_events', 'milestones', 'project_milestone_events', 'proposals'];
+  const before = tables.map(rows);
+  sqlite.exec(readFileSync(new URL('./drizzle/' + migration + '.sql', import.meta.url), 'utf8'));
+  assert.deepEqual(tables.map(rows), before);
+  assert.deepEqual(rows('project_categories'), []);
+});

@@ -1,6 +1,7 @@
 import { accountEngineeringTokens } from '../src/engineering-token-accounting.mjs';
 import { readTaskRows, storedTaskDispatch, taskAttemptRecord } from './task-engine.mjs';
 import { combinedTelemetry } from './task-telemetry.mjs';
+import { hierarchyError, hierarchyOperation, projectHierarchy, readProjectCategories } from './project-hierarchy.mjs';
 import { uuid } from './application-config.mjs';
 
 const statuses = ['planned', 'active', 'paused', 'archived'];
@@ -25,6 +26,9 @@ function projectFields(fields, repository) {
       if (key.endsWith('_date') && value && (!/^\d{4}-\d{2}-\d{2}$/.test(value) ||
           !Number.isFinite(Date.parse(value)) || new Date(value).toISOString().slice(0, 10) !== value)) throw Error('Invalid date');
       result[key] = value.trim();
+    } else if (key === 'category_id' || key === 'parent_project_id') {
+      if (value !== null && !isId(value)) throw Error('Invalid ' + key);
+      result[key] = value;
     } else if (key === 'priority' && priorities.includes(value)) {
       result[key] = value;
     } else if (key === 'participants' && Array.isArray(value) && value.length <= 30 &&
@@ -60,9 +64,26 @@ export async function projectOperation({ db, owner, namespace, application, body
   const scope = (sql, ...args) => db.prepare(sql).bind(owner, namespace, ...args);
   const getProject = id => scope('SELECT * FROM projects WHERE owner_id = ? AND namespace = ? AND id = ?', id).first();
   const serialize = row => ({
-    ...JSON.parse(row.metadata), id: row.id, application_id: application.id, owner: row.owner_id,
+    category_id: null, parent_project_id: null, position: 0, ...JSON.parse(row.metadata), id: row.id, application_id: application.id, owner: row.owner_id,
     status: row.status, version: row.version, created_at: row.created_at, updated_at: row.updated_at,
   });
+  const hierarchyMutation = await hierarchyOperation({ db, owner, namespace, body });
+  if (hierarchyMutation) return hierarchyMutation;
+  const readProjects = () => scope("SELECT * FROM projects WHERE owner_id = ? AND namespace = ? ORDER BY COALESCE(json_extract(metadata, '$.position'), 0), id").all();
+  const readCategories = () => readProjectCategories(db, owner, namespace);
+  const settlePlacement = (fields, metadata) => {
+    if (metadata.parent_project_id) {
+      if (fields.category_id) throw Error('Subprojects inherit the root Project category');
+      if (Object.hasOwn(fields, 'parent_project_id')) metadata.category_id = null;
+    }
+  };
+  const mutateProject = async write => {
+    try { return await write(); }
+    catch (error) {
+      if (hierarchyError(error)) return null;
+      throw error;
+    }
+  };
   async function readProgress() {
     const now = Date.now();
     const [taskRows, milestones, gates, integrations] = await Promise.all([
@@ -101,12 +122,14 @@ export async function projectOperation({ db, owner, namespace, application, body
     };
   }
   if (body.op === 'list') {
-    const [{ results }, view] = await Promise.all([
-      scope('SELECT * FROM projects WHERE owner_id = ? AND namespace = ? ORDER BY updated_at DESC, id').all(),
-      readProgress(),
-    ]);
+    const { category_id: category } = body;
+    if (category !== undefined && category !== null && !isId(category)) return fail(400, 'Invalid Category ID');
+    const [{ results }, categories, view] = await Promise.all([readProjects(), readCategories(), readProgress()]);
+    if (category && !categories.some(item => item.id === category)) return fail(404, 'Category not found');
     const projects = results.map(serialize);
-    return success({ application, projects: projects.map(project => ({ ...project, progress: view.forProject(project).progress })),
+    const hierarchy = projectHierarchy(projects, categories, project => view.forProject(project).progress);
+    const filtered = category === undefined ? projects : projects.filter(project => hierarchy.effectiveCategory(project) === category);
+    return success({ application, categories: hierarchy.categories, projects: filtered.map(hierarchy.project),
       unassigned_tasks: view.taskRows.filter(row => !row.project_id).length });
   }
   if (!isId(body.id)) return fail(400, 'Invalid Project ID');
@@ -119,19 +142,22 @@ export async function projectOperation({ db, owner, namespace, application, body
     if (fields.start_date && fields.target_date && fields.start_date > fields.target_date) return fail(400, 'Target follows start date');
     const prior = await getProject(body.id);
     const metadata = { priority: 'normal', repositories: [application.repository], ...fields };
+    try { settlePlacement(fields, metadata); }
+    catch (error) { return fail(400, error.message); }
     if (prior) {
       const initial = await scope('SELECT metadata FROM project_events WHERE owner_id = ? AND namespace = ? AND project_id = ? AND version = 1', body.id).first();
-      return initial.metadata === JSON.stringify(metadata)
+      const { position: _position, ...original } = JSON.parse(initial.metadata);
+      return JSON.stringify(original) === JSON.stringify(metadata)
         ? success({ project: serialize(prior) }) : fail(409, 'Project identity already used');
     }
-    const row = await scope("INSERT INTO projects (owner_id, namespace, id, status, metadata, created_at, updated_at) VALUES (?, ?, ?, 'planned', ?, ?, ?) ON CONFLICT DO NOTHING RETURNING *",
-      body.id, JSON.stringify(metadata), at, at).first();
-    return row ? success({ project: serialize(row) }, 201) : fail(409, 'Project changed. Read current state before retrying.');
+    const row = await mutateProject(() => scope("INSERT INTO projects (owner_id, namespace, id, status, metadata, created_at, updated_at) VALUES (?, ?, ?, 'planned', ?, ?, ?) ON CONFLICT DO NOTHING RETURNING *",
+      body.id, JSON.stringify({ ...metadata, position: Date.now() }), at, at).first());
+    return row ? success({ project: serialize(row) }, 201) : fail(409, 'Project identity or placement is invalid. Read current state before retrying.');
   }
   const current = await getProject(body.id);
   if (!current) return fail(404, 'Project not found');
   if (body.op === 'get') {
-    const [view, history, milestoneHistory, relationshipHistory, associations, incremental, checkpoint] = await Promise.all([
+    const [view, history, milestoneHistory, relationshipHistory, associations, incremental, checkpoint, projectRows, categories] = await Promise.all([
       readProgress(),
       scope("SELECT 'project_changed' AS kind, version, status, occurred_at FROM project_events WHERE owner_id = ? AND namespace = ? AND project_id = ? ORDER BY version", body.id).all(),
       scope("SELECT 'milestone_changed' AS kind, e.version, e.status, e.occurred_at, e.milestone_id, m.name FROM project_milestone_events e JOIN milestones m ON m.owner_id = e.owner_id AND m.namespace = e.namespace AND m.id = e.milestone_id WHERE e.owner_id = ? AND e.namespace = ? AND m.project_id = ?", body.id).all(),
@@ -139,6 +165,8 @@ export async function projectOperation({ db, owner, namespace, application, body
       scope('SELECT task_id, milestone_id FROM project_task_milestones WHERE owner_id = ? AND namespace = ? AND project_id = ?', body.id).all(),
       scope('SELECT t.* FROM task_telemetry t JOIN proposals p USING (owner_id, namespace, task_id) WHERE t.owner_id = ? AND t.namespace = ? AND p.project_id = ?', body.id).all(),
       scope('SELECT payload FROM private_projection WHERE owner_id = ? AND namespace = ?').first(),
+      readProjects(),
+      readCategories(),
     ]);
     const project = serialize(current);
     const { linked, ...summary } = view.forProject(project);
@@ -170,7 +198,9 @@ export async function projectOperation({ db, owner, namespace, application, body
     Object.assign(telemetry, { measured_attempts: measured.byAttempt.filter(attempt => attempt.observed.totalTokens !== null).length,
       input_tokens: measured.observed.inputTokens, cached_input_tokens: measured.observed.cachedInputTokens,
       output_tokens: measured.observed.outputTokens });
-    return success({ project, ...summary, artifacts, github,
+    const hierarchy = projectHierarchy(projectRows.results.map(serialize), categories, row => row.id === project.id ? summary.progress : view.forProject(row).progress);
+    const { aggregate_progress } = hierarchy.project(project);
+    return success({ project: { ...project, aggregate_progress }, ...summary, aggregate_progress, breadcrumbs: hierarchy.breadcrumbs(project), artifacts, github,
       history: [...history.results, ...milestoneHistory.results, ...relationshipHistory.results].sort((a,b) => a.occurred_at.localeCompare(b.occurred_at)), task_milestones: associations.results, telemetry });
   }
   if (body.op === 'register_task') {
@@ -184,12 +214,17 @@ export async function projectOperation({ db, owner, namespace, application, body
     try { fields = projectFields(body.fields ?? {}, application.repository); }
     catch (error) { return fail(400, error.message); }
     const status = body.status ?? current.status;
-    const metadata = { ...JSON.parse(current.metadata), ...fields };
+    const previous = JSON.parse(current.metadata);
+    const metadata = { ...previous, ...fields };
+    try { settlePlacement(fields, metadata); }
+    catch (error) { return fail(400, error.message); }
+    if ((metadata.parent_project_id ?? null) !== (previous.parent_project_id ?? null) ||
+        (metadata.category_id ?? null) !== (previous.category_id ?? null)) metadata.position = Date.now();
     if (!statuses.includes(status) || !metadata.name || !metadata.objective) return fail(400, 'Invalid Project state');
     if (metadata.start_date && metadata.target_date && metadata.start_date > metadata.target_date) return fail(400, 'Target follows start date');
-    const updated = await db.prepare('UPDATE projects SET status = ?, metadata = ?, updated_at = ?, version = version + 1 WHERE owner_id = ? AND namespace = ? AND id = ? AND version = ? RETURNING *')
-      .bind(status, JSON.stringify(metadata), at, owner, namespace, body.id, body.expected_version).first();
-    return updated ? success({ project: serialize(updated) }) : fail(409, 'Project version changed');
+    const updated = await mutateProject(() => db.prepare('UPDATE projects SET status = ?, metadata = ?, updated_at = ?, version = version + 1 WHERE owner_id = ? AND namespace = ? AND id = ? AND version = ? RETURNING *')
+      .bind(status, JSON.stringify(metadata), at, owner, namespace, body.id, body.expected_version).first());
+    return updated ? success({ project: serialize(updated) }) : fail(409, 'Project version changed or placement is invalid');
   }
   if (current.status === 'archived') return fail(409, 'Project is archived');
   if (body.op === 'milestone') {

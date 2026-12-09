@@ -19,8 +19,12 @@ const toolSchema = {
   type: 'object', additionalProperties: false, required: ['application_id', 'request'],
   properties: { application_id: { type: 'string', pattern: applicationId.source }, verification: { type: 'string' },
     request: { type: 'object', required: ['op'], properties: {
-      op: { enum: ['list', 'get', 'create', 'update', 'milestone', 'register_task', 'link_task', 'milestone_link', 'milestone_gate'] },
-      id: { type: 'string', format: 'uuid', description: 'Project UUID' },
+      op: { enum: ['list', 'get', 'create', 'update', 'milestone', 'register_task', 'link_task', 'milestone_link', 'milestone_gate', 'category_create', 'category_update', 'category_reorder', 'project_reorder'] },
+      id: { type: 'string', format: 'uuid', description: 'Project or category UUID' },
+      category_id: { type: ['string', 'null'], format: 'uuid', description: 'List filter or root reorder scope; null means uncategorized.' },
+      parent_project_id: { type: ['string', 'null'], format: 'uuid', description: 'Sibling reorder scope; omit for root Projects.' },
+      category_ids: { type: 'array', items: { type: 'string', format: 'uuid' }, description: 'Complete category order in this application.' },
+      project_ids: { type: 'array', items: { type: 'string', format: 'uuid' }, description: 'Complete order of Projects in the selected sibling group, including archived Projects.' },
       expected_version: { type: 'integer', minimum: 1, description: 'Current row version for optimistic updates' },
       status: { enum: ['planned', 'active', 'paused', 'archived', 'verified', 'integrated', 'accepted'] },
       milestone_id: { type: 'string', format: 'uuid' },
@@ -28,7 +32,7 @@ const toolSchema = {
       operation_id: { type: 'string', format: 'uuid', description: 'Stable request UUID for Task registration' },
       name: { type: 'string', description: 'Milestone title' },
       acceptance: { type: 'string', description: 'Milestone acceptance requirements' },
-      fields: { type: 'object', description: 'Project metadata or the canonical Task registration fields' },
+      fields: { type: 'object', description: 'Project metadata (category_id and parent_project_id are nullable UUIDs), category metadata (name, description, icon, color), or canonical Task registration fields. Subprojects inherit the root category.' },
     } } },
 };
 const response = (body, status = 200) => Response.json(body, {
@@ -190,7 +194,7 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
             const existing = original.result.tools.map(tool => ({ ...tool, inputSchema: { ...tool.inputSchema,
               properties: { ...tool.inputSchema.properties, application_id: toolSchema.properties.application_id },
             } }));
-            return rpc({ tools: [...existing, { name: 'projects_v1', description: 'List and manage scoped engineering Projects', inputSchema: toolSchema },
+            return rpc({ tools: [...existing, { name: 'projects_v1', description: 'List and manage scoped engineering Projects, categories, and subprojects', inputSchema: toolSchema },
               { name: 'list_applications', description: 'List engineering applications assigned to the authenticated caller',
                 inputSchema: { type: 'object', additionalProperties: false, properties: {} } }] });
           }
@@ -229,7 +233,11 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
         }
         if (url.pathname === '/api/projects' || url.pathname.startsWith('/api/projects/')) {
           let body;
-          if (request.method === 'GET') body = url.pathname === '/api/projects' ? { op: 'list' } : { op: 'get', id: url.pathname.slice('/api/projects/'.length) };
+          if (request.method === 'GET') {
+            body = url.pathname === '/api/projects'
+              ? { op: 'list', ...(url.searchParams.has('category_id') ? { category_id: url.searchParams.get('category_id') || null } : {}) }
+              : { op: 'get', id: url.pathname.slice('/api/projects/'.length) };
+          }
           else if (request.method === 'POST' && url.pathname === '/api/projects') {
             if (request.headers.get('origin') !== url.origin || ![null, 'same-origin'].includes(request.headers.get('sec-fetch-site'))) {
               return error('Same-origin request required', 403);
