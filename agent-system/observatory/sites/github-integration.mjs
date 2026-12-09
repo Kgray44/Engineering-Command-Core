@@ -7,6 +7,7 @@ const apiVersion = '2026-03-10';
 const mergeCommitReadVersion = '2022-11-28';
 const passing = new Set(['success', 'neutral', 'skipped']);
 const pending = new Set(['queued', 'in_progress', 'waiting', 'requested', 'pending', 'expected']);
+const publicCheckPreviewRepositories = new Set(['Kgray44/Aetherwake', 'Kgray44/treasurehuntSoT']);
 
 function blocked(reason, detail, evidence = {}) {
   return { ...evidence, state: 'blocked', reason, detail };
@@ -29,11 +30,12 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
   const read = (url, init, version = apiVersion) => fetcher(url, { ...init,
     headers: { ...init.headers, 'X-GitHub-Api-Version': version } });
   async function inspect({ pr_number: number, head_sha: head, task: accepted, reviewed_source, expected_base: base,
-    published_branch: publishedBranch }) {
+    published_branch: publishedBranch }, preview = false) {
     const task = reviewed_source ?? accepted;
     if (!token) return blocked('repository_or_credential', 'Authenticated GitHub reads are required.');
     const signal = AbortSignal.timeout(10_000);
-    const reader = githubReader(read, signal, token, Date.now, null, 0, repository);
+    const uncachedRead = (url, init) => read(url, { ...init, cache: 'no-store' });
+    const reader = githubReader(preview ? uncachedRead : read, signal, token, Date.now, null, 0, repository);
     async function get(path, requireComplete = true) {
       const result = await reader.get(path);
       if (requireComplete && result.hasNext) throw new RangeError('Incomplete GitHub response');
@@ -90,7 +92,9 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
         }
         return { ...evidence, state: 'merged', merged_sha: mergedSha, merged_at: pr.merged_at };
       }
-      if (pr.state !== 'open' || pr.draft) return blocked('pr_state', 'The pull request must be open and ready for review.', evidence);
+      if (pr.state !== 'open' || (pr.draft && !preview)) {
+        return blocked('pr_state', 'The pull request must be open and ready for review.', evidence);
+      }
       if (pr.stack) return blocked('policy', 'Stacked pull requests require separate authorization for every affected pull request.', evidence);
       if (!isRevision(pr.base.sha) || pr.base.sha !== main.object.sha || (base && base !== main.object.sha)) {
         return blocked('base_drift', 'The observed main revision changed. Inspect the new base before proceeding.', evidence);
@@ -99,15 +103,40 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
         return blocked('merge_conflict', 'GitHub reports a merge conflict.', evidence);
       }
 
-      const [rules, protection, checks, statuses, runs] = await Promise.all([
+      const checkPath = '/commits/' + head + '/check-runs?filter=latest&per_page=100';
+      const readChecks = async () => {
+        if (!preview) return { checks: await get(checkPath), source: 'github_authenticated_check_runs' };
+        // The Checks endpoint can reject PATs even when they can read the repository policy.
+        // Isolate that read so its rejection does not halt the authenticated policy reader.
+        const dedicated = githubReader(uncachedRead, signal, token, Date.now, null, 0, repository);
+        let result;
+        try {
+          result = await dedicated.get(checkPath);
+        } catch (error) {
+          if (!error.personalAccessTokenDenied || !publicCheckPreviewRepositories.has(repository) ||
+              pr.base.repo.private !== false) throw error;
+          const publicReader = githubReader(uncachedRead, signal, null, Date.now, null, 0, repository);
+          const identity = await publicReader.get('');
+          if (identity.hasNext || identity.data?.full_name !== repository || identity.data?.id !== pr.base.repo.id ||
+              identity.data?.private !== false) throw error;
+          result = await publicReader.get(checkPath);
+          if (result.hasNext) throw new RangeError('Incomplete GitHub response');
+          return { checks: result.data, source: 'github_public_check_runs' };
+        }
+        if (result.hasNext) throw new RangeError('Incomplete GitHub response');
+        return { checks: result.data, source: 'github_authenticated_check_runs' };
+      };
+      const policy = Promise.all([
         get('/rules/branches/main?per_page=100'),
         get('/branches/main/protection').catch(error => {
           if (error.status === 404) return null;
           throw error;
         }),
-        get('/commits/' + head + '/check-runs?filter=latest&per_page=100'),
         get('/commits/' + head + '/status?per_page=100'),
         get('/actions/runs?head_sha=' + head + '&per_page=100'),
+      ]);
+      const [[rules, protection, statuses, runs], { checks, source: checkSource }] = await Promise.all([
+        policy, preview ? policy.then(readChecks) : readChecks(),
       ]);
       if (!Array.isArray(rules) || !Array.isArray(checks?.check_runs) || checks.total_count !== checks.check_runs.length ||
           statuses?.sha !== head || !Array.isArray(statuses.statuses) || statuses.total_count !== statuses.statuses.length ||
@@ -115,6 +144,20 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
           checks.check_runs.some(check => check.head_sha !== head) ||
           runs.workflow_runs.some(run => run.head_sha !== head)) {
         return blocked('stale_checks', 'GitHub did not return a complete exact-head check set.', evidence);
+      }
+      if (checkSource === 'github_public_check_runs') {
+        const [currentPull, currentMain] = await Promise.all([get('/pulls/' + number), get('/git/ref/heads/main')]);
+        if (currentPull?.number !== number || currentPull.state !== 'open' || currentPull.head?.sha !== head ||
+            currentPull.base?.repo?.full_name !== repository || currentPull.base.repo.id !== pr.base.repo.id ||
+            currentPull.base.repo.private !== false || currentPull.base.ref !== 'main' ||
+            currentPull.base.sha !== main.object.sha || currentMain?.ref !== 'refs/heads/main' ||
+            currentMain.object?.type !== 'commit' || currentMain.object.sha !== main.object.sha) {
+          return blocked('source_drift', 'GitHub changed the repository, pull request head, or main during this preview.', evidence);
+        }
+      }
+      if (preview) {
+        evidence.check_source = checkSource;
+        evidence.policy_source = 'github_authenticated_policy';
       }
       const legacyChecks = protection?.required_status_checks?.checks ?? [];
       const required = [
@@ -190,6 +233,12 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
         const transient = evidence.jobs.some(job => job.infrastructure) && !evidence.jobs.some(job => job.failed_steps.length);
         return blocked(transient ? 'ci_infrastructure' : 'ci_failure', 'GitHub reports a failed required check.', evidence);
       }
+      if (checkSource === 'github_public_check_runs') {
+        return blocked('authenticated_checks_required',
+          'This preview uses authenticated GitHub branch policy and public check runs. Merge authorization requires authenticated check runs.',
+          evidence);
+      }
+      if (pr.draft) return blocked('pr_state', 'The pull request must be open and ready for review.', evidence);
       if (pr.mergeable !== true || evidence.checks.some(check => check.state === 'pending')) {
         return { ...evidence, state: 'checking' };
       }
@@ -395,5 +444,6 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
     catch { return false; }
   }
 
-  return { inspect, requestMerge, rerunTarget, mergeStatus, publicationSource, openCandidatePull, repairSource, transferAnchor };
+  return { inspect, preview: candidate => inspect(candidate, true), requestMerge, rerunTarget,
+    mergeStatus, publicationSource, openCandidatePull, repairSource, transferAnchor };
 }

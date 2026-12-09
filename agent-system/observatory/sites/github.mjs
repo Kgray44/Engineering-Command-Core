@@ -126,11 +126,13 @@ export function githubReader(fetcher, signal, token, now, previousApi, previousF
     const retry = retryAfterAt(response.headers, seenAt);
     const exhausted = observed.remaining === 0;
     let secondary = false;
+    let personalAccessTokenDenied = false;
     if (response.status === 403 && !exhausted && retry === null) {
       // GitHub may report secondary throttling only in the 403 message.
       try {
         const error = JSON.parse(await readBounded(response.body, 8192));
         secondary = /secondary rate limit|abuse detection/i.test(error?.message ?? '');
+        personalAccessTokenDenied = error?.message === 'Resource not accessible by personal access token';
       } catch { /* Unrecognized 403 is a permission failure for a configured credential. */ }
     }
     const throttled = exhausted || retry !== null || secondary || response.status === 429;
@@ -150,6 +152,7 @@ export function githubReader(fetcher, signal, token, now, previousApi, previousF
       if (!response.bodyUsed) await response.body?.cancel();
       const error = new Error(haltReason || (rejected ? AUTH_REASON : 'GitHub HTTP ' + response.status));
       error.status = response.status;
+      if (rejected && personalAccessTokenDenied) error.personalAccessTokenDenied = true;
       throw error;
     }
     if (!graphql) {

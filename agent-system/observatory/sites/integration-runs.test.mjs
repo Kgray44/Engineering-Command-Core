@@ -22,6 +22,108 @@ const merged = sha('c');
 const repo = { full_name: 'Kgray44/Aetherwake', id: 42 };
 const owner = 'owner';
 const uuid = () => crypto.randomUUID();
+
+function policyPreviewFixture(overrides = {}) {
+  const repository = overrides.repository ?? repo.full_name;
+  const repoData = { ...repo, full_name: repository, private: overrides.private ?? false };
+  const paths = [];
+  let prReads = 0;
+  let mainReads = 0;
+  const fetcher = async (url, init) => {
+    const path = new URL(url).pathname.replace('/repos/' + repository, '');
+    const authenticated = new Headers(init.headers).has('Authorization');
+    paths.push({ path, authenticated });
+    assert.equal(init.method, undefined);
+    if (path === '') {
+      assert.equal(authenticated, false);
+      return Response.json({ ...repoData, ...overrides.publicIdentity });
+    }
+    if (path === '/pulls/5') {
+      assert.equal(authenticated, true);
+      return Response.json({
+        number: 5, state: 'open', draft: overrides.draft, mergeable: true, mergeable_state: 'clean',
+        base: { repo: repoData, ref: 'main', sha: base },
+        head: { sha: ++prReads > 1 ? overrides.confirmedHead ?? head : head },
+      });
+    }
+    if (path === '/git/ref/heads/main') {
+      assert.equal(authenticated, true);
+      return Response.json({ ref: 'refs/heads/main', object: { type: 'commit',
+        sha: ++mainReads > 1 ? overrides.confirmedMain ?? base : base } });
+    }
+    if (path.endsWith('/check-runs')) {
+      if (authenticated && !overrides.appCredential) return Response.json({
+        message: overrides.denial ?? 'Resource not accessible by personal access token',
+      }, { status: overrides.authStatus ?? 403 });
+      return Response.json({
+        total_count: 1, check_runs: [{ id: 70, head_sha: overrides.checkHead ?? head, name: 'build',
+          app: { id: overrides.appId ?? 8 }, conclusion: overrides.conclusion ?? 'success' }],
+      });
+    }
+    assert.equal(authenticated, true);
+    if (path.endsWith('/rules/branches/main')) return Response.json([]);
+    if (path.endsWith('/protection')) return overrides.policyDenied
+      ? new Response(null, { status: 403 })
+      : Response.json({ required_status_checks: { checks: [{ context: 'build', app_id: 8 }] } });
+    if (path.endsWith('/status')) return Response.json({ sha: head, total_count: 0, statuses: [] });
+    if (path.endsWith('/actions/runs')) return Response.json({ total_count: 0, workflow_runs: [] });
+    throw new Error('Unexpected path ' + path);
+  };
+  return { github: githubIntegration(fetcher, 'fixture-token', 'fixture-merge-token', null, repository), paths };
+}
+
+test('public check compatibility is limited to a read-only exact-head policy preview', async () => {
+  for (const repository of ['Kgray44/Aetherwake', 'Kgray44/treasurehuntSoT']) {
+    const { github, paths } = policyPreviewFixture({ repository });
+    const target = { pr_number: 5, head_sha: head };
+    const result = await github.preview(target);
+    assert.equal(result.state, 'blocked');
+    assert.equal(result.reason, 'authenticated_checks_required');
+    assert.equal(result.policy_source, 'github_authenticated_policy');
+    assert.equal(result.check_source, 'github_public_check_runs');
+    assert.deepEqual(result.checks, [{ context: 'build', app: 8, source: 'legacy', state: 'passed' }]);
+    assert.deepEqual(paths.filter(call => !call.authenticated).map(call => call.path),
+      ['', '/commits/' + head + '/check-runs']);
+    assert.equal(paths.filter(call => call.path === '/git/ref/heads/main').length, 2);
+    assert.equal(paths.filter(call => call.path === '/pulls/5').length, 2);
+  }
+  const { github, paths } = policyPreviewFixture();
+  assert.equal((await github.inspect({ pr_number: 5, head_sha: head })).reason, 'permission');
+  assert.ok(paths.every(call => call.authenticated));
+});
+
+test('policy previews fail closed for private or wrong repositories, access denials, and drift', async () => {
+  for (const [overrides, reason] of [
+    [{ private: true }, 'permission'],
+    [{ repository: 'Kgray44/Other' }, 'permission'],
+    [{ publicIdentity: { id: 99 } }, 'permission'],
+    [{ denial: 'Resource not accessible by integration' }, 'permission'],
+    [{ denial: 'You have exceeded a secondary rate limit.' }, 'rate_limited'],
+    [{ authStatus: 401 }, 'permission'],
+    [{ policyDenied: true }, 'permission'],
+    [{ confirmedHead: merged }, 'source_drift'],
+    [{ confirmedMain: merged }, 'source_drift'],
+    [{ checkHead: merged }, 'stale_checks'],
+    [{ appId: 9 }, 'missing_checks'],
+    [{ conclusion: 'failure' }, 'ci_failure'],
+  ]) {
+    const { github, paths } = policyPreviewFixture(overrides);
+    const result = await github.preview({ pr_number: 5, head_sha: head });
+    assert.equal(result.state, 'blocked', JSON.stringify(overrides));
+    assert.equal(result.reason, reason, JSON.stringify(overrides));
+    if (overrides.policyDenied) assert.ok(paths.every(call => call.authenticated));
+  }
+});
+
+test('a compatible authenticated Checks credential retains the existing result', async () => {
+  const { github, paths } = policyPreviewFixture({ appCredential: true });
+  const target = { pr_number: 5, head_sha: head };
+  assert.equal((await github.inspect(target)).state, 'merge_ready');
+  const preview = await github.preview(target);
+  assert.equal(preview.state, 'merge_ready');
+  assert.equal(preview.check_source, 'github_authenticated_check_runs');
+  assert.ok(paths.every(call => call.authenticated));
+});
 const confirmed = { state: 'merge_ready', base_sha: base, strict_base: true, queue_required: false };
 
 function setup(t, github) {

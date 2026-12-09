@@ -82,6 +82,21 @@ The engine binds applications to the repositories below. GitHub identity and bra
 
 ## Execute the repository acceptance Tasks
 
+### GitHub read credentials
+
+Use one short-lived, fine-grained personal access token for each selected repository. Use repository read permissions for Administration, Contents, Pull requests, Commit statuses and Actions. GitHub grants Metadata automatically. Add Issues read only if the Issues feed is in scope.
+
+On the canonical Aetherwake staging Site's owner settings in ChatGPT Sites, open **Environment variables**, select **Add variable**, and turn on **Secret** before saving each token:
+
+| Repository | Secret |
+| --- | --- |
+| `Kgray44/Aetherwake` | `AETHERWAKE_GITHUB_READ_TOKEN` |
+| `Kgray44/treasurehuntSoT` | `VOYAGEWRIGHT_GITHUB_READ_TOKEN` |
+
+Publish the same approved source privately to activate added keys. Verify the deployed environment revision and an authenticated policy preview against a pinned PR head. A PAT rejection from the Checks endpoint can produce a mixed-source preview for these two public repositories. Its branch policy, commit status and workflow data use the scoped credential. Its check runs come from GitHub's public API. The preview cannot authorize merges or CI mutations. Private repositories and other permission errors have no public fallback.
+
+For authenticated Checks, install a read-only GitHub App on the selected repositories with the same read permissions and **Checks: read**. A future token provider should keep the App signing key in the runtime secret store, sign a short-lived App JWT, and exchange it for an installation token restricted to the one application repository ID and allowed read permissions. Validate the token response's repository and permissions, cache it only in memory by installation and repository, and refresh before `expires_at`. Leave merge, publication and rerun credentials separate. [GitHub installation tokens](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-an-installation-access-token-for-a-github-app)
+
 Configure each application with an independent repository-scoped GitHub credential. The engine reads `AETHERWAKE_GITHUB_READ_TOKEN` and `VOYAGEWRIGHT_GITHUB_READ_TOKEN` from the canonical Site's runtime secrets. Verify the configured repository identity and credential grants against GitHub before enabling writes. Read the default branch, relevant open PRs, rules and check workflows. Keep repository authentication outside the model execution process.
 
 Store independent stage-only `AETHERWAKE_OBSERVATORY_TASK_WORKER_KEY` and `VOYAGEWRIGHT_OBSERVATORY_TASK_WORKER_KEY` secrets on the engine Site. Give each worker its own private configuration and checkout root, the corresponding Site's service credential via `COMMAND_CORE_SITE_SERVICE_TOKEN`, and the matching executor key via `AADS_TASK_WORKER_KEY`. Set `worker_mcp_url` to the application's own Site origin plus `/worker/mcp`. Use an explicit worker UUID, exact Task ID allowlist, and the qualified standalone Codex App Server. Follow the existing worker storage, branch and artifact safeguards. Report each attempted claim, failure, recovery and usage measure from the source receipts.

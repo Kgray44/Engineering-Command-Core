@@ -77,11 +77,19 @@ export function createWorker({ assets, validate, sourceRevision, validateEvent, 
       if (owner !== env.OBSERVATORY_TASK_ENGINE_OWNER_ID) return error('Integration owner access required', 403);
       if (readOnly && application && url.searchParams.has('check_evidence')) {
         const query = url.searchParams;
-        if (query.size !== 3 || query.get('check_evidence') !== 'public' ||
+        const mode = query.get('check_evidence');
+        if (query.size !== 3 || !['public', 'policy'].includes(mode) ||
             !/^[1-9]\d*$/.test(query.get('pr_number') ?? '') || !isRevision(query.get('head_sha'))) {
           return error('Invalid public check evidence query', 400);
         }
-        const evidence = await readPublicCheckEvidence(fetcher, repository, Number(query.get('pr_number')), query.get('head_sha'));
+        const number = Number(query.get('pr_number'));
+        const head = query.get('head_sha');
+        if (!Number.isSafeInteger(number)) return error('Invalid pull request number', 400);
+        if (mode === 'policy') {
+          const github = githubIntegration(fetcher, env.GITHUB_READ_TOKEN, null, null, repository);
+          return json(await github.preview({ pr_number: number, head_sha: head }));
+        }
+        const evidence = await readPublicCheckEvidence(fetcher, repository, number, head);
         return json(evidence.body, evidence.status);
       }
       const access = { ...integrationAccess(env, owner, namespace), ci_enabled: ciAccess(env, owner, verification).enabled };
