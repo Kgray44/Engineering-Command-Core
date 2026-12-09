@@ -37,6 +37,9 @@ export function TaskEngineControls({ detail, workerAccess, workerDispatch, publi
   const reduce = useReducedMotion();
   const interaction = useCardMotion(true);
   const [action, setAction] = useState('');
+  const [target, setTarget] = useState('codex');
+  const [model, setModel] = useState('');
+  const [thinking, setThinking] = useState('');
   const [actionVersion, setActionVersion] = useState(detail.version);
   const [actionAttempt, setActionAttempt] = useState(null);
   const [error, setError] = useState('');
@@ -55,6 +58,13 @@ export function TaskEngineControls({ detail, workerAccess, workerDispatch, publi
   const featuredAction = featuredActions.find(key=>options.includes(key));
   const candidate = attempts.at(-1);
   const candidateRevision = reviewRevision(candidate);
+  const formTarget=action==='configure_execution'?lifecycle.executor:target;
+  const models=detail.execution_options?.[formTarget];
+  const thinkingChoices=Array.from(new Set(model?models?.[model]?.thinking??[]:
+    Object.values(models??{}).flatMap(entry=>entry.thinking)));
+  const choicesLocked=action==='configure_execution'&&Boolean(lifecycle.resume_attempt_id||candidate?.state==='paused');
+  const modelLabel=id=>detail.execution_options?.codex?.[id]?.label??detail.execution_options?.codex_cloud?.[id]?.label??id;
+  const thinkingLabel=value=>value==='xhigh'?'Extra High':value[0].toUpperCase()+value.slice(1);
   const blocker = lifecycle.blockers ?? [];
   const unsatisfiedCapabilities = blocker.filter(item => item.type === 'capability');
 
@@ -87,6 +97,12 @@ export function TaskEngineControls({ detail, workerAccess, workerDispatch, publi
       void send({ type });
     } else {
       setAction(type);
+      if(type==='admit'||type==='configure_execution') {
+        const edit=type==='configure_execution';
+        setTarget(edit?lifecycle.executor:'codex');
+        setModel(edit?lifecycle.execution_model??'':'');
+        setThinking(edit?lifecycle.execution_thinking??'':'');
+      }
       setReviewAgain(false);
       setActionVersion(detail.version);
       setActionAttempt(candidate?.id ?? null);
@@ -106,9 +122,13 @@ export function TaskEngineControls({ detail, workerAccess, workerDispatch, publi
         if(date!==earlier) change.start_at=date?new Date(date).toISOString():null;
         change.cancel_with_dependency=fields.has('cancel_with_dependency');
         if(fields.has('max_attempt_minutes')) change.max_attempt_minutes=Number(fields.get('max_attempt_minutes'));
+        if(models&&!choicesLocked) {
+          if(model!==(action==='configure_execution'?lifecycle.execution_model??'':'')) change.execution_model=model||null;
+          if(formTarget==='codex'&&thinking!==(action==='configure_execution'?lifecycle.execution_thinking??'':'')) change.execution_thinking=thinking||null;
+        }
       }
       if (action==='admit') {
-        change.executor='codex';
+        change.executor=fields.get('execution_target')==='codex_cloud'?'codex_cloud':'codex';
         change.prerequisites=fields.getAll('verified_capability');
       }
       if (action === 'retry') change.changed_assumption = fields.get('reason');
@@ -153,7 +173,19 @@ export function TaskEngineControls({ detail, workerAccess, workerDispatch, publi
         <header className="task-command-hero"><span className="task-command-signal"><Activity size={19} aria-hidden="true"/></span>
           <div><Status value={lifecycle.recovered_candidate&&lifecycle.state==='verifying'?'candidate_recovered':lifecycle.state}/><p>Stored state {humanize(lifecycle.stored_state)} · Version {detail.version}</p></div></header>
         <dl className="task-command-facts">
-          <div><dt>Executor</dt><dd>{lifecycle.executor ?? 'Unassigned'}</dd></div>
+          <div><dt>Executor</dt><dd>{lifecycle.executor==='codex_cloud'?'Cloud Codex':lifecycle.executor==='codex'?'Local Codex':'Unassigned'}</dd></div>
+          {lifecycle.executor&&<>
+            <div><dt>Requested model</dt><dd>{lifecycle.execution_model?modelLabel(lifecycle.execution_model):
+              lifecycle.executor==='codex_cloud'?'Cloud default':'Worker default'}</dd></div>
+            <div><dt>Requested thinking</dt><dd>{lifecycle.executor==='codex_cloud'?'Managed by Cloud':
+              lifecycle.execution_thinking?thinkingLabel(lifecycle.execution_thinking):'Worker default'}</dd></div>
+          </>}
+          {candidate&&<div><dt>Last run reported</dt><dd>{candidate.execution_identity?.model?
+            modelLabel(candidate.execution_identity.model):'Model not reported'} · {
+            candidate.execution_identity?.thinking?thinkingLabel(candidate.execution_identity.thinking):'Thinking not reported'}</dd></div>}
+          {typeof candidate?.cloud_task_id==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(candidate.cloud_task_id)&&
+            <div><dt>Cloud task</dt><dd><a href={'https://chatgpt.com/local/'+candidate.cloud_task_id+'?hostId=local'}>Open in Codex Cloud</a>
+              {candidate.cloud_review&&<><br/><small>Review only. The cloud task's exact base was not independently verified.</small></>}</dd></div>}
           {workerAccess&&<div><dt>Codex worker access</dt><dd>{workerAccess==='not_configured'?'Not configured':'Configured'}</dd></div>}
           {lifecycle.executor && <div><dt>Worker status</dt><dd>{workerDispatchStatus(workerDispatch, workerAccess).label}
             {workerDispatch?.last_seen_at && <><br/><time dateTime={workerDispatch.last_seen_at}>{stamp(workerDispatch.last_seen_at)}</time></>}</dd></div>}
@@ -193,7 +225,7 @@ export function TaskEngineControls({ detail, workerAccess, workerDispatch, publi
             .sort((a,b)=> Number(featuredAction===b)-Number(featuredAction===a))
             .map(type => {
               const Icon=actionIcons[type];
-              const title=actionLabels[type] ?? 'Attest capability';
+              const title=(type==='reject'&&candidate?.cloud_review?'Dismiss Cloud result':actionLabels[type]) ?? 'Attest capability';
               const featured=featuredAction===type;
               return <motion.button key={type} type="button" aria-label={title} aria-pressed={action===type}
                 className={'task-command-button'+(featured?' featured':'')+(type==='cancel'?' destructive':'')}
@@ -202,15 +234,42 @@ export function TaskEngineControls({ detail, workerAccess, workerDispatch, publi
               </motion.button>;
             })}
         </nav>
-    {action && <motion.form key={action} aria-label={actionLabels[action] ?? 'Attest capability'}
+    {action && <motion.form key={action} aria-label={(action==='reject'&&candidate?.cloud_review?'Dismiss Cloud result':actionLabels[action]) ?? 'Attest capability'}
       className="form task-command-form" onSubmit={submit} initial={reduce ? false : { opacity: 0, y: 5 }} animate={{ opacity: 1, y: 0 }}>
-      <h3 ref={formHeading} tabIndex={-1}>{actionLabels[action] ?? 'Attest capability'}</h3>
+      <h3 ref={formHeading} tabIndex={-1}>{(action==='reject'&&candidate?.cloud_review?'Dismiss Cloud result':actionLabels[action]) ?? 'Attest capability'}</h3>
       {['admit','configure_execution'].includes(action)&&<>
         <p>{action==='admit'
           ? workerAccess==='not_configured'
             ? 'You can queue this Task now. Execution also requires Codex worker access.'
             : 'A configured Codex worker can claim this Task once its schedule and prerequisites are satisfied.'
           : 'Changes apply to the next attempt. A paused Task still needs to be resumed.'}</p>
+        {action==='admit'&&detail.execution_targets?.includes('codex_cloud')&&<label>Run on
+          <select name="execution_target" value={target} onChange={event=>{setTarget(event.target.value);setModel('');setThinking('');}}>
+            <option value="codex">Local Codex</option>
+            <option value="codex_cloud" disabled={!workerDispatch?.cloud_available}>Cloud Codex</option>
+          </select>
+          <small>{workerDispatch?.cloud_available
+            ? 'Cloud runs return a result for review, not an approved merge candidate.'
+            : 'No qualified Cloud worker is available.'}</small>
+        </label>}
+        {models&&<div className="execution-choice-settings">
+          <label>Model
+            <select name="execution_model" value={model} disabled={choicesLocked} onChange={event=>{
+              const next=event.target.value;setModel(next);
+              if(next&&!models[next]?.thinking.includes(thinking))setThinking('');
+            }}>
+              <option value="">{formTarget==='codex_cloud'?'Cloud default':'Worker default'}</option>
+              {Object.entries(models).map(([id,entry])=><option key={id} value={id}>{entry.label}</option>)}
+            </select>
+          </label>
+          {formTarget==='codex'?<label>Thinking level
+            <select name="execution_thinking" disabled={choicesLocked} value={thinking} onChange={event=>setThinking(event.target.value)}>
+              <option value="">Worker default</option>
+              {thinkingChoices.map(level=><option key={level} value={level}>{thinkingLabel(level)}</option>)}
+            </select>
+          </label>:<small>Thinking level is managed by Codex Cloud.</small>}
+          {choicesLocked&&<small>The resumed conversation keeps its original model and thinking level.</small>}
+        </div>}
         <label>Start at (local time, optional)<input name="start_at" type="datetime-local"
           defaultValue={action==='configure_execution'?localStart(lifecycle.start_at):''}/>
           <small>Leave blank to make the Task eligible immediately once prerequisites are satisfied.</small>

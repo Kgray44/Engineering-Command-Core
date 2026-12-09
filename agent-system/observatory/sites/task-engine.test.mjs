@@ -62,7 +62,7 @@ test('registered linked checkout requires active custody and excludes its owners
   await assert.rejects(registeredGitCheckout(workspace, taskId, registryPath, repository), /Active lifecycle custody/);
 });
 
-function setup(t, { countAuditWrites = false } = {}) {
+function setup(t, { countAuditWrites = false, cloudEnabled = false, selectorsEnabled = false } = {}) {
   const sqlite = new DatabaseSync(':memory:');
   t.after(() => sqlite.close());
   for (const migration of ['0000_proposals', '0003_proposal_publication', '0004_cached_proposal_revision',
@@ -85,7 +85,7 @@ function setup(t, { countAuditWrites = false } = {}) {
   let now = Date.now();
   let revision = rev;
   const call = (body, access = 'owner', owner = 'owner-1') => taskOperation({
-    db, owner, namespace: 'live', body, access, validate: () => true, revision: async () => revision, now,
+    db, owner, namespace: 'live', body, access, validate: () => true, revision: async () => revision, now, cloudEnabled, selectorsEnabled,
   });
   const register = async (name, deps = []) => {
     const response = await call({ op: 'register', operation_id: crypto.randomUUID(),
@@ -198,6 +198,7 @@ test('the runner delivers an exact-attempt addendum at the persisted thread boun
   const emit = message => child.stdout.write(JSON.stringify(message) + '\n');
   const firstTurnId = crypto.randomUUID();
   const secondTurnId = crypto.randomUUID();
+  const names = [];
   const unexpectedRpc = [];
   child.stdin = new Writable({ write(chunk, _encoding, done) {
     const { method, id, params } = JSON.parse(chunk.toString());
@@ -207,6 +208,9 @@ test('the runner delivers an exact-attempt addendum at the persisted thread boun
       if (method === 'thread/resume' && params.threadId !== session) unexpectedRpc.push('thread identity');
       reply({ thread: { id: session, ephemeral: false }, model: 'fixture', modelProvider: 'fixture',
         sandbox: { type: 'workspaceWrite', networkAccess: false, writableRoots: [] } });
+    } else if (method === 'thread/name/set') {
+      names.push(params);
+      reply({});
     } else if (method === 'turn/start') {
       if (params.threadId !== session) unexpectedRpc.push('turn identity');
       turns.push(params.input[0].text);
@@ -263,6 +267,7 @@ test('the runner delivers an exact-attempt addendum at the persisted thread boun
   assert.deepEqual(usageReceipts.filter(metric=>metric.name==='app_server_workspace_turn_ordinal')
     .map(metric=>metric.value),[1,2]);
   assert.deepEqual(unexpectedRpc, []);
+  assert.deepEqual(names, [{ threadId: session, name: task.task.title }]);
   assert.deepEqual(reservations, [reservations[0], reservations[0]]);
   assert.equal(turns.length, 2);
   assert.ok(!turns[0].includes(addendum.text));
@@ -1571,4 +1576,76 @@ test('trigger-backed Task writes return success independently of D1 change count
   const detail = await get(task);
   assert.equal(detail.lifecycle.state, 'verifying');
   assert.deepEqual(detail.events.map(item => item.kind), ['register', 'admit', 'claim', 'finished']);
+});
+
+test('Cloud and local Codex claims are separated; cloud results never become merge candidates',async t=>{
+  const disabled=setup(t);
+  const blocked=await disabled.register('Cloud unavailable');
+  assert.equal((await disabled.command(blocked,'admit',{executor:'codex_cloud'})).status,409);
+  const {call,register,command,get}=setup(t,{cloudEnabled:true});
+  const one=await register('Run in Cloud');
+  const two=await register('Run Locally');
+  assert.equal((await command(one,'admit',{executor:'codex_cloud'})).status,200);
+  assert.equal((await command(two,'admit',{executor:'codex'})).status,200);
+  const op=()=>crypto.randomUUID();
+  const cloudWorker=op();const localWorker=op();
+  const pulse=(id,executor)=>call({op:'worker_pulse',worker_id:id,worker_state:'available',...(executor?{executor}:{})},'worker');
+  assert.equal((await pulse(cloudWorker,'codex_cloud')).status,200);
+  assert.equal((await pulse(localWorker)).status,200);
+  const claim=async(executor,id)=> (await call({op:'claim',operation_id:op(),worker_id:id,...(executor?{executor}:{})},'worker')).body.claim;
+  const cloud=await claim('codex_cloud',cloudWorker);
+  const local=await claim(undefined,localWorker);
+  const dispatch=(await call({op:'list'},'owner')).body.worker_dispatch;
+  assert.equal(dispatch.active_workers,2);
+  assert.equal(dispatch.unassigned_slots,0);
+  assert.equal(dispatch.cloud_available,true);
+  assert.deepEqual(dispatch.workers.find(worker=>worker.id===cloudWorker).task_ids,[one.task.id]);
+  assert.deepEqual(dispatch.workers.find(worker=>worker.id===localWorker).task_ids,[two.task.id]);
+  assert.equal(dispatch.workers.find(worker=>worker.id===cloudWorker).state,'available');
+  assert.equal((await get(one)).worker_dispatch.no_matching_worker,undefined);
+  assert.equal(cloud.task.id,one.task.id);
+  assert.equal(cloud.attempt.executor,'codex_cloud');
+  assert.equal(local.task.id,two.task.id);
+  const report=report=>call({op:'report',operation_id:op(),task_id:one.task.id,attempt_id:cloud.attempt.id,lease:cloud.lease,report},'worker');
+  assert.equal((await report({type:'heartbeat',cloud_task_id:'01a25c04-9968-7fe0-8e10-aa2d59576a36'})).status,200);
+  assert.equal((await report({type:'heartbeat',cloud_task_id:'01a25c04-9968-7fe0-8e10-aa2d59576a37'})).status,400);
+  assert.equal((await report({type:'finished',result:'candidate',revision:rev})).status,400);
+  assert.equal((await report({type:'finished',result:'cloud_review',cloud_summary_sha256:'a'.repeat(64),cloud_summary_bytes:123})).status,200);
+  const finished=await get(one);
+  assert.equal(finished.lifecycle.state,'verifying');
+  assert.equal(finished.attempts[0].candidate_revision,undefined);
+  assert.equal(finished.attempts[0].cloud_task_id,'01a25c04-9968-7fe0-8e10-aa2d59576a36');
+  assert.equal(finished.attempts[0].cloud_review.summary_bytes,123);
+  assert.equal((await command(finished,'accept',{revision:rev,notes:'not a candidate'})).status,409);
+});
+
+test('only a capable worker claims a pinned model and effort; cloud effort is refused',async t=>{
+  const {call,register,command,get}=setup(t,{cloudEnabled:true,selectorsEnabled:true});
+  const one=await register('Qualified worker only');
+  const two=await register('Cloud excludes effort');
+  const disabled=setup(t);
+  const blocked=await disabled.register('Selectors disabled');
+  assert.equal((await disabled.command(blocked,'admit',{executor:'codex',execution_model:'gpt-6-astra'})).status,409);
+  assert.equal((await command(one,'admit',{executor:'codex',execution_model:'gpt-5.6-luna',execution_thinking:'ultra'})).status,400);
+  assert.equal((await command(two,'admit',{executor:'codex_cloud',execution_model:'gpt-6.2-astra',execution_thinking:'high'})).status,400);
+  assert.equal((await command(one,'admit',{executor:'codex',execution_model:'constructor'})).status,400);
+  const admitted=await command(one,'admit',{executor:'codex',execution_model:'gpt-5.6-luna',execution_thinking:'low'});
+  assert.equal(admitted.status,200);
+  const op=()=>crypto.randomUUID();
+  const claim=opts=>call({op:'claim',operation_id:op(),...opts},'worker');
+  assert.equal((await claim({})).body.claim,null);
+  const started=(await claim({execution_selectors:true})).body.claim;
+  assert.equal(started.attempt.execution_model,'gpt-5.6-luna');
+  assert.equal(started.attempt.execution_thinking,'low');
+  const live=await get(one);
+  assert.equal((await command(live,'configure_execution',{execution_thinking:'max'})).status,409);
+  const session_id=op();
+  const report=thinking=>call({op:'report',operation_id:op(),task_id:one.task.id,attempt_id:started.attempt.id,lease:started.lease,
+    report:{type:'heartbeat',session_id,execution_identity:{model:'gpt-5.6-luna',provider:'openai',thinking,source:'codex_app_server_thread_start'}}},'worker');
+  assert.equal((await report('low')).status,200);
+  assert.equal((await report('medium')).status,400);
+  assert.equal((await get(one)).attempts[0].execution_identity.thinking,'low');
+  assert.equal((await command(two,'admit',{executor:'codex_cloud',execution_model:'gpt-6.2-astra'})).status,200);
+  assert.equal((await claim({executor:'codex_cloud'})).body.claim,null);
+  assert.equal((await claim({executor:'codex_cloud',execution_selectors:true})).body.claim.attempt.execution_model,'gpt-6.2-astra');
 });

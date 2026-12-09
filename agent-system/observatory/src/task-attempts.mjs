@@ -59,7 +59,9 @@ export function attemptJournal(attempt, events, receipts, evidence) {
     status:event.state,metrics:event.measurements??[],
   });
   for (const item of operationsForAttempt) entries.set('audit:'+item.operation_id,{
-    at:item.at,source:'Task Engine',title:operations[item.kind]??item.kind??item.type,
+    at:item.at,source:'Task Engine',title:attempt.cloud_review && item.kind==='finished'
+      ?'Cloud result ready to review':attempt.cloud_review && item.kind==='reject'
+        ?'Cloud result dismissed':operations[item.kind]??item.kind??item.type,
     status:item.state,reason:item.reason,metrics:[],
   });
   const evidenceRecords = evidence.filter(item=>attemptMatchesEvidence(attempt,item));

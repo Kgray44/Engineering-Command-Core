@@ -113,7 +113,7 @@ export function createWorker({ assets, validate, sourceRevision, validateEvent, 
       catch (cause) { return error('Invalid Task request', cause instanceof RangeError ? 413 : 400); }
       const access=owner===env.OBSERVATORY_TASK_ENGINE_OWNER_ID?'owner':'agent';
       const result=await taskOperation({
-        db:env.DB,owner,namespace,body,validate,revision:()=>taskRevision(env),access,repository,projectAware:Boolean(application),
+        db:env.DB,owner,namespace,body,validate,revision:()=>taskRevision(env),access,repository,projectAware:Boolean(application),cloudEnabled:env.OBSERVATORY_CODEX_CLOUD==='enabled', selectorsEnabled:env.OBSERVATORY_CODEX_SELECTORS==='enabled',
       });
       if (body.op==='list'&&result.status===200&&access==='owner') {
         const codex=isTaskWorkerKey(env.OBSERVATORY_TASK_WORKER_KEY)?'configured':'not_configured';

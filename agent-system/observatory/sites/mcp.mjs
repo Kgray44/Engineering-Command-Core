@@ -72,7 +72,7 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
      ? await integrationOperation({ db: env.DB, owner, namespace, body: args.request, worker: access === 'worker',
        access:{...integrationAccess(env,owner,namespace),ci_enabled:Boolean(rerunJob)},rerunJob,
        github:githubIntegration(fetcher,env.GITHUB_READ_TOKEN,undefined,undefined,repository),repository })
-     : await taskOperation({ db: env.DB, owner, namespace, body: args.request, validate, access, revision: taskRevision, repository, projectAware:Boolean(application) });
+     : await taskOperation({ db: env.DB, owner, namespace, body: args.request, validate, access, revision: taskRevision, repository, projectAware:Boolean(application), cloudEnabled:env.OBSERVATORY_CODEX_CLOUD==='enabled', selectorsEnabled:env.OBSERVATORY_CODEX_SELECTORS==='enabled' });
    return result({status:response.status,...response.body},response.status>=400);
   }
   if(name==='sync_task_telemetry'){

@@ -788,3 +788,15 @@ test('retry queue guidance follows canonical state while the previous failure re
   const verifying = {...canonical,lifecycle:{...lifecycle,state:'verifying'}};
   assert.equal(taskNextAction(verifying).section,'task-evidence');
 });
+test('a Cloud receipt is presented as a result, never as a merge candidate', () => {
+  const at='2026-12-09T18:36:29.000Z';
+  const task={id:'task_cloud_review',created_at:at,title:'Read-only Cloud inspection'};
+  const attempt={id:'attempt_cloud_review',task_id:task.id,executor:'codex_cloud',attempt_number:1,
+    revision:'a'.repeat(40),started_at:at,finished_at:at,state:'verifying',
+    cloud_review:{summary_sha256:'b'.repeat(64),summary_bytes:150,base_verified:false}};
+  const receipt={operation_id:'cloud-finish',kind:'finished',at,attempt_id:attempt.id,state:'verifying'};
+  const timeline=buildTaskTimeline({task,attempts:[attempt],audits:[receipt]});
+  assert.equal(timeline.find(row=>row.id==='audit:cloud-finish').title,'Cloud result ready to review');
+  assert.equal(attemptJournal(attempt,[],[receipt],[]).events[0].title,'Cloud result ready to review');
+  assert.match(taskExecutionStatus({taskId:task.id,state:'verifying',attempt}).description,/No merge candidate/);
+});
