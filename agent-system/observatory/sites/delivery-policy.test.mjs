@@ -64,7 +64,7 @@ test('automatic delivery selects only the next currently authorized step',()=>{
   assert.equal(plan({...ready,stopped:true}),null);
 });
 
-test('delivery poll versions the same candidate through publication and protected merge, and respects a changed switch',async t=>{
+for (const verifierGranted of [false,true]) test('delivery poll versions exact candidate through protected merge: '+(verifierGranted?'explicit verifier grant':'accepted Task'),async t=>{
   const sqlite=new DatabaseSync(':memory:');
   t.after(()=>sqlite.close());
   for(const file of ['0000_proposals','0003_proposal_publication','0004_cached_proposal_revision','0007_proposal_controls',
@@ -79,9 +79,9 @@ test('delivery poll versions the same candidate through publication and protecte
   let state='checking',uploaded=false;
   const access={automatic_delivery_enabled:true,automatic_delivery_since:'2026-12-10T14:00:00.000Z', automatic_delivery_tasks:[task],
     publish_enabled:true, merge_enabled:true, ci_enabled:true,transfer_enabled:true};
-  const taskRecord={id:task,repository:repo,owner_acceptance:'accepted'};
-  const engine={state:'completed',event:{operation_id:crypto.randomUUID()},accepted_at:new Date(now).toISOString(),attempts:[{
-    id:attempt,state:'succeeded',revision:base,candidate_revision:candidate,branch:'codex/candidate',session_id:implementation,
+  const taskRecord={id:task,repository:repo,owner_acceptance:verifierGranted?'not_reviewed':'accepted'};
+  const engine={state:verifierGranted?'verifying':'completed',event:{operation_id:crypto.randomUUID()},accepted_at:new Date(now).toISOString(),attempts:[{
+    id:attempt,executor:'codex',state:verifierGranted?'verifying':'succeeded',revision:base,candidate_revision:candidate,branch:'codex/candidate',session_id:implementation,finished_at:new Date(now).toISOString(),
   }]};
   sqlite.prepare('INSERT INTO proposals(owner_id,namespace,task_id,created_at,record,version,engine) VALUES(?,?,?,?,?,?,?)')
     .run('owner','live',task,new Date(now).toISOString(),JSON.stringify(taskRecord),5,JSON.stringify(engine));
@@ -103,13 +103,22 @@ test('delivery poll versions the same candidate through publication and protecte
     },
   };
   const run=(body,extra={})=>integrationOperation({db,owner:'owner',namespace:'live',repository:repo,access,body,github,now,...extra});
-  const tick=(extra={})=>run({op:'delivery_tick',operation_id:crypto.randomUUID(),...extra},{worker:true});
+  const tick=(extra={})=>run({op:'delivery_tick',operation_id:crypto.randomUUID(),...extra},{worker:true,deliveryWorker:true});
   assert.equal((await run({op:'delivery_tick',operation_id:crypto.randomUUID()})).status,403);
+  assert.equal((await run({op:'delivery_tick',operation_id:crypto.randomUUID()}, {worker:true})).status,403);
   addReview(3); // review is too old for this Task version
   assert.equal((await tick()).body.step,null);
   addReview(4);
-  assert.equal((await run({op:'delivery_tick',operation_id:crypto.randomUUID()}, {worker:true,access:{...access,automatic_delivery_tasks:[]}})).body.step,null);
+  assert.equal((await run({op:'delivery_tick',operation_id:crypto.randomUUID()}, {worker:true,deliveryWorker:true,access:{...access,automatic_delivery_tasks:[]}})).body.step,null);
   assert.equal((await tick({task_ids:['task_'+crypto.randomUUID()]})).body.step,null);
+  if (verifierGranted) {
+    assert.equal((await tick()).body.step,null,'independent review alone cannot authorize publication');
+    access.automatic_delivery_verifier_grant={task_id:task,repository:repo,spec_version:1,expires_at:now+3600_000};
+    assert.equal((await tick()).body.step,null,'preauthorizing delivery does not allow a stale Verifier report');
+    addReview(5);
+    assert.equal((await run({op:'delivery_tick',operation_id:crypto.randomUUID()}, {worker:true,deliveryWorker:true,
+      access:{...access,automatic_delivery_verifier_grant:{...access.automatic_delivery_verifier_grant,spec_version:2}}})).body.step,null);
+  }
   const registered=await tick();
   assert.equal(registered.body.step,'start');
   now+=30_001;
@@ -125,6 +134,18 @@ test('delivery poll versions the same candidate through publication and protecte
   assert.equal(job.task.tree_sha,tree);
   const host=(op,expected_version,values)=>run({op,operation_id:crypto.randomUUID(),id:job.integration_id,
     claim_id:job.claim_id,worker_id,expected_version,...values},{worker:true,deliveryWorker:true});
+  if (verifierGranted) {
+    const manual=await run({op:'publish',operation_id:crypto.randomUUID(),id:job.integration_id,
+      expected_version:job.version,head_sha:candidate});
+    assert.equal(manual.status,409,'a foreground request cannot reuse the worker grant');
+    const expired=await run({op:'integration_begin',operation_id:crypto.randomUUID(),id:job.integration_id,
+      expected_version:job.version,claim_id:job.claim_id,worker_id,tree_sha:tree},{worker:true,deliveryWorker:true,
+      access:{...access,automatic_delivery_verifier_grant:{...access.automatic_delivery_verifier_grant,expires_at:now}}});
+    assert.equal(expired.status,403,'an expired grant cannot authorize transfer');
+    const expiredReplay=await run(claim,{worker:true,deliveryWorker:true,
+      access:{...access,automatic_delivery_verifier_grant:{...access.automatic_delivery_verifier_grant,expires_at:now}}});
+    assert.equal(expiredReplay.body.job,null,'an expired grant cannot replay a transfer lease');
+  }
   assert.equal((await run({op:'save_delivery_policy',expected_version:0,settings:{...all,auto_pr:false}})).status,200);
   assert.equal((await host('integration_begin',job.version,{tree_sha:tree})).status,409);
   assert.equal((await run({op:'save_delivery_policy',expected_version:1,settings:all})).status,200);
@@ -137,6 +158,18 @@ test('delivery poll versions the same candidate through publication and protecte
   const verified=await host('integration_report',sending.body.run.version,{status:'submitted'});
   assert.equal(verified.body.run.transfer.status,'verified');
   now+=30_001;
+  if(verifierGranted) {
+    let observedClock=now;
+    const expiredInFlight=await run({op:'delivery_tick',operation_id:crypto.randomUUID()},{
+      worker:true,deliveryWorker:true,clock:()=>observedClock,
+      github:{...github,publicationSource:async everywhere=>{
+        observedClock=access.automatic_delivery_verifier_grant.expires_at;
+        return github.publicationSource(everywhere);
+      }},
+    });
+    assert.ok(expiredInFlight.status>=400 || expiredInFlight.body.step===null);
+    assert.equal(opened,0,'a grant expiring during GitHub lookup cannot open a PR');
+  }
   const published=await tick();
   assert.equal(published.body.step,'publish');
   assert.equal(opened,1);
@@ -157,6 +190,8 @@ test('delivery poll versions the same candidate through publication and protecte
   const post=await tick();
   assert.equal(post.body.step,'verify_landed');
   assert.equal(post.body.run.landed_ci.state,'passed');
+  assert.equal(JSON.parse(sqlite.prepare('SELECT record FROM proposals WHERE task_id=?').get(task).record).owner_acceptance,
+    verifierGranted?'not_reviewed':'accepted');
   assert.equal((await tick()).body.step,null);
 });
 
@@ -199,4 +234,9 @@ test('scheduled writes default to no Tasks and only allow an explicit bounded sc
   assert.deepEqual(scope(JSON.stringify([id])),[id]);
   assert.equal(scope('all'),null);
   assert.equal(integrationAccess(env,'other','live').automatic_delivery_enabled,undefined);
+  const grant={task_id:id,repository:'Kgray44/Aetherwake',spec_version:1,expires_at:Date.parse('2026-12-10T15:00:00Z')};
+  const readGrant=value=>integrationAccess({...env,OBSERVATORY_AUTOMATIC_DELIVERY_VERIFIER_GRANT:value},'owner','live').automatic_delivery_verifier_grant;
+  assert.deepEqual(readGrant(JSON.stringify(grant)),grant);
+  for (const value of ['all','{}',JSON.stringify({...grant,spec_version:0}),JSON.stringify({...grant,task_id:'*'})])
+    assert.equal(readGrant(value),null);
 });
