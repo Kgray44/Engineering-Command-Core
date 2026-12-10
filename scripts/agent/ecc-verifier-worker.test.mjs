@@ -49,3 +49,16 @@ test('uncertain native start is left for reconciliation and is not resubmitted',
   const result=await runVerifierCycle({store,transport:()=>assert.fail('unexpected dispatch'),resolveWorkspace:()=>assert.fail('unexpected checkout')});
   assert.equal(result.status,'reconciliation_required');
 });
+
+test('Windows selects explicit MXC and the narrow named profile, never generic fallback',()=>{
+  const ROOT=String.raw`C:\Windows`, GIT=String.raw`C:\Program Files\Git`, NODE=String.raw`C:\Program Files\nodejs`;
+  const {args,env}=verifierCommand({cwd:'D:/isolated',schema:'D:/answer.json',windowsIsolation:{gitRoot:GIT,nodeRoot:NODE},
+    parentEnv:{SystemRoot:ROOT,PATH:'system',ECC_VERIFIER_WORKER_KEY:'never share this'}});
+  assert.ok(args.includes('windows.sandbox="mxc"'));
+  assert.ok(args.includes('default_permissions="ecc-review"'));
+  assert.match(args.find(x=>x.startsWith('permissions.ecc-review.filesystem=')), /":root" = "deny"/);
+  assert.ok(args.includes('permissions.ecc-review.network.enabled=false'));
+  assert.ok(!args.includes('--sandbox'));
+  assert.equal(env.ECC_VERIFIER_WORKER_KEY,undefined);
+  assert.throws(()=>verifierCommand({cwd:'D:/isolated',schema:'D:/answer.json',windowsIsolation:{gitRoot:GIT,nodeRoot:NODE},parentEnv:{}}),/tool roots/);
+});

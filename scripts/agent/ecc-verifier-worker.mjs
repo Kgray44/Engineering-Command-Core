@@ -1,4 +1,5 @@
 import {execFileSync, spawn} from 'node:child_process';
+import {win32} from 'node:path';
 import {readline} from './verifier-line-reader.mjs';
 
 const sha = /^[a-f0-9]{40}$/;
@@ -6,13 +7,32 @@ const session = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const efforts=new Set(['low','medium','high','xhigh','max','ultra']);
 const usageKeys=['input_tokens','cached_input_tokens','output_tokens','reasoning_output_tokens'];
 const envKeys=new Set(['PATH','HOME','USERPROFILE','LOCALAPPDATA','APPDATA','SYSTEMROOT','SYSTEMDRIVE','TEMP','TMP','TMPDIR','LANG','LC_ALL','PATHEXT','COMSPEC','CODEX_HOME','XDG_CONFIG_HOME','XDG_DATA_HOME']);
-export function verifierCommand({cwd,schema,model,thinking,parentEnv=process.env}) {
+export function verifierCommand({cwd,schema,model,thinking,parentEnv=process.env,windowsIsolation}) {
   if (typeof cwd!=='string'||typeof schema!=='string'||(model!==undefined&&!/^[\w.-]{1,90}$/.test(model))||
       (thinking!==undefined&&!efforts.has(thinking))) throw Error('Invalid verifier execution settings');
+  const env=Object.fromEntries(Object.entries(parentEnv).filter(([key])=>envKeys.has(key.toUpperCase())));
+  let profileArgs=[], sandboxArgs=['--sandbox','read-only'];
+  if(windowsIsolation) {
+    const {gitRoot,nodeRoot}=windowsIsolation;
+    const windowsRoot=Object.entries(env).find(([key])=>key.toUpperCase()==='SYSTEMROOT')?.[1];
+    if(![gitRoot,nodeRoot,windowsRoot].every(path=>typeof path==='string'&&win32.isAbsolute(path)&&!/[\r\n;]/.test(path)))
+      throw Error('Explicit Windows verifier tool roots required');
+    const quote=JSON.stringify;
+    const gitRootToml=quote(gitRoot.replaceAll('\\','/'));
+    const nodeRootToml=quote(nodeRoot.replaceAll('\\','/'));
+    const filesystem='{ ":root" = "deny", ":minimal" = "read", ":workspace_roots" = { "." = "read" }, '+
+      gitRootToml+' = "read", '+nodeRootToml+' = "read" }';
+    profileArgs=['-c','windows.sandbox="mxc"','-c','default_permissions="ecc-review"',
+      '-c','permissions.ecc-review.filesystem='+filesystem,'-c','permissions.ecc-review.network.enabled=false',
+      '-c','shell_environment_policy.inherit="none"','-c','shell_environment_policy.set.SYSTEMROOT='+quote(windowsRoot),
+      '-c','shell_environment_policy.set.PATH='+quote(win32.join(gitRoot,'cmd')+';'+nodeRoot+';'+win32.join(windowsRoot,'System32')),
+      '-c','web_search="disabled"'];
+    sandboxArgs=[];
+  }
   return {
-    args:['--ask-for-approval','never','exec','--ignore-user-config','--sandbox','read-only','--cd',cwd,'--json','--output-schema',schema,
+    args:['--ask-for-approval','never',...profileArgs,'exec','--ignore-user-config','--ignore-rules',...sandboxArgs,'--cd',cwd,'--json','--output-schema',schema,
       ...(model?['--model',model]:[]),...(thinking?['-c','model_reasoning_effort="'+thinking+'"']:[]),'-'],
-    env:Object.fromEntries(Object.entries(parentEnv).filter(([key])=>envKeys.has(key.toUpperCase()))),
+    env,
   };
 }
 
@@ -43,8 +63,9 @@ function pin(git,cwd,claim) {
   return tree;
 }
 
-export async function executeVerifier({claim,cwd,schema,codex='codex',git='git',model,thinking,timeoutMs=20*60_000,signal}) {
+export async function executeVerifier({claim,cwd,schema,codex='codex',git='git',model,thinking,timeoutMs=20*60_000,signal,windowsIsolation}) {
   if(!Number.isSafeInteger(timeoutMs)||timeoutMs<1000||timeoutMs>40*60_000) throw Error('Verifier time limit out of range');
+  if(process.platform==='win32'&&!windowsIsolation) throw Error('An isolated Windows verifier profile is required');
   const tree=pin(git,cwd,claim);
   const prompt=[
     'Independently review the pinned source. You are not its author. Do not modify source, use credentials, change policy, publish, approve or merge anything.',
@@ -55,7 +76,7 @@ export async function executeVerifier({claim,cwd,schema,codex='codex',git='git',
       revision:claim.revision,tree,objective:claim.objective,instructions:claim.instructions,criteria:claim.criteria,spec_version:claim.spec_version,
       acceptance:claim.acceptance,prerequisites:claim.prerequisites,addenda:claim.addenda}),
   ].join('\n');
-  const {args,env}=verifierCommand({cwd,schema,model,thinking});
+  const {args,env}=verifierCommand({cwd,schema,model,thinking,windowsIsolation});
   const start=Date.now();
   const proc=spawn(codex,args,{cwd,env,stdio:['pipe','pipe','ignore'],windowsHide:true,
     signal:signal?AbortSignal.any([signal,AbortSignal.timeout(timeoutMs)]):AbortSignal.timeout(timeoutMs)});

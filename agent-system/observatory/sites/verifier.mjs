@@ -39,7 +39,7 @@ function validatedReport(report, snapshot) {
     for (const proof of item.evidence) {
       if (!proof || !['source','test','native','artifact'].includes(proof.type) || !bounded(proof.detail,700) ||
           !bounded(proof.path,300) || !/^[A-Za-z0-9_./@+:-]+$/.test(proof.path) ||
-          !proof.path.split('/').every(s=>s!=='.'&&s!=='..') || proof.path.startsWith('/')) return null;
+          (!(proof.type==='source'&&proof.path==='.') && !proof.path.split('/').every(s=>s.length&&s!=='.'&&s!=='..')) || proof.path.startsWith('/')) return null;
       evidence.push({type:proof.type,path:proof.path,detail:proof.detail});
     }
     if (item.repair!=null && !bounded(item.repair,1200)) return null;
@@ -149,10 +149,18 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
       if (row) return claimBody(row);
       if(taskValidate) {
         const {results:repairs}=await q(`${select} WHERE ${whereScope} AND state='repair-required'
-          AND policy_id IS NOT NULL AND ${sourceCurrent} ORDER BY updated_at,id LIMIT 8`,...args).all();
-        for(const repair of repairs) await taskOperation({db,owner,namespace,repository,access:'verifier',validate:taskValidate,
+          AND policy_id IS NOT NULL AND ${sourceCurrent}
+          AND EXISTS (SELECT 1 FROM verifier_policies p WHERE p.owner_id=v.owner_id AND p.namespace=v.namespace
+            AND p.repository=v.repository AND p.task_id=v.task_id AND p.id=v.policy_id AND p.expires_at>?
+            AND json_extract(p.configuration,'$.max_repairs')>0)
+          ORDER BY COALESCE(repair_checked_at,0),updated_at,id LIMIT 8`,...args,now).all();
+        for(const repair of repairs) {
+          const attempt=await taskOperation({db,owner,namespace,repository,access:'verifier',validate:taskValidate,
           projectAware:true,now,body:{op:'command',task_id:repair.task_id,expected_version:repair.task_version,operation_id:repair.id,
             action:{type:'continue_candidate',attempt_id:repair.attempt_id,revision:repair.revision}}});
+          if(attempt.status===409) await q(`UPDATE verifier_reviews SET repair_checked_at=? WHERE ${scope} AND id=? AND report_digest=?`,
+            now,...args,repair.id,repair.report_digest).run();
+        }
       }
       const {results:eligible}=await q(`SELECT p.task_id,p.engine FROM verifier_policies k
         JOIN proposals p ON p.owner_id=k.owner_id AND p.namespace=k.namespace AND p.task_id=k.task_id

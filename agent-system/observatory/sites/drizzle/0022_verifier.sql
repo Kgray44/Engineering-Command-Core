@@ -14,6 +14,7 @@ CREATE TABLE verifier_reviews (
   snapshot TEXT NOT NULL,
   report TEXT,
   report_digest TEXT,
+  repair_checked_at INTEGER,
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (owner_id, namespace, repository, id),
   UNIQUE (owner_id, namespace, repository, receipt),

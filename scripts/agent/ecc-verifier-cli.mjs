@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import {mkdir,open,readFile,realpath,rm,stat} from 'node:fs/promises';
-import {join,isAbsolute,relative,sep} from 'node:path';
+import {join,isAbsolute,relative,sep,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {openCommandCoreStageConnector} from './command-core-stage-connector.mjs';
 import {atomicWriteFile} from './ecc-cloud-worker-fs.mjs';
@@ -13,6 +13,9 @@ export async function runOnce(env=process.env) {
   const app=env.ECC_VERIFIER_APPLICATION;
   const state=env.ECC_VERIFIER_STATE;
   const workspaces=env.ECC_VERIFIER_WORKSPACES;
+  const gitBin=env.ECC_VERIFIER_GIT_BIN;
+  const codexBin=env.ECC_VERIFIER_CODEX_BIN;
+  if(process.platform==='win32'&&(!gitBin||!isAbsolute(gitBin)||!codexBin||!isAbsolute(codexBin))) throw Error('Windows verifier requires explicit trusted Git and modern Codex executables');
   const url=new URL(env.ECC_VERIFIER_ENDPOINT);
   if (!Object.hasOwn(repos,app)||!state||!workspaces||
       !isAbsolute(state)||!isAbsolute(workspaces)||!url.hostname.endsWith('.chatgpt.site')) throw Error('Verifier configuration invalid');
@@ -41,7 +44,8 @@ export async function runOnce(env=process.env) {
         try {cwd=await realpath(path);} catch(e){if(e.code==='ENOENT')return null;throw e;}
         const within=relative(workspaceRoot,cwd);
         if(!within||within==='..'||within.startsWith('..'+sep)||isAbsolute(within)) throw Error('Verifier workspace escaped its admitted root');
-        return {cwd,schema:fileURLToPath(new URL('./verifier-answer.schema.json',import.meta.url)),
+        return {cwd,...(gitBin?{git:gitBin}:{}),...(codexBin?{codex:codexBin}:{}),...(process.platform==='win32'?
+          {windowsIsolation:{gitRoot:dirname(dirname(gitBin)),nodeRoot:dirname(process.execPath)}}:{}),schema:fileURLToPath(new URL('./verifier-answer.schema.json',import.meta.url)),
           timeoutMs:Math.min(20*60_000,Math.max(1000,Date.parse(claim.lease_until)-Date.now()-2000))};
       },
     });
