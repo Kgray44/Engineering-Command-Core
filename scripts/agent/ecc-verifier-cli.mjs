@@ -5,7 +5,7 @@ import {fileURLToPath} from 'node:url';
 import {openCommandCoreStageConnector} from './command-core-stage-connector.mjs';
 import {atomicWriteFile} from './ecc-cloud-worker-fs.mjs';
 import {runVerifierCycle} from './ecc-verifier-worker.mjs';
-import {prepareVerifierCustody} from './ecc-verifier-custody.mjs';
+import {prepareVerifierCustody,verifierCustodyBudget} from './ecc-verifier-custody.mjs';
 
 const repos={aetherwake:'Kgray44/Aetherwake',voyagewright:'Kgray44/treasurehuntSoT'};
 const taskPattern=/^task_[0-9a-f-]{36}$/;
@@ -49,11 +49,11 @@ export async function runOnce(env=process.env) {
         if(claim.repository!==repos[app]||!taskPattern.test(claim.task_id??'')) throw Error('Verifier claim scope mismatch');
         let cwd;
         if(implementationRoot) {
-          const expires=Date.parse(claim.lease_until)-Date.now()-2000;
-          if(!Number.isFinite(expires)||expires<=0) return null;
+          const budget=verifierCustodyBudget(claim.lease_until);
+          if(budget<=0) return null;
           const snapshot=await prepareVerifierCustody({sourceRoot:implementationRoot,targetRoot:workspaceRoot,
             gitBin,claim,application:app,repository:repos[app],registryPath,systemDrive:env.SystemDrive,
-            signal:AbortSignal.timeout(Math.min(expires,120_000))});
+            signal:AbortSignal.timeout(budget)});
           if(!snapshot) return null;
           cwd=snapshot.cwd;
         } else {
@@ -75,8 +75,14 @@ export async function runOnce(env=process.env) {
 }
 
 if(process.argv[1]&&fileURLToPath(import.meta.url)===process.argv[1]){
-  runOnce().then(value=>console.log(JSON.stringify(value)),()=>{
-    console.error('Verifier invocation did not complete. Reconcile the private supervisor state before retrying.');
+  runOnce().then(value=>console.log(JSON.stringify(value)),error=>{
+    if(error?.code==='custody_interrupted') {
+      const stage=['fetch','checkout','init','update-ref','config','show','merge-base','rev-list','ls-tree','remote','rev-parse','status']
+        .includes(error.custodyStage)?error.custodyStage:'unknown';
+      console.error('Verifier custody interrupted during '+stage+'. Partial custody was not reused or removed.');
+    } else if(error?.code==='custody_reconciliation_required') {
+      console.error('Verifier custody has an unsealed prior attempt. Reconcile it before another transfer.');
+    } else console.error('Verifier invocation did not complete. Reconcile the private supervisor state before retrying.');
     process.exitCode=1;
   });
 }

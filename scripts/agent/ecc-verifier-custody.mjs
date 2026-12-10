@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { lstat, mkdir, mkdtemp, readFile, realpath, readdir, rm, statfs, writeFile } from 'node:fs/promises';
-import { delimiter, dirname, isAbsolute, join, normalize, parse, relative, sep } from 'node:path';
+import { basename, delimiter, dirname, isAbsolute, join, normalize, parse, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 
@@ -12,6 +12,14 @@ const attempt = /^attempt_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const defaultRepos = Object.freeze({aetherwake:'Kgray44/Aetherwake',voyagewright:'Kgray44/treasurehuntSoT'});
 const platformEnv = new Set(['PATH','PATHEXT','SYSTEMROOT','WINDIR','SYSTEMDRIVE','TMP','TEMP','TMPDIR','LANG','LC_ALL']);
 const giB=1024n**3n, miB=1024n**2n, floor=30n*giB, minimumReserve=4n*giB;
+const maxCustodyMs=8*60_000;
+const reviewReserveMs=2*60_000+2000;
+
+export function verifierCustodyBudget(leaseUntil,now=Date.now()) {
+  const left=Date.parse(leaseUntil)-now-reviewReserveMs;
+  return Number.isFinite(left)?Math.max(0,Math.min(maxCustodyMs,left)):0;
+}
+
 const nullDevice = process.platform==='win32' ? 'NUL' : '/dev/null';
 const samePath = (a,b) => process.platform==='win32' ? normalize(a).toLowerCase()===normalize(b).toLowerCase() : a===b;
 const within = (a,b) => {
@@ -45,20 +53,22 @@ export async function verifierStorageReady({targetRoot,systemDrive,requiredBytes
   const receipts=await Promise.all(paths.map(path=>statfs(path,{bigint:true})));
   return receipts.every((disk,index)=>disk.bavail*disk.bsize>=floor+(index===0?requiredBytes:0n));
 }
-function safeGit(gitBin,signal) {
+function safeGit(gitBin,signal,run) {
   const env={...Object.fromEntries(Object.entries(process.env).filter(([key])=>platformEnv.has(key.toUpperCase()))),
     GIT_CONFIG_NOSYSTEM:'1', GIT_CONFIG_GLOBAL:nullDevice, GIT_TERMINAL_PROMPT:'0', GIT_NO_REPLACE_OBJECTS:'1',
     GIT_NO_LAZY_FETCH:'1', GIT_OPTIONAL_LOCKS:'0', GIT_LFS_SKIP_SMUDGE:'1'};
   return async (cwd,args,{timeout=30_000,maxBuffer=16*1024*1024}={})=>{
     try {
-      return (await runFile(gitBin,['--no-optional-locks','-c','core.hooksPath='+nullDevice,'-c','core.fsmonitor=false',
+      return (await run(gitBin,['--no-optional-locks','-c','core.hooksPath='+nullDevice,'-c','core.fsmonitor=false',
         '-c','core.longpaths=true','-c','core.autocrlf=false','-c','core.protectNTFS=true','-c','core.protectHFS=true',
         '-c','protocol.allow=never','-c','protocol.file.allow=always','-c','fetch.recurseSubmodules=false',
         '-c','gc.auto=0','-c','maintenance.auto=false','-c','fetch.fsckObjects=true','-C',cwd,...args],
       {encoding:'utf8',env,signal,timeout,maxBuffer,windowsHide:true})).stdout.trimEnd();
     } catch (error) {
       // No child output or filesystem paths in diagnostic errors.
-      throw Object.assign(Error('Verifier custody Git validation failed: '+args[0]),{causeCode:error.code});
+      const interrupted=error.killed===true||signal?.aborted||['ABORT_ERR','ETIMEDOUT','ERR_CHILD_PROCESS_STDIO_MAXBUFFER'].includes(error.code);
+      throw Object.assign(Error('Verifier custody Git '+(interrupted?'interrupted: ':'validation failed: ')+args[0]),
+        {causeCode:error.code,custodyStage:args[0],...(interrupted?{code:'custody_interrupted'}:{})});
     }
   };
 }
@@ -173,7 +183,9 @@ async function planSnapshot(git,capsule,claim) {
 }
 
 async function checkSealed({git,home,cwd,seal}) {
-  const given=await metadata(join(home,'seal.json'),4096);
+  const given=await metadata(join(home,'seal.json'),4096,{optional:true});
+  if(given===null) throw Object.assign(Error('Verifier custody requires reconciliation before another transfer'),
+    {code:'custody_reconciliation_required'});
   const prior=JSON.parse(given);
   if(!['application','repository','task_id','attempt_id','revision','base_revision'].every(key=>prior?.[key]===seal[key])||
       !sha.test(prior.tree??'')||(seal.tree!==null&&prior.tree!==seal.tree)) throw Error('Verifier custody seal identity mismatch');
@@ -190,7 +202,7 @@ async function checkSealed({git,home,cwd,seal}) {
 
 /** Opt-in host trust: copy exact registered Git objects only; never execute candidate config, hooks or remotes. */
 export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim,application,repository,registryPath,
-  checkStorage=verifierStorageReady,systemDrive=process.env.SystemDrive,signal}) {
+  checkStorage=verifierStorageReady,systemDrive=process.env.SystemDrive,signal,run=runFile,remove=rm}) {
   if(!Object.hasOwn(defaultRepos,application)||repository!==defaultRepos[application]||claim?.repository!==repository||
       !task.test(claim.task_id??'')||!attempt.test(claim.attempt_id??'')||!sha.test(claim.revision??'')||
       !sha.test(claim.base_revision??'')||!isAbsolute(sourceRoot)||!isAbsolute(targetRoot)||!isAbsolute(gitBin)||
@@ -203,7 +215,7 @@ export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim
   if(samePath(sourceRoot,targetRoot)||within(sourceRoot,targetRoot)||within(targetRoot,sourceRoot)||
       samePath(parse(sourceRoot).root,sourceRoot)||samePath(parse(targetRoot).root,targetRoot)||
       within(sourceRoot,gitBin)||within(targetRoot,gitBin)) throw Error('Verifier custody roots are not isolated');
-  const git=safeGit(gitBin,signal);
+  const git=safeGit(gitBin,signal,run);
   const reserve=requiredBytes=>checkStorage({targetRoot,systemDrive,requiredBytes});
   if(!await reserve(0n))return null;
   const seal={application,repository,task_id:claim.task_id,attempt_id:claim.attempt_id,revision:claim.revision,
@@ -220,7 +232,7 @@ export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim
   // Fresh capsule reads only the exact source's object directory, not its config or refs.
   // Intentionally declare the base shallow in the capsule to bound unrelated history.
   const capsule=await mkdtemp(join(appPath,'.transport-'));
-  let ownsHome=false,complete=false;
+  let ownsHome=false,complete=false,interrupted=false;
   try {
     await git(capsule,['init','--bare','--template=']);
     await writeFile(join(capsule,'objects','info','alternates'),identity.objects.replaceAll('\\','/')+'\n',{flag:'wx',mode:0o600});
@@ -236,10 +248,10 @@ export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim
     if(process.platform==='win32') await git(cwd,['config','--local','core.longpaths','true']);
     // No source remotes, no hooks, no copied worktree metadata or environment.
     await git(cwd,['fetch','--update-shallow','--no-tags','--no-recurse-submodules','--no-write-fetch-head',
-      pathToFileURL(capsule).href,'refs/heads/candidate:refs/ecc/candidate'],{timeout:120_000});
+      pathToFileURL(capsule).href,'refs/heads/candidate:refs/ecc/candidate'],{timeout:maxCustodyMs});
     if(!enoughTime()||!await reserve(plan.checkoutBytes+64n*miB))return null;
     await git(cwd,['merge-base','--is-ancestor',claim.base_revision,claim.revision]);
-    await git(cwd,['checkout','--detach','--no-recurse-submodules',claim.revision],{timeout:120_000});
+    await git(cwd,['checkout','--detach','--no-recurse-submodules',claim.revision],{timeout:maxCustodyMs});
     if(!enoughTime()||!await reserve(0n))return null;
     const retained=await sourceIdentity({sourceRoot,claim,repository,git,registryPath});
     if(!retained||!samePath(retained.objects,identity.objects)||retained.revision!==identity.revision)
@@ -248,8 +260,24 @@ export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim
     const ready=await checkSealed({git,home,cwd,seal});
     complete=true;
     return ready;
+  } catch(error) {
+    interrupted=error.code==='custody_interrupted';
+    if(interrupted&&ownsHome) {
+      // A Windows upload-pack/index-pack child can survive an interrupted Git
+      // parent. Retain both sides without reusing or deleting the prior attempt.
+      await writeFile(join(home,'interrupted.json'),JSON.stringify({...seal,stage:error.custodyStage,capsule:basename(capsule)})+'\n',
+        {flag:'wx',mode:0o600}).catch(()=>{});
+    }
+    throw error;
   } finally {
-    if(await safeDir(capsule,{optional:true})) await rm(capsule,{recursive:true,force:true});
-    if(ownsHome&&!complete&&await safeDir(home,{optional:true})) await rm(home,{recursive:true,force:true});
+    if(!interrupted) {
+      // Cleanup must never mask a primary fault. A busy private scratch
+      // directory is retained; only these operation-owned paths are eligible.
+      const cleanup=async path=>{
+        if(await safeDir(path,{optional:true})) await remove(path,{recursive:true,force:true,maxRetries:3,retryDelay:200});
+      };
+      await cleanup(capsule).catch(()=>{});
+      if(ownsHome&&!complete) await cleanup(home).catch(()=>{});
+    }
   }
 }

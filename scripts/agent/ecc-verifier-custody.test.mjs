@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
-import {mkdtemp, mkdir, readFile, rm, symlink, writeFile} from 'node:fs/promises';
+import {execFile,execFileSync} from 'node:child_process';
+import {mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {isAbsolute, join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import test from 'node:test';
-import {prepareVerifierCustody} from './ecc-verifier-custody.mjs';
+import {promisify} from 'node:util';
+import {prepareVerifierCustody,verifierCustodyBudget} from './ecc-verifier-custody.mjs';
 
 const task='task_00000000-0000-4000-8000-000000000010';
 const attempt='attempt_00000000-0000-4000-8000-000000000020';
@@ -126,4 +127,50 @@ test('rejects committed gitlinks, leaves no partial snapshot, and ignores ambien
     const result=await prepareVerifierCustody(f.options);
     assert.equal(await readFile(join(result.cwd,'item.txt'),'utf8'),'exact candidate\n');
   } finally { if(old===undefined)delete process.env.GIT_CONFIG_COUNT; else process.env.GIT_CONFIG_COUNT=old; }
+});
+
+const nativeExec=promisify(execFile);
+const busy=()=>Object.assign(Error('Synthetic Windows busy directory'),{code:'EBUSY'});
+test('bounded custody allows the observed large-pack time without using the review reserve', ()=>{
+  const now=Date.UTC(2026,11,10,18,0,0);
+  const lease=ms=>new Date(now+ms).toISOString();
+  assert.equal(verifierCustodyBudget(lease(45*60_000),now),480_000);
+  assert.equal(verifierCustodyBudget(lease(5*60_000),now),178_000);
+  assert.equal(verifierCustodyBudget(lease(60_000),now),0);
+  assert.equal(verifierCustodyBudget('invalid',now),0);
+});
+test('an interrupted Git fetch and busy cleanup never overwrite or remove the old attempt', async t=>{
+  const f=await fixture(t);
+  let fetches=0,removals=0;
+  const run=async(bin,args,options)=>{
+    if(!args.includes('fetch'))return nativeExec(bin,args,options);
+    fetches++;
+    assert.equal(options.timeout,480_000);
+    // Actual Git finishes writing the exact object pack/ref. Simulate loss of
+    // its parent completion while a Windows pack helper still owns the trees.
+    await nativeExec(bin,args,options);
+    throw Object.assign(Error('synthetic timeout/lost completion'),{killed:true});
+  };
+  const options={...f.options,run,remove:async()=>{removals++;throw busy();}};
+  await assert.rejects(prepareVerifierCustody(options),{code:'custody_interrupted',custodyStage:'fetch'});
+  const app=join(f.targetRoot,'aetherwake');
+  const entries=await readdir(app);
+  assert.equal(entries.length,2);
+  assert.ok(entries.some(name=>name.startsWith('.transport-')));
+  const retained=join(app,entries.find(name=>!name.startsWith('.transport-')));
+  assert.equal(JSON.parse(await readFile(join(retained,'interrupted.json'),'utf8')).stage,'fetch');
+  assert.equal(git(join(retained,'checkout'),'rev-parse','refs/ecc/candidate'),f.revision);
+  await assert.rejects(readFile(join(retained,'seal.json')),{code:'ENOENT'});
+  await assert.rejects(prepareVerifierCustody(options),{code:'custody_reconciliation_required'});
+  assert.equal(fetches,1);
+  assert.equal(removals,0);
+});
+test('known failure still reports Git stage even if cleanup is busy', async t=>{
+  const f=await fixture(t);
+  let removals=0;
+  const run=(bin,args,options)=>args.includes('fetch')?
+    Promise.reject(Object.assign(Error('synthetic Git failure'),{code:128})):nativeExec(bin,args,options);
+  await assert.rejects(prepareVerifierCustody({...f.options,run,remove:async()=>{removals++;throw busy();}}),
+    {message:'Verifier custody Git validation failed: fetch',custodyStage:'fetch'});
+  assert.equal(removals,2);
 });
