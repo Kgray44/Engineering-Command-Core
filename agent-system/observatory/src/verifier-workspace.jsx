@@ -2,6 +2,7 @@ import React, {useEffect, useState} from 'react';
 import {ArrowLeft, ArrowRight, RefreshCw} from 'lucide-react';
 import {activityHref} from './github-activity.mjs';
 import {taskAttemptHref, taskHref} from './task-workspace.mjs';
+import {taskEngineRequest} from './task-engine-client.mjs';
 import './verifier-workspace.css';
 
 const states = {
@@ -29,6 +30,46 @@ const when = value => Number.isFinite(timestamp(value)) ?
   new Date(timestamp(value)).toLocaleString(undefined,{dateStyle:'medium',timeStyle:'short'}) : null;
 export const verifierHref = taskId => safeTaskId(taskId) ? '#verifier/'+encodeURIComponent(taskId) : '#verifier';
 
+function QueueCandidate({taskId,headers,reviews,onQueued}) {
+  const [candidate,setCandidate]=useState(null);
+  const [status,setStatus]=useState('');
+  useEffect(()=>{
+    const ctl=new AbortController();
+    setCandidate(null);setStatus('');
+    taskEngineRequest({op:'get',task_id:taskId},headers,{signal:ctl.signal}).then(detail=>{
+      if(ctl.signal.aborted)return;
+      const attempt=detail.attempts?.at(-1);
+      if(detail.task?.id===taskId && detail.lifecycle?.state==='verifying' && attempt?.state==='verifying' &&
+        /^attempt_[a-f0-9-]{36}$/.test(attempt?.id??'') && /^[a-f0-9]{40}$/.test(attempt.candidate_revision??'') &&
+        attempt.candidate_revision!==attempt.revision) {
+        setCandidate({task_id:taskId,attempt_id:attempt.id,revision:attempt.candidate_revision});
+      }
+    }).catch(()=>{});
+    return ()=>ctl.abort();
+  },[taskId,headers]);
+  const sent=reviews.some(item=>candidate && item.attempt_id===candidate.attempt_id && item.revision===candidate.revision &&
+    normalized(item.state)!=='superseded');
+  async function queue(){
+    setStatus('sending');
+    try{
+      const r=await fetch('/api/verifier/v1',{method:'POST',cache:'no-store',headers:{...headers,'content-type':'application/json'},
+        body:JSON.stringify({op:'enroll',...candidate})});
+      if(!r.ok){setStatus(r.status===409?'stale':'error');return;}
+      const data=await r.json();
+      if(data.review?.task_id!==candidate.task_id || data.review?.attempt_id!==candidate.attempt_id ||
+         data.review?.revision!==candidate.revision){setStatus('error');return;}
+      setStatus('queued');onQueued();
+    }catch{setStatus('error');}
+  }
+  if(!candidate)return null;
+  return <div className="verifier-row">
+    <button type="button" className="quiet-button" disabled={sent||status==='sending'||status==='queued'||status==='stale'}
+      onClick={queue}>{sent||status==='queued'?'Review already recorded':status==='sending'?'Queuing…':'Queue independent review'}</button>
+    {status==='queued'&&<small role="status">Review queued for this exact candidate.</small>}
+    {status==='stale'&&<small role="status">The candidate changed. Refresh the Task before queuing.</small>}
+    {status==='error'&&<small role="status">Could not confirm enrollment. Refresh reviews before trying again.</small>}
+  </div>;
+}
 function ReviewStatus({value}) {
   const state = normalized(value);
   return <span className={'status status-'+(tones[state]??'unavailable')}>
@@ -170,6 +211,8 @@ export function VerifierWorkspace({ taskId, tasks, headers, demo, refreshVersion
           <button type="button" className="icon-button" aria-label="Refresh verification reviews" onClick={()=>setReload(value=>value+1)}><RefreshCw size={16} aria-hidden="true"/></button>
         </div>
       </div>
+      {taskId && /^task_[a-f0-9-]{36}$/.test(taskId) && snapshot.status==='ready' &&
+        <QueueCandidate taskId={taskId} headers={headers} reviews={inScope} onQueued={()=>setReload(value=>value+1)}/>}
       {messages[snapshot.status] && <p role="status">{messages[snapshot.status]}</p>}
       {snapshot.status==='ready' && (!inScope.length ? <p>No independent reviews have been recorded{taskId?' for this task':''}.</p> :
         !visible.length ? <p>No reviews match this filter.</p> : <p role="status">{visible.length} of {inScope.length} reviews</p>)}
