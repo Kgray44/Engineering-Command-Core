@@ -1,0 +1,57 @@
+import { repositoryName } from './application-config.mjs';
+import { isRevision } from './github.mjs';
+
+const positive = value => Number.isSafeInteger(value) && value > 0;
+const states = new Set(['passed','failed','pending','blocked']);
+
+// Project/Task views consume the saved provider observation. They never poll
+// GitHub or translate a merge, an approval, or a PR check into a landed pass.
+export async function readLandedCIReceipts({ db, owner, namespace, repository, taskRows }) {
+  const receipts = new Map();
+  if (!repositoryName.test(repository ?? '')) return receipts;
+  const candidates = new Map();
+  for (const row of taskRows) {
+    if (JSON.parse(row.record).repository !== repository || !row.engine) continue;
+    const latest = JSON.parse(row.engine).attempts?.at(-1);
+    if (latest?.id && isRevision(latest.candidate_revision)) candidates.set(row.task_id, latest);
+  }
+  if (!candidates.size) return receipts;
+  const currentAttempts = JSON.stringify(Object.fromEntries([...candidates].map(([id, value]) => [id, value.id])));
+  const { results } = await db.prepare(`SELECT r.id, r.task_id, r.task_attempt_id, r.head_sha, r.pr_number, r.record,
+    (SELECT json_extract(e.event, '$.at') FROM integration_events e
+      WHERE e.owner_id = r.owner_id AND e.namespace = r.namespace AND e.integration_id = r.id
+        AND json_extract(e.event, '$.kind') = 'landed_ci_observed'
+        AND json_extract(e.event, '$.head_sha') = r.head_sha
+        AND json_extract(e.event, '$.pr_number') = r.pr_number
+      ORDER BY e.version DESC LIMIT 1) AS observed_at
+    FROM integration_runs r
+    WHERE r.owner_id = ? AND r.namespace = ? AND r.state IN ('merged','deployed')
+      AND json_extract(r.record, '$.repository') = ?
+      AND EXISTS (SELECT 1 FROM json_each(?) c WHERE c.key = r.task_id AND c.value = r.task_attempt_id)
+      AND json_type(r.record, '$.landed_ci') = 'object'`)
+    .bind(owner, namespace, repository, currentAttempts).all();
+  for (const row of results) {
+    const candidate = candidates.get(row.task_id);
+    const run = JSON.parse(row.record), receipt = run.landed_ci;
+    const expectedTree = run.task?.tree_sha, landed = run.evidence?.merged_sha;
+    if (run.id !== row.id || run.repository !== repository || run.target !== 'main' ||
+        run.task?.id !== row.task_id || run.task.attempt_id !== candidate?.id ||
+        run.task.head_sha !== candidate.candidate_revision || !isRevision(expectedTree) ||
+        run.evidence?.state !== 'merged' || !isRevision(landed) ||
+        run.head_sha !== row.head_sha || !isRevision(run.head_sha) ||
+        run.merge_attempt?.head_sha !== run.head_sha || run.evidence.observed_head !== run.head_sha ||
+        !Array.isArray(run.merge_attempt.checks) || !run.merge_attempt.checks.length ||
+        run.pr_number !== row.pr_number || !positive(row.pr_number) ||
+        !Number.isFinite(Date.parse(row.observed_at)) || !states.has(receipt.state)) continue;
+    const terminal = receipt.state === 'passed' || receipt.state === 'failed';
+    const runs = Array.isArray(receipt.runs) ? [...new Set(receipt.runs.filter(positive))].slice(0,100) : [];
+    if ((receipt.head !== undefined && receipt.head !== landed) ||
+        (receipt.tree !== undefined && receipt.tree !== expectedTree) ||
+        (terminal && (receipt.head !== landed || receipt.tree !== expectedTree || !runs.length))) continue;
+    const result = { state:receipt.state, integration_id:row.id, task_id:row.task_id, attempt_id:row.task_attempt_id,
+      repository, pr_number:row.pr_number, head:landed, runs, observed_at:row.observed_at,
+      ...(receipt.tree === expectedTree ? {tree:expectedTree} : {}) };
+    receipts.set(row.task_id, result);
+  }
+  return receipts;
+}

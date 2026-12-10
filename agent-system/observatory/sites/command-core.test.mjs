@@ -87,6 +87,24 @@ function setup(t,{deliveryIngress=false}={}) {
 const taskFields = { title: 'Synthetic task', objective: 'Write a synthetic evidence file', primary: 'backend',
   profile_id: 'backend', criteria: ['Evidence is readable'] };
 
+test('staging routes verifier telemetry only to the scoped independent worker',async t=>{
+  const {workerRPC,call,one,two,env}=setup(t,{deliveryIngress:true});
+  env.ONE.OBSERVATORY_VERIFIER_WORKER_KEY='c'.repeat(64);
+  env.TWO.OBSERVATORY_VERIFIER_WORKER_KEY='d'.repeat(64);
+  const worker_id=crypto.randomUUID();
+  const request={op:'heartbeat',worker_id,version:'fixture'};
+  const tick=(app,application_id,key)=>workerRPC(app,'verifier_v1',{application_id,request},key.repeat(64));
+  assert.equal((await tick(0,'aetherwake','a')).status,403);
+  assert.equal((await tick(0,'voyagewright','c')).status,403);
+  assert.equal((await tick(1,'voyagewright','c')).status,403);
+  assert.ok((await call(0,'/api/verifier/v1',request)).status>=400);
+  const reply=await tick(0,'aetherwake','c');
+  assert.equal(reply.status,200);
+  assert.equal(reply.body.result.structuredContent.accepted,true);
+  assert.equal(one.sqlite.prepare('SELECT worker_id FROM verifier_workers').get().worker_id,worker_id);
+  assert.equal(two.sqlite.prepare('SELECT COUNT(*) AS n FROM verifier_workers').get().n,0);
+});
+
 test('scoped worker ingress delivers a preauthorized independently reviewed Task only in its application',async t=>{
   const {workerRPC,one,two,env}=setup(t,{deliveryIngress:true});
   const task='task_'+crypto.randomUUID(), attempt='attempt_'+crypto.randomUUID(), session=crypto.randomUUID();
@@ -541,4 +559,23 @@ test('The hierarchy migration leaves old Project metadata, milestones and versio
   sqlite.exec(readFileSync(new URL('./drizzle/' + migration + '.sql', import.meta.url), 'utf8'));
   assert.deepEqual(tables.map(rows), before);
   assert.deepEqual(rows('project_categories'), []);
+});
+
+test('Project and Category icon choices round-trip with independent color and legacy text', async t => {
+  const { write, list, create, category, get } = projectClient(t);
+  const icon = 'category-glyph:\u{1f9ed}';
+  const cat=await category({ name:'Compass', icon:'legacy-project-icon:git-branch', color:'#123456' });
+  const project=await create({ name:'Voyage', icon, category_id:cat });
+  assert.equal((await get(project)).body.project.icon,icon);
+  assert.equal((await write({ op:'update', id:project, expected_version:1, fields:{ description:'Edited without touching its icon' } })).status,200);
+  assert.equal((await get(project)).body.project.icon,icon);
+  assert.equal((await list()).body.categories.find(entry=>entry.id===cat).color,'#123456');
+  assert.equal((await list()).body.categories.find(entry=>entry.id===cat).icon,'legacy-project-icon:git-branch');
+  const literal=await category({ name:'Literal', icon:'git-branch' });
+  assert.equal((await list()).body.categories.find(entry=>entry.id===literal).icon,'git-branch');
+  const legacy=await create({ name:'Legacy', icon:'git-branch' });
+  assert.equal((await get(legacy)).body.project.icon,'git-branch');
+  for(const value of ['unregistered-id','category-glyph:'+String.fromCodePoint(0x1f9ed).repeat(9),'category-glyph:\u0001']) {
+    assert.equal((await write({op:'update',id:legacy,expected_version:1,fields:{icon:value}})).status,400);
+  }
 });

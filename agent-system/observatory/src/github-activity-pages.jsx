@@ -53,7 +53,7 @@ export function GitHubActivityList({ kind, group, filters, setFilters, ui, ci })
   const update = (key, value) => setFilters({ ...filters, [key]: value });
 
   return <>
-    {!pr && ci && <CIControls {...ci} Panel={Panel} Rise={Rise}/>}
+    {!pr && ci && <CIControls {...ci} repository={ui.repository} Panel={Panel} Rise={Rise}/>}
     <div className="metrics github-activity-metrics">{stats.map(([name, value, Icon, meta], index) =>
       <Metric key={name} name={name} value={value} Icon={Icon} index={index} meta={meta}/>)}</div>
     <Rise><Panel title={entityName(kind)} right={<span className="panel-meta">{rows.length} of {items.length} recent results</span>}>
@@ -159,7 +159,7 @@ function PullDetails({ detail, Panel, Rise, Status }) {
   </>;
 }
 
-function RunDetails({ detail, Panel, Rise, Status }) {
+function RunDetails({ detail, Panel, Rise, Status, controls }) {
   return <>
     <Rise><Panel title="Run details" right={<Status value={detail.conclusion || detail.status || detail.state || 'unavailable'}/>}>
       <Facts fields={[
@@ -182,7 +182,7 @@ function RunDetails({ detail, Panel, Rise, Status }) {
         <div className="github-job-content">
           <Facts fields={[
             ['Started', stamp(job.started_at)], ['Completed', stamp(job.completed_at)],
-            ['GitHub job', <a href={githubItemHref('runs', detail.id) + '/job/' + job.id} target="_blank" rel="noreferrer">Open job on GitHub</a>]
+            ['GitHub job', <a href={(detail.url || githubItemHref('runs', detail.id)) + '/job/' + job.id} target="_blank" rel="noreferrer">Open job on GitHub</a>]
           ]}/>
           {job.steps_truncated && <p className="low">Open this job on GitHub for the full step list.</p>}
           {job.steps?.length > 0 && <ol className="github-steps">{job.steps.map(step => <li key={step.number}>
@@ -192,11 +192,16 @@ function RunDetails({ detail, Panel, Rise, Status }) {
           </li>)}</ol>}
         </div>
       </details>)}
+      {controls}
     </Panel></Rise>
   </>;
 }
 
-export function GitHubActivityDetails({ kind, id, group, headers, live, ui, investigation }) {
+export function GitHubActivityDetails(props) {
+  return <ActivityDetails key={props.kind + ':' + props.id} {...props}/>;
+}
+
+function ActivityDetails({ kind, id, group, headers, live, ui, investigation }) {
   const { Panel, Rise, Status } = ui;
   const summary = group?.items?.find(row => activityId(kind, row) === id);
   const [response, setResponse] = useState(null);
@@ -220,13 +225,15 @@ export function GitHubActivityDetails({ kind, id, group, headers, live, ui, inve
     return () => controller.abort();
   }, [kind, id, headers, live, refresh]);
   const detail = live ? response?.detail : null;
+  const providerUrl = detail?.url || summary?.url || (ui.repository ? githubItemHref(kind, id, ui.repository) : null);
+  const repository = ui.repository || providerUrl?.match(/^https:\/\/github\.com\/([^/]+\/[^/]+)\//)?.[1];
   const displayTitle = detail?.title || summary?.title;
   const title = displayTitle ? (kind === 'pulls' ? '#' + id + ' · ' : '') + displayTitle
     : (kind === 'pulls' ? 'Pull request #' : 'CI run ') + id;
   return <>
     <div className="github-detail-actions">
       <a className="back" href={activityHref(kind)}><ArrowLeft size={15}/> {entityName(kind)}</a>
-      <a className="primary-button" href={githubItemHref(kind, id)} target="_blank" rel="noreferrer">Open on GitHub <ArrowUpRight size={16}/></a>
+      {providerUrl && <a className="primary-button" href={providerUrl} target="_blank" rel="noreferrer">Open on GitHub <ArrowUpRight size={16}/></a>}
     </div>
     <Rise><Panel title={title} right={summary && <Status value={activityState(kind, summary) || 'unavailable'}/>}>
       <p className="low">{live && response === null ? 'Loading GitHub details…' : !live
@@ -235,9 +242,9 @@ export function GitHubActivityDetails({ kind, id, group, headers, live, ui, inve
       {live && response && <button className="quiet-button" type="button" onClick={() => setRefresh(value => value + 1)}>Refresh details</button>}
     </Panel></Rise>
     {detail?.kind === 'pull' && <PullDetails detail={detail} Panel={Panel} Rise={Rise} Status={Status}/>}
-    {detail?.kind === 'run' && <RunDetails detail={detail} Panel={Panel} Rise={Rise} Status={Status}/>}
-    {detail?.kind === 'run' && <CIControls key={detail.id + ':' + detail.attempt} run={detail}
-      headers={headers} live={live} Panel={Panel} Rise={Rise}/>}
+    {detail?.kind === 'run' && <RunDetails detail={detail} Panel={Panel} Rise={Rise} Status={Status}
+      controls={<CIControls key={detail.id + ':' + detail.attempt} run={detail}
+        headers={headers} live={live} repository={repository}/>}/>}
     {detail?.kind === 'run' && investigation && <RunFailureInvestigation key={detail.id + ':' + detail.attempt}
       run={detail} headers={headers} ui={ui} {...investigation}/>}
   </>;

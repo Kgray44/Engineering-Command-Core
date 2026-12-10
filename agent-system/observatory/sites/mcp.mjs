@@ -18,7 +18,7 @@ const tools=[
    }}},
  {name:'verifier_v1',description:'Private scoped candidate assessment. Reports cannot authorize publication, acceptance, or merge.',
    inputSchema:{type:'object',additionalProperties:false,required:['request'],properties:{
-     request:{type:'object',required:['op'],properties:{op:{enum:['list','enroll','policy','claim','report']}}},
+     request:{type:'object',required:['op'],properties:{op:{enum:['list','enroll','policy','cancel','reverify','claim','report','events','heartbeat','interrupt']}}},
      verifier_key:{type:'string'},verification:{type:'string',format:'uuid'}
    }}},
  {name:'task_engine_v1',description:'List, inspect, register and edit canonical engineering Tasks. The authenticated owner can amend admitted Tasks, append exact-attempt addenda, schedule, dispatch, pause, resume, retry and cancel. Executor claim and reporting require a worker credential.',

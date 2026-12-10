@@ -105,3 +105,64 @@ test('malformed admitted review lease refuses execution',async()=>{
   assert.equal(workspaceResolutions,0);
   assert.equal(result.claim_id,reviewId);
 });
+
+test('structured native observations retain attribution without carrying output, commands or reasoning',async()=>{
+  const {observeVerifierTrace}=await import('./ecc-verifier-worker.mjs');
+  const events=[];
+  let clock=0;
+  const observe=observeVerifierTrace({criteria:[{id:'proof-1'}]},event=>events.push(event),()=>clock);
+  await observe({type:'turn.started'});
+  await observe({type:'item.completed',item:{type:'reasoning',text:'private reasoning'}});
+  await observe({type:'item.completed',item:{type:'agent_message',text:'Verification progress: {"criterion_id":"another"}'}});
+  await observe({type:'item.completed',item:{type:'agent_message',text:'Verification progress: {"criterion_id":"proof-1"}'}});
+  await observe({type:'item.started',item:{type:'command_execution',id:'run-1',command:'node --test tests/example.test.mjs'}});
+  clock=231;
+  const footer=['# tests 4','# suites 1','# pass 1','# fail 1','# cancelled 0','# skipped 1','# todo 1','# duration_ms 23.012'].join('\n');
+  await observe({type:'item.completed',item:{type:'command_execution',id:'run-1',exit_code:1,
+    aggregated_output:'TAP version 13\n# Bearer clear-test-secret\n'+footer+'\n'}});
+  assert.deepEqual(events.map(item=>item.kind), ['investigation_started','objective_started','command_started','command_completed']);
+  assert.equal(events[1].criterion_id,'proof-1');
+  assert.equal(events[2].command_id,events[3].command_id);
+  assert.equal(events[3].suite,'node_test');
+  assert.equal(events[3].duration_ms,231);
+  assert.equal(events[3].exit_code,1);
+  assert.deepEqual(events[3].counts,{total:4,suites:1,passed:1,failed:1,cancelled:0,skipped:1,todo:1});
+  assert.doesNotMatch(JSON.stringify(events),/private reasoning|clear-test-secret|example\.test/);
+});
+
+test('ambiguous or inconsistent native output has no inferred test counts',async()=>{
+  const {nodeVerifierCounts}=await import('./ecc-verifier-worker.mjs');
+  const summary=['# tests 1','# suites 0','# pass 1','# fail 0','# cancelled 0','# skipped 0','# todo 0','# duration_ms 23.012'].join('\n');
+  assert.equal(nodeVerifierCounts('unmarked output\n'+summary),undefined);
+  assert.equal(nodeVerifierCounts('TAP version 13\n'+summary+'\n'+summary),undefined);
+  assert.equal(nodeVerifierCounts('TAP version 13\n'+summary.replace('# tests 1','# tests 2')),undefined);
+  assert.deepEqual(nodeVerifierCounts(summary.replaceAll('# ', 'ℹ ')),
+    {total:1,suites:0,passed:1,failed:0,cancelled:0,skipped:0,todo:0});
+});
+
+test('reconnect replays durable observations and a lost report response without rerunning native review',async()=>{
+  const {runVerifierCycle}=await import('./ecc-verifier-worker.mjs');
+  let checkpoint, launches=0, reportAttempts=0, eventAttempts=0;
+  const workerId=crypto.randomUUID(), reviewId=crypto.randomUUID(), allSent=[];
+  const transport=async request=>{
+    if (request.op==='claim') return {claim:{id:reviewId,criteria:[],lease_until:new Date(Date.now()+60_000).toISOString()}};
+    if (request.op==='events') {
+      allSent.push(...request.events.map(item=>item.id));
+      if (++eventAttempts<=2) throw Error('Telemetry connection interrupted');
+      return {accepted:true};
+    }
+    if (request.op==='report') {
+      if (++reportAttempts===1) throw Error('Report acknowledgment lost');
+      return {review:{id:reviewId}};
+    }
+    return {accepted:true};
+  };
+  const options={workerId,transport,resolveWorkspace:async()=>({cwd:'/tmp/pin'}),
+    store:{load:async()=>structuredClone(checkpoint),save:async value=>{checkpoint=structuredClone(value);}},
+    execute:async({onEvent})=>{launches++;await onEvent({kind:'investigation_started'});return {outcome:'passed'};}};
+  await assert.rejects(runVerifierCycle(options),/Report acknowledgment lost/);
+  assert.equal(checkpoint.phase,'report');
+  assert.equal((await runVerifierCycle(options)).status,'reported');
+  assert.equal(launches,1);
+  assert.ok((new Set(allSent)).size<allSent.length);
+});
