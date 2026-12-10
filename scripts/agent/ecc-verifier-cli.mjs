@@ -6,6 +6,7 @@ import {openCommandCoreStageConnector} from './command-core-stage-connector.mjs'
 import {atomicWriteFile} from './ecc-cloud-worker-fs.mjs';
 import {runVerifierCycle} from './ecc-verifier-worker.mjs';
 import {prepareVerifierCustody,verifierCustodyBudget} from './ecc-verifier-custody.mjs';
+import {isolatedVerifierScratch} from './ecc-verifier-scratch.mjs';
 
 const repos={aetherwake:'Kgray44/Aetherwake',voyagewright:'Kgray44/treasurehuntSoT'};
 const taskPattern=/^task_[0-9a-f-]{36}$/;
@@ -20,6 +21,9 @@ export async function runOnce(env=process.env) {
   const implementationRoot=env.ECC_VERIFIER_IMPLEMENTATION_WORKSPACES;
   const registryPath=env.ECC_VERIFIER_IMPLEMENTATION_REGISTRY;
   const gitBin=env.ECC_VERIFIER_GIT_BIN;
+  const scratchRoot=env.ECC_VERIFIER_SCRATCH_ROOT, storageGuard=env.ECC_VERIFIER_STORAGE_GUARD;
+  if((scratchRoot||storageGuard)&&(process.platform!=='win32'||!scratchRoot||!storageGuard||!isAbsolute(scratchRoot)||!isAbsolute(storageGuard)))
+    throw Error('Verifier scratch and installed reserve guard must be configured together');
   if((implementationRoot&&!isAbsolute(implementationRoot))||(registryPath&&(!implementationRoot||!isAbsolute(registryPath)))||
       (implementationRoot&&(!gitBin||!isAbsolute(gitBin)))) throw Error('Automatic verifier custody requires trusted absolute paths');
   const codexBin=env.ECC_VERIFIER_CODEX_BIN;
@@ -32,6 +36,8 @@ export async function runOnce(env=process.env) {
   if(!key||key.length<32||!token||key===token) throw Error('Separate Verifier credentials are required');
   await mkdir(state,{recursive:true,mode:0o700});
   const directory=await realpath(state), workspaceRoot=await realpath(workspaces);
+  if(scratchRoot&&!isolatedVerifierScratch(await realpath(scratchRoot),[directory,workspaceRoot,...(implementationRoot?[await realpath(implementationRoot)]:[])]))
+    throw Error('Verifier scratch cannot overlap review or implementation state');
   if (process.platform!=='win32'&&((await stat(directory)).mode&0o077)) throw Error('Verifier state directory must be private');
   const lockPath=join(directory,'supervisor.lock');
   const lock=await open(lockPath,'wx',0o600);
@@ -75,7 +81,7 @@ export async function runOnce(env=process.env) {
           if(!within||within==='..'||within.startsWith('..'+sep)||isAbsolute(within)) throw Error('Verifier workspace escaped its admitted root');
         }
         return {cwd,...(gitBin?{git:gitBin}:{}),...(codexBin?{codex:codexBin}:{}),...(process.platform==='win32'?
-          {windowsIsolation:{gitRoot:dirname(dirname(gitBin)),nodeRoot:dirname(process.execPath)}}:{}),schema:fileURLToPath(new URL('./verifier-answer.schema.json',import.meta.url)),
+          {windowsIsolation:{gitRoot:dirname(dirname(gitBin)),nodeRoot:dirname(process.execPath),...(scratchRoot?{scratchRoot,storageGuard}:{})}}:{}),schema:fileURLToPath(new URL('./verifier-answer.schema.json',import.meta.url)),
           timeoutMs:Math.min(20*60_000,Math.max(1000,Date.parse(claim.lease_until)-Date.now()-2000))};
       },
     });
