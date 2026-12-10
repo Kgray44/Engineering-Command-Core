@@ -363,17 +363,26 @@ test('CI detail shows one repository-scoped action area after refresh and naviga
       conclusion: 'failure', steps: [{ number: 1, name: 'Prepare source-bound development', conclusion: 'failure' },
         { number: 2, name: 'Run focused browser tests', conclusion: 'skipped' }] }],
   };
-  await page.route('**/api/github/runs/' + runId, route => route.fulfill({ json: { detail, status: 'available' } }));
+  let detailReads = 0;
+  const responseTitle = sequence => detail.title + ' — read ' + sequence;
+  await page.route('**/api/github/runs/' + runId, route => route.fulfill({
+    json: { detail: { ...detail, title: responseTitle(++detailReads) }, status: 'available' },
+  }));
   const url = stage.origin + '/#ci-runs/' + runId;
   const actions = page.getByRole('region', { name: 'Run actions', exact: true });
-  await page.goto(url);
   for (const operation of [
-    async () => {},
+    async () => page.goto(url),
     async () => page.getByRole('button', { name: 'Refresh details', exact: true }).click(),
-    async () => { await page.goto(stage.origin + '/#ci-runs'); await page.goto(url); },
+    async () => {
+      await page.goto(stage.origin + '/#ci-runs');
+      await page.getByRole('heading', { name: 'CI runs', exact: true, level: 1 }).waitFor();
+      await page.goto(url);
+    },
     async () => page.reload(),
   ]) {
+    const freshTitle = responseTitle(detailReads + 1);
     await operation();
+    await page.getByRole('heading', { name: freshTitle, exact: true }).waitFor();
     await actions.getByText(/read-only for manual CI actions/).waitFor();
     assert.equal(await actions.count(), 1);
     assert.equal(await page.getByRole('heading', { name: 'CI controls', exact: true }).count(), 0);
