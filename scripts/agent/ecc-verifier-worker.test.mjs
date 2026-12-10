@@ -83,3 +83,25 @@ test('expired admitted review releases its supervisor slot',async()=>{
   assert.equal(workspaceResolutions,0);
   assert.equal(result.claim_id,reviewId);
 });
+
+test('malformed admitted review lease refuses execution',async()=>{
+  const {runVerifierCycle}=await import('./ecc-verifier-worker.mjs');
+  const reviewId='malformed-lease-review';
+  const checkpoint={
+    phase:'admitted',
+    receipt:'prior-receipt',
+    claim:{id:reviewId,lease_until:'not-a-timestamp'},
+  };
+  let record=structuredClone(checkpoint);
+  let workspaceResolutions=0;
+  const result=await runVerifierCycle({
+    store:{load:async()=>structuredClone(record),save:async value=>{record=structuredClone(value);}},
+    transport:async()=>assert.fail('unexpected dispatch'),
+    resolveWorkspace:async()=>{workspaceResolutions++;return null;},
+    execute:async()=>assert.fail('unexpected review launch'),
+  });
+  assert.equal(result.status,'invalid_claim');
+  assert.deepEqual(record,checkpoint);
+  assert.equal(workspaceResolutions,0);
+  assert.equal(result.claim_id,reviewId);
+});
