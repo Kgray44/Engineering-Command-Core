@@ -1649,3 +1649,34 @@ test('only a capable worker claims a pinned model and effort; cloud effort is re
   assert.equal((await claim({executor:'codex_cloud'})).body.claim,null);
   assert.equal((await claim({executor:'codex_cloud',execution_selectors:true})).body.claim.attempt.execution_model,'gpt-6.2-astra');
 });
+
+test('an unconfirmed Cloud attempt cannot be automatically replayed as a new attempt',async t=>{
+  const {call,register,command,get}=setup(t,{cloudEnabled:true});
+  const task=await register('Cloud submission boundary');
+  assert.equal((await command(task,'admit',{executor:'codex_cloud'})).status,200);
+  const {body:{claim}}=await call({op:'claim',executor:'codex_cloud',operation_id:crypto.randomUUID()},'worker');
+  const cloud_task_id='01a25c04-9968-7fe0-8e10-aa2d59576a36';
+  assert.equal((await call({op:'report',operation_id:crypto.randomUUID(),task_id:task.task.id,
+    attempt_id:claim.attempt.id,lease:claim.lease,report:{
+      type:'failed',failure_kind:'provider',failure:'Lost Cloud connection',cloud_task_id,
+      cloud_outcome:'uncertain',
+    }},'worker')).status,200);
+  const retry=await command(await get(task),'retry',{changed_assumption:'Network restored'});
+  assert.equal(retry.status,409);
+  assert.match(retry.body.error,/Cloud.*confirm/i);
+  assert.equal((await get(task)).attempts.length,1);
+});
+
+test('a confirmed Cloud pre-dispatch failure remains retryable',async t=>{
+  const {call,register,command,get}=setup(t,{cloudEnabled:true});
+  const task=await register('Cloud pre-dispatch boundary');
+  assert.equal((await command(task,'admit',{executor:'codex_cloud'})).status,200);
+  const {body:{claim}}=await call({op:'claim',executor:'codex_cloud',operation_id:crypto.randomUUID()},'worker');
+  const report=fields=>call({op:'report',operation_id:crypto.randomUUID(),task_id:task.task.id,
+    attempt_id:claim.attempt.id,lease:claim.lease,report:{
+      type:'failed',failure_kind:'provider',failure:'Base drift',...fields
+    }},'worker');
+  assert.equal((await report({cloud_outcome:'not_submitted',cloud_task_id:'01a25c04-9968-7fe0-8e10-aa2d59576a36'})).status,400);
+  assert.equal((await report({cloud_outcome:'not_submitted'})).status,200);
+  assert.equal((await command(await get(task),'retry',{changed_assumption:'Approved base restored'})).status,200);
+});

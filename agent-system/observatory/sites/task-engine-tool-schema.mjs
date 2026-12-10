@@ -78,6 +78,7 @@ export const taskEngineToolSchema = object({
       turn_id:uuid,reservation_id:uuid,
       session_id:uuid,branch:string(200),revision,result:{type:'string',enum:['candidate','cloud_review']},failure:string(500),
       cloud_task_id:{type:'string',pattern:'^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$'},
+      cloud_outcome:{type:'string',enum:['not_submitted','provider_failed','uncertain']},
       cloud_summary_sha256:{type:'string',pattern:'^[a-f0-9]{64}$'},
       cloud_summary_bytes:{type:'integer',minimum:0,maximum:2000000},
       execution_identity:object({

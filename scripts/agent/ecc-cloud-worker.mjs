@@ -31,6 +31,7 @@ export async function runCloudAttempt({claim, repository, adapter, report, peekB
   const { task,attempt }=claim;
   let taskId, keeper, heartbeat=Promise.resolve();
   let stopHeartbeat;
+  let dispatchStarted=false, providerFailed=false;
   const observe = () => report('heartbeat', taskId ? {cloud_task_id:taskId} : {});
   try {
     signal?.throwIfAborted();
@@ -62,9 +63,11 @@ export async function runCloudAttempt({claim, repository, adapter, report, peekB
       await observe();
     };
     if(attempt.execution_thinking!=null)throw classified('CLOUD_BOUNDARY');
+    dispatchStarted=true;
     const result=await adapter.submit({model:attempt.execution_model,attemptId:attempt.id,repository,revision:attempt.revision,prompt,
       signal:AbortSignal.any([activeSignal,deadlineSignal]),onSubmitted:submitted});
     if(!taskId)await submitted(result);
+    providerFailed=result.state==='error' && Boolean(taskId);
     if(result.state!=='ready')throw classified('CLOUD_PROVIDER_ERROR');
     if (typeof result.summary!=='string'||!result.summary.trim()||Buffer.byteLength(result.summary)>2_000_000)
       throw classified('CLOUD_PROVIDER_ERROR');
@@ -75,7 +78,9 @@ export async function runCloudAttempt({claim, repository, adapter, report, peekB
     taskId??=error?.taskId;
     stopHeartbeat?.();await keeper;
     if(signal?.aborted)return;
-    await report('failed',{failure_kind:'provider',failure:safeMessage(error),...(taskId?{cloud_task_id:taskId}:{})});
+    const cloud_outcome=providerFailed?'provider_failed':dispatchStarted?'uncertain':'not_submitted';
+    await report('failed',{failure_kind:'provider',failure:safeMessage(error),cloud_outcome,
+      ...(taskId?{cloud_task_id:taskId}:{})});
   }
 }
 

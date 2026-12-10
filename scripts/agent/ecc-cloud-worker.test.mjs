@@ -34,6 +34,17 @@ test('drift, incompatible checkout, and uncertain dispatch never start or repeat
     await runCloudAttempt(opts);
     assert.equal(calls.length,variant==='uncertain'?1:0);
     assert.equal(reports.at(-1).type,'failed');
+    assert.equal(reports.at(-1).cloud_outcome,variant==='uncertain'?'uncertain':'not_submitted');
     assert.doesNotMatch(reports.at(-1).failure,/do not leak/);
   }
+});
+
+
+test('Cloud provider terminal error remains distinguishable from a dropped observation',async()=>{
+  const {opts,reports}=fixture();
+  const taskId='01a25c04-9968-7fe0-8e10-aa2d59576a36';
+  opts.adapter.submit=async input=>{await input.onSubmitted({taskId});return {taskId,state:'error'};};
+  await runCloudAttempt(opts);
+  assert.equal(reports.at(-1).cloud_outcome,'provider_failed');
+  assert.equal(reports.at(-1).cloud_task_id,taskId);
 });
