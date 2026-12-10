@@ -1,0 +1,60 @@
+#!/usr/bin/env node
+import {mkdir,open,readFile,realpath,rm,stat} from 'node:fs/promises';
+import {join,isAbsolute,relative,sep} from 'node:path';
+import {fileURLToPath} from 'node:url';
+import {openCommandCoreStageConnector} from './command-core-stage-connector.mjs';
+import {atomicWriteFile} from './ecc-cloud-worker-fs.mjs';
+import {runVerifierCycle} from './ecc-verifier-worker.mjs';
+
+const repos={aetherwake:'Kgray44/Aetherwake',voyagewright:'Kgray44/treasurehuntSoT'};
+const taskPattern=/^task_[0-9a-f-]{36}$/;
+
+export async function runOnce(env=process.env) {
+  const app=env.ECC_VERIFIER_APPLICATION;
+  const state=env.ECC_VERIFIER_STATE;
+  const workspaces=env.ECC_VERIFIER_WORKSPACES;
+  const url=new URL(env.ECC_VERIFIER_ENDPOINT);
+  if (!Object.hasOwn(repos,app)||!state||!workspaces||
+      !isAbsolute(state)||!isAbsolute(workspaces)||!url.hostname.endsWith('.chatgpt.site')) throw Error('Verifier configuration invalid');
+  const key=env.ECC_VERIFIER_WORKER_KEY;
+  const token=env.ECC_VERIFIER_SITE_TOKEN;
+  if(!key||key.length<32||!token||key===token) throw Error('Separate Verifier credentials are required');
+  await mkdir(state,{recursive:true,mode:0o700});
+  const directory=await realpath(state), workspaceRoot=await realpath(workspaces);
+  if (process.platform!=='win32'&&((await stat(directory)).mode&0o077)) throw Error('Verifier state directory must be private');
+  const lockPath=join(directory,'supervisor.lock');
+  const lock=await open(lockPath,'wx',0o600);
+  const dataPath=join(directory,app+'-review.json');
+  try {
+    const connector=openCommandCoreStageConnector({endpoint:url,application:app,workerKey:key,siteServiceToken:token});
+    await connector.ready();
+    const result=await runVerifierCycle({
+      store:{
+        load:async()=>{try{return JSON.parse(await readFile(dataPath,'utf8'));}catch(e){if(e.code==='ENOENT')return null;throw e;}},
+        save:value=>atomicWriteFile(dataPath,JSON.stringify(value)),
+      },
+      transport:request=>connector.call({request},'verifier_v1'),
+      resolveWorkspace:async claim=>{
+        if(claim.repository!==repos[app]||!taskPattern.test(claim.task_id??'')) throw Error('Verifier claim scope mismatch');
+        const path=join(workspaceRoot,claim.task_id);
+        let cwd;
+        try {cwd=await realpath(path);} catch(e){if(e.code==='ENOENT')return null;throw e;}
+        const within=relative(workspaceRoot,cwd);
+        if(!within||within==='..'||within.startsWith('..'+sep)||isAbsolute(within)) throw Error('Verifier workspace escaped its admitted root');
+        return {cwd,schema:fileURLToPath(new URL('./verifier-answer.schema.json',import.meta.url)),
+          timeoutMs:Math.min(20*60_000,Math.max(1000,Date.parse(claim.lease_until)-Date.now()-2000))};
+      },
+    });
+    return {status:result.status,review_id:result.review?.id??result.claim_id??null};
+  } finally {
+    await lock.close();
+    await rm(lockPath,{force:true});
+  }
+}
+
+if(process.argv[1]&&fileURLToPath(import.meta.url)===process.argv[1]){
+  runOnce().then(value=>console.log(JSON.stringify(value)),()=>{
+    console.error('Verifier invocation did not complete. Reconcile the private supervisor state before retrying.');
+    process.exitCode=1;
+  });
+}

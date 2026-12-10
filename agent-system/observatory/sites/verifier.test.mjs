@@ -77,3 +77,29 @@ test('opt-in admits the existing exact candidate without changing Task identity 
   assert.equal((await run({op:'policy',task_id,mode:'manual'})).status,200);
   assert.equal((await run({op:'report',id:first.body.claim.id,receipt:crypto.randomUUID(),report:successful()},'worker')).status,404);
 });
+
+test('bounded repairs reuse the same Task and prior conversation, with distinct audit authority',async t=>{
+  const {run,sqlite,task,engine}=fixture(t);
+  task.prerequisites={task_ids:[],capabilities:[]};
+  engine.executor='codex';
+  Object.assign(engine.attempts.at(-1),{branch:'codex/original',finished_at:'2026-12-10T00:00:01Z'});
+  engine.event={operation_id:crypto.randomUUID()};
+  sqlite.prepare('UPDATE proposals SET record=?,engine=?,version=2').run(JSON.stringify(task),JSON.stringify(engine));
+  const transport=(body,access='owner')=>run(body,access,1000,{taskValidate:()=>true});
+  assert.equal((await transport({op:'policy',task_id,mode:'independent',max_repairs:1,expires_at:60_000})).status,200);
+  const receipt=crypto.randomUUID();
+  const {claim}= (await transport({op:'claim',receipt},'worker')).body;
+  const report={...successful(),outcome:'repair-required',criteria:[{id:'proof-1',status:'failed',
+    finding:'Missing edge case',repair:'Add tested behavior for a zero input.',evidence:[]}]};
+  assert.equal((await transport({op:'report',id:claim.id,receipt,report},'worker')).status,200);
+  assert.equal((await transport({op:'claim',receipt:crypto.randomUUID()},'worker')).status,200);
+  const after=JSON.parse(sqlite.prepare('SELECT engine FROM proposals').get().engine);
+  assert.equal(after.state,'queued');
+  assert.equal(after.resume_attempt_id,attempt_id);
+  assert.equal(after.followup_revision,revision);
+  assert.equal(after.event.actor,'verifier');
+  assert.equal(after.event.review_id,claim.id);
+  assert.equal(after.attempts.length,1);
+  await transport({op:'claim',receipt:crypto.randomUUID()},'worker');
+  assert.equal(JSON.parse(sqlite.prepare('SELECT engine FROM proposals').get().engine).verifier_repairs.length,1);
+});

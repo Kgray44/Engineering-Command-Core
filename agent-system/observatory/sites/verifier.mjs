@@ -1,3 +1,4 @@
+import { taskOperation } from './task-engine.mjs';
 import { validateExecutionSettings } from '../execution-options.mjs';
 import { isRevision } from './github.mjs';
 import { operationId } from './proposal-controls.mjs';
@@ -75,7 +76,7 @@ function publicReview(row, now) {
 }
 
 // An independent assessment record is not Task acceptance or GitHub authority.
-export async function verifierOperation({db,owner,namespace,repository,body,access,now=Date.now()}) {
+export async function verifierOperation({db,owner,namespace,repository,body,access,taskValidate,now=Date.now()}) {
   const q=(sql,...args)=>db.prepare(sql).bind(...args);
   if (!repository || !['owner','worker','scheduler'].includes(access)) return fail(403,'Verifier access required');
   const args=[owner,namespace,repository];
@@ -95,10 +96,11 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
         await q(`DELETE FROM verifier_policies WHERE ${scope} AND task_id=?`,...args,body.task_id).run();
         return ok({policy:{mode:'manual'}});
       }
-      const {model,thinking,expires_at}=body;
+      const {model,thinking,expires_at,max_repairs=0}=body;
+      if(!Number.isSafeInteger(max_repairs)||max_repairs<0||max_repairs>3) return fail(400,'Repair budget from zero to three required');
       try {validateExecutionSettings('codex',model,thinking);} catch {return fail(400,'Verifier model or thinking level unavailable');}
       if(!Number.isSafeInteger(expires_at)||expires_at<=now||expires_at>now+7*86400_000) return fail(400,'Explicit future expiry within seven days required');
-      const configuration=JSON.stringify({mode:'independent',model,thinking,expires_at});
+      const configuration=JSON.stringify({mode:'independent',model,thinking,expires_at,max_repairs});
       await q(`INSERT INTO verifier_policies (owner_id,namespace,repository,task_id,id,configuration,expires_at)
         VALUES (?,?,?,?,?,?,?) ON CONFLICT(owner_id,namespace,repository,task_id)
         DO UPDATE SET id=excluded.id,configuration=excluded.configuration,expires_at=excluded.expires_at
@@ -145,6 +147,13 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
       const byReceipt=()=>q(`${select} WHERE ${whereScope} AND receipt=?`,...args,body.receipt).first();
       let row=await byReceipt();
       if (row) return claimBody(row);
+      if(taskValidate) {
+        const {results:repairs}=await q(`${select} WHERE ${whereScope} AND state='repair-required'
+          AND policy_id IS NOT NULL AND ${sourceCurrent} ORDER BY updated_at,id LIMIT 8`,...args).all();
+        for(const repair of repairs) await taskOperation({db,owner,namespace,repository,access:'verifier',validate:taskValidate,
+          projectAware:true,now,body:{op:'command',task_id:repair.task_id,expected_version:repair.task_version,operation_id:repair.id,
+            action:{type:'continue_candidate',attempt_id:repair.attempt_id,revision:repair.revision}}});
+      }
       const {results:eligible}=await q(`SELECT p.task_id,p.engine FROM verifier_policies k
         JOIN proposals p ON p.owner_id=k.owner_id AND p.namespace=k.namespace AND p.task_id=k.task_id
         WHERE k.owner_id=? AND k.namespace=? AND k.repository=? AND k.expires_at>?
