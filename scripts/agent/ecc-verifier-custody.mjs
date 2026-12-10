@@ -1,0 +1,283 @@
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { lstat, mkdir, mkdtemp, readFile, realpath, readdir, rm, statfs, writeFile } from 'node:fs/promises';
+import { basename, delimiter, dirname, isAbsolute, join, normalize, parse, relative, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+
+const runFile = promisify(execFile);
+const sha = /^[a-f0-9]{40}$/;
+const task = /^task_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const attempt = /^attempt_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const defaultRepos = Object.freeze({aetherwake:'Kgray44/Aetherwake',voyagewright:'Kgray44/treasurehuntSoT'});
+const platformEnv = new Set(['PATH','PATHEXT','SYSTEMROOT','WINDIR','SYSTEMDRIVE','TMP','TEMP','TMPDIR','LANG','LC_ALL']);
+const giB=1024n**3n, miB=1024n**2n, floor=30n*giB, minimumReserve=4n*giB;
+const maxCustodyMs=8*60_000;
+const reviewReserveMs=2*60_000+2000;
+
+export function verifierCustodyBudget(leaseUntil,now=Date.now()) {
+  const left=Date.parse(leaseUntil)-now-reviewReserveMs;
+  return Number.isFinite(left)?Math.max(0,Math.min(maxCustodyMs,left)):0;
+}
+
+const nullDevice = process.platform==='win32' ? 'NUL' : '/dev/null';
+const samePath = (a,b) => process.platform==='win32' ? normalize(a).toLowerCase()===normalize(b).toLowerCase() : a===b;
+const within = (a,b) => {
+  const path=relative(a,b);
+  return Boolean(path)&&path!=='..'&&!path.startsWith('..'+sep)&&!isAbsolute(path);
+};
+
+async function safeDir(path,{optional=false}={}) {
+  let info;
+  try {info=await lstat(path);} catch (e) {if(optional&&e.code==='ENOENT') return null; throw e;}
+  if(!info.isDirectory()||info.isSymbolicLink()||!samePath(await realpath(path),path)) throw Error('Untrusted custody directory path');
+  return path;
+}
+async function metadata(path,limit,{optional=false}={}) {
+  let info;
+  try {info=await lstat(path);} catch(e){if(optional&&e.code==='ENOENT')return null;throw e;}
+  if(!info.isFile()||info.isSymbolicLink()||info.size>limit||!samePath(await realpath(path),path)) throw Error('Untrusted custody Git metadata');
+  return (await readFile(path,'utf8')).trim();
+}
+async function makeDir(path) {
+  try {await mkdir(path,{mode:0o700});}catch(e){if(e.code!=='EEXIST')throw e;}
+  return safeDir(path);
+}
+
+export async function verifierStorageReady({targetRoot,systemDrive,requiredBytes}) {
+  let paths=[targetRoot];
+  if(process.platform==='win32') {
+    if(!/^[a-zA-Z]:$/.test(systemDrive??'')) return false;
+    paths=[parse(targetRoot).root,systemDrive+'\\'];
+  }
+  const receipts=await Promise.all(paths.map(path=>statfs(path,{bigint:true})));
+  return receipts.every((disk,index)=>disk.bavail*disk.bsize>=floor+(index===0?requiredBytes:0n));
+}
+function safeGit(gitBin,signal,run) {
+  const env={...Object.fromEntries(Object.entries(process.env).filter(([key])=>platformEnv.has(key.toUpperCase()))),
+    GIT_CONFIG_NOSYSTEM:'1', GIT_CONFIG_GLOBAL:nullDevice, GIT_TERMINAL_PROMPT:'0', GIT_NO_REPLACE_OBJECTS:'1',
+    GIT_NO_LAZY_FETCH:'1', GIT_OPTIONAL_LOCKS:'0', GIT_LFS_SKIP_SMUDGE:'1'};
+  return async (cwd,args,{timeout=30_000,maxBuffer=16*1024*1024}={})=>{
+    try {
+      return (await run(gitBin,['--no-optional-locks','-c','core.hooksPath='+nullDevice,'-c','core.fsmonitor=false',
+        '-c','core.longpaths=true','-c','core.autocrlf=false','-c','core.protectNTFS=true','-c','core.protectHFS=true',
+        '-c','protocol.allow=never','-c','protocol.file.allow=always','-c','fetch.recurseSubmodules=false',
+        '-c','gc.auto=0','-c','maintenance.auto=false','-c','fetch.fsckObjects=true','-C',cwd,...args],
+      {encoding:'utf8',env,signal,timeout,maxBuffer,windowsHide:true})).stdout.trimEnd();
+    } catch (error) {
+      // No child output or filesystem paths in diagnostic errors.
+      const interrupted=error.killed===true||signal?.aborted||['ABORT_ERR','ETIMEDOUT','ERR_CHILD_PROCESS_STDIO_MAXBUFFER'].includes(error.code);
+      throw Object.assign(Error('Verifier custody Git '+(interrupted?'interrupted: ':'validation failed: ')+args[0]),
+        {causeCode:error.code,custodyStage:args[0],...(interrupted?{code:'custody_interrupted'}:{})});
+    }
+  };
+}
+function safeTreePath(path) {
+  return !path.includes('\\')&&!path.split('/').some(segment=>segment===''||segment==='.'||segment==='..'||
+    /^\.git\.?$/i.test(segment)||/[<>:"|?*\u0000-\u001f\u007f]/.test(segment)||/[. ]$/.test(segment)||
+    /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(segment));
+}
+
+async function registeredDirectory({source, repoPath, claim, branch, repository, registryPath}) {
+  const registry = JSON.parse(await metadata(registryPath,16*1024*1024));
+  const record = registry.records?.find(entry=>entry.kind==='worktree'&&entry.state==='ACTIVE'&&
+    entry.task===claim.task_id&&typeof entry.path==='string'&&samePath(entry.path,source));
+  const marker = JSON.parse(await metadata(join(source,'.voyagewright-workspace.json'),8192));
+  if(registry.config?.repository!==repository||!isAbsolute(registry.config.commonDir??'')||
+      !record||record.branch!==branch||!record.id||typeof record.token!=='string'||!record.token||
+      marker.id!==record.id||marker.task!==record.task||typeof marker.path!=='string'||
+      !samePath(marker.path,source)||marker.token!==record.token) throw Error('Verifier source linked checkout custody mismatch');
+  const common=await safeDir(registry.config.commonDir);
+  const worktrees=await safeDir(join(common,'worktrees'));
+  const pointer=await metadata(repoPath,4096);
+  const directory=pointer.startsWith('gitdir: ')?normalize(pointer.slice(8)):null;
+  if(!directory||!isAbsolute(directory)||!samePath(dirname(directory),worktrees))
+    throw Error('Verifier source worktree metadata escaped its registry');
+  await safeDir(directory);
+  // Git's reverse pointer pins this per-worktree metadata to the registered worker path.
+  const backlink=await metadata(join(directory,'gitdir'),4096);
+  if(!samePath(backlink,repoPath)||await metadata(join(directory,'commondir'),1024)!=='../..')
+    throw Error('Verifier source linked checkout identity does not match its registry');
+  return {directory,common};
+}
+
+async function sourceIdentity({sourceRoot,claim,repository,git,registryPath}) {
+  const source=await safeDir(join(sourceRoot,claim.task_id),{optional:true});
+  if(!source) return null;
+  const repoPath=join(source,'.git');
+  const info=await lstat(repoPath);
+  const branch='codex/aads-task-'+claim.task_id.slice(5);
+  let directory,common;
+  if(info.isDirectory()&&!info.isSymbolicLink()) {
+    directory=common=await safeDir(repoPath);
+    const config=join(common,'config');
+    await metadata(config,64*1024);
+    const remote=await git(sourceRoot,['config','--file',config,'--no-includes','--get-all','remote.origin.url']);
+    const expected='https://github.com/'+repository;
+    if(![expected.toLowerCase(),(expected+'.git').toLowerCase()].includes(remote.toLowerCase()))
+      throw Error('Verifier source repository does not match its scope');
+  } else if(info.isFile()&&!info.isSymbolicLink()&&registryPath) {
+    ({directory,common}=await registeredDirectory({source,repoPath,claim,branch,repository,registryPath}));
+  } else throw Error('Verifier source is not an admitted Git checkout');
+  const head=await metadata(join(directory,'HEAD'),1024);
+  const ref='refs/heads/'+branch;
+  if(head!=='ref: '+ref) throw Error('Verifier source HEAD does not match the task branch');
+  let refDir=common;
+  const refParts=ref.split('/');
+  for(const part of refParts.slice(0,-1)) {
+    refDir=await safeDir(join(refDir,part),{optional:true});
+    if(!refDir) break;
+  }
+  const loose=refDir?await metadata(join(refDir,refParts.at(-1)),1024,{optional:true}):null;
+  const packed=loose===null?await metadata(join(common,'packed-refs'),16*1024*1024,{optional:true}):null;
+  const revision=loose??packed?.split(/\r?\n/).find(line=>line.endsWith(' '+ref))?.split(' ')[0];
+  if(!sha.test(revision??'')||revision!==claim.revision)throw Error('Verifier source HEAD is not the claimed candidate');
+  const objects=await safeDir(join(common,'objects'));
+  if(objects.includes(delimiter)||/[\r\n]/.test(objects)) throw Error('Verifier source object path is unsafe');
+  const objectInfo=await safeDir(join(objects,'info'),{optional:true});
+  if(objectInfo&&(await metadata(join(objectInfo,'alternates'),4096,{optional:true})!==null||
+        await metadata(join(objectInfo,'http-alternates'),4096,{optional:true})!==null)) throw Error('Verifier source alternate object stores are prohibited');
+  for(const entry of await readdir(objects,{withFileTypes:true})) {
+    if(entry.isSymbolicLink()) throw Error('Linked Git object paths are prohibited');
+    if(!entry.isDirectory()) continue;
+    const bucket=await safeDir(join(objects,entry.name));
+    if((await readdir(bucket,{withFileTypes:true})).some(child=>!child.isFile()||child.isSymbolicLink()))
+      throw Error('Linked Git object entries are prohibited');
+    if(entry.name==='pack'&&(await readdir(bucket)).some(name=>name.endsWith('.promisor')))
+      throw Error('Verifier source may not depend on a promisor remote');
+  }
+  return {objects,revision};
+}
+
+async function planSnapshot(git,capsule,claim) {
+  const identity=(await git(capsule,['show','-s','--format=%H %T',claim.revision])).split(' ');
+  if(identity.length!==2||identity[0]!==claim.revision||!sha.test(identity[1])||
+      (claim.tree!==undefined&&claim.tree!==null&&claim.tree!==identity[1])) throw Error('Verifier source candidate tree mismatch');
+  await git(capsule,['merge-base','--is-ancestor',claim.base_revision,claim.revision]);
+  const history=(await git(capsule,['rev-list','--max-count=9',claim.base_revision+'..'+claim.revision])).split('\n').filter(Boolean);
+  if(history.length>8||history.some(value=>!sha.test(value))) throw Error('Verifier source needs bounded exact ancestry');
+  const snapshots=[...new Set([claim.revision,...history,claim.base_revision])];
+  let checkoutBytes=0n,packBytes=0n;
+  const blobs=new Set(),ids=new Set();
+  for(const revision of snapshots) {
+    const entries=(await git(capsule,['ls-tree','-r','-l','-z',revision])).split('\0').filter(Boolean);
+    if(entries.length>100_000) throw Error('Verifier source tree exceeds its custody bound');
+    for(const entry of entries) {
+      const split=entry.indexOf('\t');
+      const fields=entry.slice(0,split).split(/\s+/);
+      const [mode,kind,id,bytes]=fields;
+      const path=entry.slice(split+1);
+      if(split<0||!['100644','100755'].includes(mode)||kind!=='blob'||!sha.test(id)||
+          !/^\d{1,15}$/.test(bytes??'')||!safeTreePath(path)) throw Error('Verifier source contains a symlink, submodule or unsafe path');
+      // Windows and macOS may map case/normalization variants to the same filesystem path.
+      if(revision===claim.revision) {
+        const key=path.normalize('NFC').toLowerCase();
+        if(ids.has(key)) throw Error('Verifier source contains colliding checkout paths');
+        ids.add(key);
+        checkoutBytes+=BigInt(bytes)+4096n;
+      }
+      if(!blobs.has(id)){blobs.add(id);packBytes+=BigInt(bytes)+4096n;}
+    }
+  }
+  return {tree:identity[1],checkoutBytes,required:checkoutBytes+packBytes*5n/4n+128n*miB};
+}
+
+async function checkSealed({git,home,cwd,seal}) {
+  const given=await metadata(join(home,'seal.json'),4096,{optional:true});
+  if(given===null) throw Object.assign(Error('Verifier custody requires reconciliation before another transfer'),
+    {code:'custody_reconciliation_required'});
+  const prior=JSON.parse(given);
+  if(!['application','repository','task_id','attempt_id','revision','base_revision'].every(key=>prior?.[key]===seal[key])||
+      !sha.test(prior.tree??'')||(seal.tree!==null&&prior.tree!==seal.tree)) throw Error('Verifier custody seal identity mismatch');
+  await safeDir(cwd);
+  const gitDir=await safeDir(join(cwd,'.git'));
+  const info=await safeDir(join(gitDir,'objects','info'));
+  if(await metadata(join(info,'alternates'),4096,{optional:true})!==null||
+      await metadata(join(gitDir,'HEAD'),1024)!==seal.revision||
+      (await git(cwd,['remote']))!=='' || (await git(cwd,['rev-parse','HEAD^{tree}']))!==prior.tree ||
+      (await git(cwd,['status','--porcelain=v1','--untracked-files=normal']))!=='') throw Error('Verifier custody seal requires an independent clean detached checkout');
+  await git(cwd,['merge-base','--is-ancestor',seal.base_revision,seal.revision]);
+  return {cwd,tree:prior.tree};
+}
+
+/** Opt-in host trust: copy exact registered Git objects only; never execute candidate config, hooks or remotes. */
+export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim,application,repository,registryPath,
+  checkStorage=verifierStorageReady,systemDrive=process.env.SystemDrive,signal,run=runFile,remove=rm}) {
+  if(!Object.hasOwn(defaultRepos,application)||repository!==defaultRepos[application]||claim?.repository!==repository||
+      !task.test(claim.task_id??'')||!attempt.test(claim.attempt_id??'')||!sha.test(claim.revision??'')||
+      !sha.test(claim.base_revision??'')||!isAbsolute(sourceRoot)||!isAbsolute(targetRoot)||!isAbsolute(gitBin)||
+      (registryPath!==undefined&&!isAbsolute(registryPath)))
+    throw Error('Invalid verifier custody scope');
+  const lease=Date.parse(claim.lease_until);
+  const enoughTime=()=>Number.isFinite(lease)&&Date.now()+2000<lease&&!signal?.aborted;
+  if(!enoughTime()) return null;
+  await Promise.all([safeDir(sourceRoot),safeDir(targetRoot)]);
+  if(samePath(sourceRoot,targetRoot)||within(sourceRoot,targetRoot)||within(targetRoot,sourceRoot)||
+      samePath(parse(sourceRoot).root,sourceRoot)||samePath(parse(targetRoot).root,targetRoot)||
+      within(sourceRoot,gitBin)||within(targetRoot,gitBin)) throw Error('Verifier custody roots are not isolated');
+  const git=safeGit(gitBin,signal,run);
+  const reserve=requiredBytes=>checkStorage({targetRoot,systemDrive,requiredBytes});
+  if(!await reserve(0n))return null;
+  const seal={application,repository,task_id:claim.task_id,attempt_id:claim.attempt_id,revision:claim.revision,
+    base_revision:claim.base_revision,tree:claim.tree??null};
+  const appPath=await makeDir(join(targetRoot,application));
+  // A full stack of long identifiers breaks valid Windows Git paths.
+  const custodyKey=createHash('sha256').update(JSON.stringify([claim.task_id,claim.attempt_id,claim.revision])).digest('hex').slice(0,40);
+  const home=join(appPath,custodyKey);
+  const cwd=join(home,'checkout');
+  if(await safeDir(home,{optional:true})) return checkSealed({git,home,cwd,seal});
+  const identity=await sourceIdentity({sourceRoot,claim,repository,git,registryPath});
+  if(!identity||!enoughTime()) return null;
+
+  // Fresh capsule reads only the exact source's object directory, not its config or refs.
+  // Intentionally declare the base shallow in the capsule to bound unrelated history.
+  const capsule=await mkdtemp(join(appPath,'.transport-'));
+  let ownsHome=false,complete=false,interrupted=false;
+  try {
+    await git(capsule,['init','--bare','--template=']);
+    await writeFile(join(capsule,'objects','info','alternates'),identity.objects.replaceAll('\\','/')+'\n',{flag:'wx',mode:0o600});
+    await writeFile(join(capsule,'shallow'),claim.base_revision+'\n',{flag:'wx',mode:0o600});
+    await git(capsule,['update-ref','refs/heads/candidate',claim.revision]);
+    const plan=await planSnapshot(git,capsule,claim);
+    if(!enoughTime()||!await reserve(plan.required>minimumReserve?plan.required:minimumReserve))return null;
+    // Directory allocation is exclusive. Never delete/overwrite another attempt's state.
+    await mkdir(home,{mode:0o700});
+    ownsHome=true;
+    await makeDir(cwd);
+    await git(cwd,['init','--template=']);
+    if(process.platform==='win32') await git(cwd,['config','--local','core.longpaths','true']);
+    // No source remotes, no hooks, no copied worktree metadata or environment.
+    await git(cwd,['fetch','--update-shallow','--no-tags','--no-recurse-submodules','--no-write-fetch-head',
+      pathToFileURL(capsule).href,'refs/heads/candidate:refs/ecc/candidate'],{timeout:maxCustodyMs});
+    if(!enoughTime()||!await reserve(plan.checkoutBytes+64n*miB))return null;
+    await git(cwd,['merge-base','--is-ancestor',claim.base_revision,claim.revision]);
+    await git(cwd,['checkout','--detach','--no-recurse-submodules',claim.revision],{timeout:maxCustodyMs});
+    if(!enoughTime()||!await reserve(0n))return null;
+    const retained=await sourceIdentity({sourceRoot,claim,repository,git,registryPath});
+    if(!retained||!samePath(retained.objects,identity.objects)||retained.revision!==identity.revision)
+      throw Error('Verifier source changed during custody transfer');
+    await writeFile(join(home,'seal.json'),JSON.stringify({...seal,tree:plan.tree})+'\n',{flag:'wx',mode:0o600});
+    const ready=await checkSealed({git,home,cwd,seal});
+    complete=true;
+    return ready;
+  } catch(error) {
+    interrupted=error.code==='custody_interrupted';
+    if(interrupted&&ownsHome) {
+      // A Windows upload-pack/index-pack child can survive an interrupted Git
+      // parent. Retain both sides without reusing or deleting the prior attempt.
+      await writeFile(join(home,'interrupted.json'),JSON.stringify({...seal,stage:error.custodyStage,capsule:basename(capsule)})+'\n',
+        {flag:'wx',mode:0o600}).catch(()=>{});
+    }
+    throw error;
+  } finally {
+    if(!interrupted) {
+      // Cleanup must never mask a primary fault. A busy private scratch
+      // directory is retained; only these operation-owned paths are eligible.
+      const cleanup=async path=>{
+        if(await safeDir(path,{optional:true})) await remove(path,{recursive:true,force:true,maxRetries:3,retryDelay:200});
+      };
+      await cleanup(capsule).catch(()=>{});
+      if(ownsHome&&!complete) await cleanup(home).catch(()=>{});
+    }
+  }
+}

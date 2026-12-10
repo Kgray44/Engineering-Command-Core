@@ -5,6 +5,7 @@ import {fileURLToPath} from 'node:url';
 import {openCommandCoreStageConnector} from './command-core-stage-connector.mjs';
 import {atomicWriteFile} from './ecc-cloud-worker-fs.mjs';
 import {runVerifierCycle} from './ecc-verifier-worker.mjs';
+import {prepareVerifierCustody,verifierCustodyBudget} from './ecc-verifier-custody.mjs';
 
 const repos={aetherwake:'Kgray44/Aetherwake',voyagewright:'Kgray44/treasurehuntSoT'};
 const taskPattern=/^task_[0-9a-f-]{36}$/;
@@ -13,7 +14,14 @@ export async function runOnce(env=process.env) {
   const app=env.ECC_VERIFIER_APPLICATION;
   const state=env.ECC_VERIFIER_STATE;
   const workspaces=env.ECC_VERIFIER_WORKSPACES;
+  // Existing deployments retain the pre-staged fallback until a trusted worker
+  // source root is explicitly configured. The existing workspaces root is then
+  // the isolated snapshot destination, not the implementation checkout.
+  const implementationRoot=env.ECC_VERIFIER_IMPLEMENTATION_WORKSPACES;
+  const registryPath=env.ECC_VERIFIER_IMPLEMENTATION_REGISTRY;
   const gitBin=env.ECC_VERIFIER_GIT_BIN;
+  if((implementationRoot&&!isAbsolute(implementationRoot))||(registryPath&&(!implementationRoot||!isAbsolute(registryPath)))||
+      (implementationRoot&&(!gitBin||!isAbsolute(gitBin)))) throw Error('Automatic verifier custody requires trusted absolute paths');
   const codexBin=env.ECC_VERIFIER_CODEX_BIN;
   if(process.platform==='win32'&&(!gitBin||!isAbsolute(gitBin)||!codexBin||!isAbsolute(codexBin))) throw Error('Windows verifier requires explicit trusted Git and modern Codex executables');
   const url=new URL(env.ECC_VERIFIER_ENDPOINT);
@@ -51,11 +59,21 @@ export async function runOnce(env=process.env) {
       transport:request=>connector.call({request},'verifier_v1'),
       resolveWorkspace:async claim=>{
         if(claim.repository!==repos[app]||!taskPattern.test(claim.task_id??'')) throw Error('Verifier claim scope mismatch');
-        const path=join(workspaceRoot,claim.task_id);
         let cwd;
-        try {cwd=await realpath(path);} catch(e){if(e.code==='ENOENT')return null;throw e;}
-        const within=relative(workspaceRoot,cwd);
-        if(!within||within==='..'||within.startsWith('..'+sep)||isAbsolute(within)) throw Error('Verifier workspace escaped its admitted root');
+        if(implementationRoot) {
+          const budget=verifierCustodyBudget(claim.lease_until);
+          if(budget<=0) return null;
+          const snapshot=await prepareVerifierCustody({sourceRoot:implementationRoot,targetRoot:workspaceRoot,
+            gitBin,claim,application:app,repository:repos[app],registryPath,systemDrive:env.SystemDrive,
+            signal:AbortSignal.timeout(budget)});
+          if(!snapshot) return null;
+          cwd=snapshot.cwd;
+        } else {
+          const path=join(workspaceRoot,claim.task_id);
+          try {cwd=await realpath(path);} catch(e){if(e.code==='ENOENT')return null;throw e;}
+          const within=relative(workspaceRoot,cwd);
+          if(!within||within==='..'||within.startsWith('..'+sep)||isAbsolute(within)) throw Error('Verifier workspace escaped its admitted root');
+        }
         return {cwd,...(gitBin?{git:gitBin}:{}),...(codexBin?{codex:codexBin}:{}),...(process.platform==='win32'?
           {windowsIsolation:{gitRoot:dirname(dirname(gitBin)),nodeRoot:dirname(process.execPath)}}:{}),schema:fileURLToPath(new URL('./verifier-answer.schema.json',import.meta.url)),
           timeoutMs:Math.min(20*60_000,Math.max(1000,Date.parse(claim.lease_until)-Date.now()-2000))};
@@ -69,8 +87,14 @@ export async function runOnce(env=process.env) {
 }
 
 if(process.argv[1]&&fileURLToPath(import.meta.url)===process.argv[1]){
-  runOnce().then(value=>console.log(JSON.stringify(value)),()=>{
-    console.error('Verifier invocation did not complete. Reconcile the private supervisor state before retrying.');
+  runOnce().then(value=>console.log(JSON.stringify(value)),error=>{
+    if(error?.code==='custody_interrupted') {
+      const stage=['fetch','checkout','init','update-ref','config','show','merge-base','rev-list','ls-tree','remote','rev-parse','status']
+        .includes(error.custodyStage)?error.custodyStage:'unknown';
+      console.error('Verifier custody interrupted during '+stage+'. Partial custody was not reused or removed.');
+    } else if(error?.code==='custody_reconciliation_required') {
+      console.error('Verifier custody has an unsealed prior attempt. Reconcile it before another transfer.');
+    } else console.error('Verifier invocation did not complete. Reconcile the private supervisor state before retrying.');
     process.exitCode=1;
   });
 }
