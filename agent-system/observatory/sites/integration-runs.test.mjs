@@ -866,6 +866,7 @@ test('candidate publication creates an exact protected ref before opening a pull
   const branch = 'aads/integration/' + uuid();
   const task = { head_sha: head, parent_sha: base };
   let ref = null;
+  let hasObject = false;
   let bypass = [{ actor_type: 'RepositoryRole' }];
   let writes = [];
   const fetcher = async (url, init) => {
@@ -879,9 +880,12 @@ test('candidate publication creates an exact protected ref before opening a pull
       }
       return Response.json({ number: 27 }, { status: 201 });
     }
-    if (path.endsWith('/commits/' + head)) return Response.json({
+    if (path.endsWith('/git/commits/' + head)) return hasObject ? Response.json({
+      sha: head, parents: [{ sha: base }], tree: { sha: merged },
+    }) : new Response(null, { status: 404 });
+    if (path.endsWith('/commits/' + head)) return hasObject ? Response.json({
       sha: head, parents: [{ sha: base }], commit: { tree: { sha: merged } },
-    });
+    }) : Response.json({ message: 'No commit found for SHA: ' + head }, { status: 422 });
     if (path.includes('/rules/branches/')) return Response.json(['update', 'deletion'].map(type => ({
       type, ruleset_source_type: 'Repository', ruleset_source: repo.full_name, ruleset_id: 1,
     })));
@@ -894,6 +898,9 @@ test('candidate publication creates an exact protected ref before opening a pull
   assert.match((await github.publicationSource(task, branch)).reason, /disallows bypass/);
   assert.equal(writes.length, 0);
   bypass = [];
+  assert.equal((await github.publicationSource(task, branch)).transfer_required, true);
+  assert.equal(writes.length, 0);
+  hasObject = true;
   const source = await github.publicationSource(task, branch);
   assert.equal(source.tree_sha, merged);
   assert.equal(source.branch_exists, false);
