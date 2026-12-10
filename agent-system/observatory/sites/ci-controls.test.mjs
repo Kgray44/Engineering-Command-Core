@@ -111,7 +111,7 @@ function fixture(t, options = {}) {
     ...(options.sharedToken ? { GITHUB_READ_TOKEN: token } : {}),
     ...(options.sharedIntegrationToken ? { GITHUB_INTEGRATION_PUBLISH_TOKEN:token } : {}),
   };
-  const call = (path, config) => createWorker({ assets: {}, fetcher }).fetch(new Request(origin + path, config), env);
+  const call = (path, config) => createWorker({ assets: {}, fetcher, browserCIMutations: options.browserCIMutations }).fetch(new Request(origin + path, config), env);
   const post = (action, headers = {}) => call(route, { method: 'POST', headers: {
     ...auth, origin, 'content-type': 'application/json', ...headers,
   }, body: JSON.stringify(action) });
@@ -146,6 +146,13 @@ test('CI routes require owner permission, separate credentials and same-origin c
     assert.equal((await (await disabled.call(route, { headers: auth })).json()).access.enabled, false);
     assert.equal(disabled.writes.length, 0);
   }
+  const workerOnly = fixture(t, { browserCIMutations: false });
+  const access = await (await workerOnly.call(route, { headers: auth })).json();
+  assert.deepEqual(access, { access: { enabled: false, reason: 'This ECC Site is read-only for manual CI actions.' }, operations: [] });
+  assert.equal((await workerOnly.post(action)).status, 403);
+  assert.equal((await workerOnly.call(route + '?operation=' + action.operation_id, { headers: auth })).status, 403);
+  assert.equal(workerOnly.writes.length, 0);
+  assert.equal(workerOnly.reads.length, 0);
   assert.equal(writes.length, 0);
   assert.equal(reads.length, 0);
 });

@@ -78,7 +78,8 @@ export function RunFailureInvestigation({ run, records, events, github, headers,
   const finding = investigateRun({ run, records, events, github: currentGitHub, ...readback });
   if (!finding) return null;
   const { history, jobs, changes, traces } = finding;
-  const original = githubItemHref('runs', run.id) + '/attempts/' + run.attempt;
+  const runUrl = run.url || githubItemHref('runs', run.id, ui.repository);
+  const original = runUrl + '/attempts/' + run.attempt;
   return <Rise><Panel title="Failure investigation" kicker="GITHUB ACTIONS">
     <div className="failure-investigation">
     <p>GitHub reported {run.conclusion.replaceAll('_', ' ')} for attempt {run.attempt} at run head <Revision sha={run.head?.sha}/>.</p>
@@ -88,7 +89,7 @@ export function RunFailureInvestigation({ run, records, events, github, headers,
     {run.jobs_truncated && <p className="low">Only the first part of the job list is available.</p>}
     {jobs.length === 0 ? <p className="low">The available job data identifies no failing job. See the run log for errors before job startup.</p>
       : <ul>{jobs.map(job => <li key={job.id}>
-        <a href={githubItemHref('runs', run.id) + '/job/' + job.id} target="_blank" rel="noreferrer">{job.name || 'Job ' + job.id}</a>
+        <a href={runUrl + '/job/' + job.id} target="_blank" rel="noreferrer">{job.name || 'Job ' + job.id}</a>
         {' · '}{job.conclusion.replaceAll('_', ' ')}{' · '}{elapsed(job.elapsedMs)}
         {job.passingElapsedMs !== null && <span> · Same named job in prior pass {elapsed(job.passingElapsedMs)}</span>}
         {job.repeated && <span> · Same named job and conclusion in the latest matching failure</span>}

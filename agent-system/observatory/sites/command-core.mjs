@@ -67,7 +67,7 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
     bindings.add(binding);
     repositories.add(repository.toLowerCase());
     const application = Object.freeze({ id, name, repository, portfolio_id: portfolio.id });
-    const worker = createWorker({ ...workerOptions, assets: config.assets ?? workerOptions.assets, application });
+    const worker = createWorker({ ...workerOptions, browserCIMutations: !trustedWorkerIngress, assets: config.assets ?? workerOptions.assets, application });
     const runtime = { application, worker, binding };
     byId.set(id, runtime);
     byOrigin.set(origin, runtime);
