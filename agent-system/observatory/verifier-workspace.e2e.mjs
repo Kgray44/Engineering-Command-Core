@@ -154,7 +154,8 @@ test('Verifier dashboard renders active, queued and retained operations and disp
   assert.ok(requests.some(query => query.view === 'history' && query.q === 'previous' &&
     query.project_id === projectId && query.subproject_id === subprojectId && Number(query.from) > 0));
   await page.getByRole('searchbox',{name:'Search runs'}).clear();
-  const launchButton = page.getByRole('button',{name:'New verification',exact:true});
+  const launchButton = page.locator('.header-actions').getByRole('button',{name:'New verification',exact:true});
+  assert.equal(await page.locator('.verifier-metrics .metric .metric-top').count(),6);
   await launchButton.click();
   const dialog = page.getByRole('dialog',{name:'New verification'});
   await dialog.getByRole('searchbox',{name:'Search Tasks'}).fill('missing');

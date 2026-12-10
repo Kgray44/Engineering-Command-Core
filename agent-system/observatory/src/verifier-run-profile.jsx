@@ -68,7 +68,7 @@ function when(value, short = false) {
 function Status({value}) {
   const key = stateKey(value);
   const [Icon, tone] = statuses[key] ?? [Circle, 'unavailable'];
-  return <span className={'vr-status vr-status-' + tone}><Icon size={15} aria-hidden="true"/>{runLabels[key] ?? label(key)}</span>;
+  return <span className={'status vr-status status-' + tone}><Icon size={15} aria-hidden="true"/>{runLabels[key] ?? label(key)}</span>;
 }
 
 function emptyProfile(runId) {
@@ -179,7 +179,7 @@ function Fields({items}) {
 }
 
 function Section({title, children, aside}) {
-  return <section className="vr-section"><header><h3>{title}</h3>{aside}</header>{children}</section>;
+  return <section className="panel vr-section"><header className="panel-heading"><h3>{title}</h3>{aside}</header>{children}</section>;
 }
 
 function EvidenceRows({items, defaultSource}) {
@@ -446,8 +446,8 @@ function SummaryMetrics({run, criteria, findings}) {
     ['Findings', findings.length ? String(findings.length) : run.outcome ? '0 recorded' : 'Unknown',
       blocking ? blocking + ' blocking' : null],
   ];
-  return <dl className="vr-metrics">{metrics.map(([title, value, note]) => <div className="vr-metric" key={title}>
-    <dt>{title}</dt><dd>{value}</dd>{note && <small>{note}</small>}
+  return <dl className="vr-metrics">{metrics.map(([title, value, note]) => <div className="metric vr-metric" key={title}>
+    <dt className="metric-top">{title}</dt><dd>{value}{note && <small>{note}</small>}<span className="metric-rule" aria-hidden="true"/></dd>
   </div>)}</dl>;
 }
 

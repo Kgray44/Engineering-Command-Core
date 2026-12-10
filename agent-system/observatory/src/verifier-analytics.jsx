@@ -19,8 +19,8 @@ export function VerifierMetrics({metrics, onOutcome}) {
   ];
   return <section className="verifier-metrics" aria-label="Verification statistics">
     {cards.map(([name, value, detail, Icon, outcome]) => {
-      const content = <><div className="verifier-metric-label">{name}<Icon size={16} aria-hidden="true"/></div>
-        <strong>{value}</strong><small>{detail}</small></>;
+      const content = <><div className="metric-top">{name}<Icon size={16} aria-hidden="true"/></div>
+        <strong>{value}</strong><small>{detail}</small><span className="metric-rule" aria-hidden="true"/></>;
       return outcome === undefined ?
         <div className="metric verifier-metric" key={name}>{content}</div> :
         <button type="button" className="metric verifier-metric" key={name}
@@ -60,7 +60,7 @@ export function VerifierActivityChart({activity, rangeLabel}) {
   const selected = rows.find(day => day.date === point);
   const chartStyle = {'--verification-days': Math.max(rows.length, 1)};
   return <section className="panel verifier-activity" aria-labelledby="verifier-activity-heading">
-    <header className="verifier-section-header">
+    <header className="panel-heading verifier-section-header">
       <div><h2 id="verifier-activity-heading">Verification activity</h2>
         <p>{activity == null ? 'Waiting for recorded activity' :
           amount(sample) + (sample === 1 ? ' recorded run' : ' recorded runs') + ' · Date and time in UTC'}</p></div>

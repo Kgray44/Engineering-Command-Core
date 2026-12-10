@@ -45,22 +45,17 @@
   align-content: start;
   min-width: 0;
   min-height: 6rem;
-  padding: .9rem 1rem;
-  border: 1px solid var(--border);
-  border-radius: .75rem;
-  background: var(--panel);
 }
-.vr-metric dt, .vr-fields dt { color: var(--vr-muted); font-size: .8rem; }
+.vr-fields dt { color: var(--vr-muted); font-size: .8rem; }
 .vr-metric dd {
   margin: .35rem 0 .08rem;
-  color: var(--accent);
   font-size: clamp(1.4rem, 3vw, 2.1rem);
   font-variant-numeric: tabular-nums;
   font-weight: 650;
   letter-spacing: -.04em;
   overflow-wrap: anywhere;
 }
-.vr-metric small { color: var(--vr-muted); font-size: .74rem; }
+.vr-metric small { display: block; color: var(--vr-muted); font-size: .74rem; }
 .vr-nav {
   display: flex;
   flex-wrap: wrap;
@@ -79,8 +74,7 @@
 }
 .vr-nav button[aria-current="true"], .vr-nav button:hover { color: var(--accent); }
 .vr-nav button[aria-current="true"] { border-bottom-color: var(--accent); font-weight: 650; }
-.vr-section { padding: .55rem 0 .9rem; border-bottom: 1px solid var(--border); min-width: 0; }
-.vr-section:last-child { border-bottom: 0; }
+.vr-section { min-width: 0; }
 .vr-section > header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .55rem; margin-bottom: .65rem; }
 .vr-section h3 { font-size: 1rem; }
 .vr-fields { grid-template-columns: repeat(auto-fit, minmax(min(100%, 13.5rem), 1fr)); padding: .6rem 0; }
