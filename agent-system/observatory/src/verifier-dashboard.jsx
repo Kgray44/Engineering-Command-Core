@@ -1,4 +1,5 @@
 import React, {useEffect, useMemo, useRef, useState} from 'react';
+import {createPortal} from 'react-dom';
 import {
   Activity, ArrowLeft, CheckCircle2, ChevronRight, CircleAlert, CircleX, Clock3, Plus, Radio, Search,
 } from 'lucide-react';
@@ -67,7 +68,7 @@ function Outcome({value}) {
   const tone = statusTone(value);
   const Icon = tone === 'passed' ? CheckCircle2 : ['failed', 'rejected'].includes(tone) ? CircleX :
     tone === 'blocked' ? CircleAlert : tone === 'running' ? Activity : Clock3;
-  return <span className={'verifier-outcome status-' + tone}>
+  return <span className={'status verifier-outcome status-' + tone}>
     <Icon size={15} aria-hidden="true"/>{statusLabel(value)}
   </span>;
 }
@@ -224,7 +225,7 @@ function ActiveOperations({view, titleFor, runHref, retry, headers, queuePage, o
   const queue = operations?.queue ?? [];
   const queuePages = operations?.page_size ? Math.ceil(operations.queue_count / operations.page_size) : 1;
   return <section className="verifier-operations" aria-labelledby="verifier-active-heading">
-    <header className="verifier-section-header">
+    <header className="panel-heading verifier-section-header">
       <div><h2 id="verifier-active-heading">Active verifications</h2></div>
       {operations && <span className="verifier-active-count">{amount(operations.active_count)} active</span>}
     </header>
@@ -236,7 +237,7 @@ function ActiveOperations({view, titleFor, runHref, retry, headers, queuePage, o
       {operations.active_count > active.length && active.length > 0 &&
         <p>Showing {active.length} of {operations.active_count} active runs.</p>}
       <section className="verifier-queue" aria-labelledby="verifier-queue-heading">
-        <header className="verifier-section-header">
+        <header className="panel-heading verifier-section-header">
           <div><h2 id="verifier-queue-heading">Verification queue</h2></div>
           <span>{amount(operations.queue_count)} waiting</span>
         </header>
@@ -302,8 +303,8 @@ function History({view, filters, change, titleFor, runHref, headline, retry, wor
     ...(history?.workers ?? []).map(worker => typeof worker === 'string' ? worker : worker.worker_id),
     ...(history?.reviews ?? []).map(review => review.worker_id)])];
   const pages = Math.max(1, history?.page_size ? Math.ceil(history.total / history.page_size) : 1);
-  return <section className="verifier-history" aria-labelledby="verifier-history-heading">
-    <header className="verifier-section-header">
+  return <section className="panel verifier-history" aria-labelledby="verifier-history-heading">
+    <header className="panel-heading verifier-section-header">
       <div><h2 ref={headline} id="verifier-history-heading" tabIndex={-1}>Verification history</h2></div>
       {history && <span>{amount(history.total)} retained runs</span>}
     </header>
@@ -326,7 +327,7 @@ function History({view, filters, change, titleFor, runHref, headline, retry, wor
     </form>
     <ReadStatus status={view.status} onRetry={retry}/>
     {history?.reviews?.length > 0 ? <>
-      <ul aria-label="Historical verification runs">{history.reviews.map(run =>
+      <ul className="verifier-history-list" aria-label="Historical verification runs">{history.reviews.map(run =>
         <HistoryRun key={run.id} run={run} title={titleFor(run)} href={runHref(run.id)}/>)}</ul>
       {pages > 1 && <nav className="verifier-pagination" aria-label="Verification history pages">
         <button type="button" className="quiet-button" disabled={filters.page <= 1}
@@ -345,7 +346,7 @@ function History({view, filters, change, titleFor, runHref, headline, retry, wor
 
 export function VerifierDashboard({
   taskId, tasks = [], projects: suppliedProjects = [], headers, demo, refreshVersion,
-  runHref, baseHref = '#verifier', initialDispatch = false,
+  runHref, baseHref = '#verifier', initialDispatch = false, actionSlot = null,
 }) {
   const [filters,setFilters] = useState(() => readDashboardFilters(taskId));
   const [now,setNow] = useState(Date.now);
@@ -398,8 +399,15 @@ export function VerifierDashboard({
   const accessLost = ['restricted','disabled','unavailable'].includes(dashboard.status) ||
     ['restricted','disabled','unavailable'].includes(operations.status);
   const rangeLabel = dates.find(([id]) => id === filters.range)?.[1] ?? 'All time';
+  const showAction = !accessLost && (dispatchEnabled || dashboard.status === 'loading' ||
+    !dashboard.data && operations.status === 'loading');
+  const newVerification = showAction && <button type="button" className="primary-button"
+    onClick={() => setLaunch(true)} disabled={!dispatchEnabled}>
+    <Plus size={16} aria-hidden="true"/> New verification
+  </button>;
   return <div className="verifier-dashboard">
-    <div className="verifier-control-strip">
+    {newVerification && actionSlot && createPortal(newVerification, actionSlot)}
+    <section className="panel verifier-toolbar" aria-label="Verification scope">
       <div className="verifier-freshness">
         {taskId && <a className="text-button" href={baseHref}><ArrowLeft size={15} aria-hidden="true"/> All verification reviews</a>}
         {taskId && <p>Reviews for {titles.get(taskId) ?? taskId}</p>}
@@ -410,13 +418,8 @@ export function VerifierDashboard({
         </span>
         <small>{last ? 'Last refresh ' + when(last) : 'Awaiting first refresh'}</small>
       </div>
-      {(!accessLost && (dispatchEnabled || dashboard.status === 'loading' || !dashboard.data && operations.status === 'loading')) &&
-        <button type="button" className="primary-button" onClick={() => setLaunch(true)} disabled={!dispatchEnabled}>
-          <Plus size={17} aria-hidden="true"/> New verification
-        </button>}
-    </div>
-    {!accessLost && <>
-      <div className="verifier-scope">
+      {!actionSlot && newVerification}
+      {!accessLost && <div className="verifier-scope">
         <Choice label="Date range" value={filters.range} choices={dates} onChange={range => change({range})}/>
         {filters.range === 'custom' && <>
           <label>From<input type="date" value={filters.start} onChange={event => change({start:event.target.value})}/></label>
@@ -425,7 +428,9 @@ export function VerifierDashboard({
         {!taskId && <ProjectSelects projects={projects} projectId={filters.project_id} subprojectId={filters.subproject_id}
           onProject={project_id => change({project_id, subproject_id:''})}
           onSubproject={subproject_id => change({subproject_id})}/>}
-      </div>
+      </div>}
+    </section>
+    {!accessLost && <>
       {period === null ? <p role="status">Select a complete date range for analytics and history.</p> :
         <ReadStatus status={dashboard.status} onRetry={retry}/>}
       {period !== null && <>

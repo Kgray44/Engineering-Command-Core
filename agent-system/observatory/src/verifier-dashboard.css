@@ -3,7 +3,7 @@
   --verifier-fail: #f2a89c;
   --verifier-wait: #e4c587;
   --verifier-other: #879eaf;
-  --verifier-surface: color-mix(in srgb, var(--panel2) 87%, var(--accent));
+  --verifier-surface: color-mix(in srgb, var(--panel2) 92%, var(--accent));
   display: grid;
   gap: 1.2rem;
   min-inline-size: 0;
@@ -19,21 +19,20 @@
 .verifier-dashboard :is(ul,ol) { padding: 0; list-style: none; }
 .verifier-dashboard code,
 .verifier-launch code { overflow-wrap: anywhere; }
-.verifier-control-strip,
+.verifier-toolbar,
 .verifier-freshness,
 .verifier-scope,
 .verifier-section-header,
-.verifier-metric-label,
 .verifier-pagination {
   display: flex;
   align-items: center;
   gap: .75rem;
   flex-wrap: wrap;
 }
-.verifier-control-strip,
-.verifier-section-header,
-.verifier-metric-label { justify-content: space-between; }
-.verifier-control-strip { min-block-size: 2.5rem; }
+.verifier-toolbar,
+.verifier-section-header { justify-content: space-between; }
+.verifier-toolbar { padding-block: .8rem; align-items: end; gap: .7rem 1.25rem; }
+.verifier-toolbar .verifier-freshness { min-block-size: 2.35rem; }
 .verifier-freshness { gap: .35rem .85rem; }
 .verifier-freshness :is(small,p),
 .verifier-section-header :is(span,p),
@@ -41,7 +40,7 @@
 .verifier-analytics small,
 .verifier-worker-state { color: var(--muted); font-size: .8rem; }
 .verifier-section-header { margin-block-end: .75rem; }
-.verifier-section-header h2 { font-size: clamp(1.07rem, 2vw, 1.4rem); letter-spacing: -.025em; }
+
 .verifier-section-header p { margin-block-start: .2rem; }
 .verifier-section-header .verifier-active-count { color: var(--verifier-pass); }
 .verifier-connection { display: inline-flex; align-items: center; gap: .45rem; color: var(--muted); font-size: .84rem; }
@@ -78,28 +77,11 @@
   grid-template-columns: repeat(3, minmax(0,1fr));
   gap: .65rem;
 }
-.verifier-metric {
-  display: flex;
-  flex-direction: column;
-  min-block-size: 7rem;
-  padding: .85rem 1rem;
-  background: var(--panel2);
-  color: var(--ink);
-  text-align: start;
-}
-.verifier-metric strong {
-  margin-block: .42rem .125rem;
-  color: var(--accent);
-  font-size: clamp(1.4rem, 3.4vw, 2.25rem);
-  line-height: 1;
-  font-variant-numeric: tabular-nums;
-  white-space: normal;
-}
+.verifier-metric { display: flex; flex-direction: column; text-align: start; min-inline-size: 0; }
+.verifier-metric strong { font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .verifier-metric small { margin-block-start: auto; }
-.verifier-metric-label { flex-wrap: nowrap; font-size: .84rem; }
-.verifier-metric-label svg { flex: 0 0 auto; color: var(--accent); }
 button.verifier-metric:hover { border-color: var(--accent); }
-.verifier-activity { background: var(--panel); }
+
 .verifier-chart-scroll { overflow-x: auto; overflow-y: hidden; padding: .25rem; }
 .verifier-chart-bars {
   --verifier-chart-height: clamp(7rem, 14vw, 11rem);
@@ -226,7 +208,7 @@ button.verifier-metric:hover { border-color: var(--accent); }
 .verifier-progress progress::-webkit-progress-bar { background: var(--border); border-radius: inherit; }
 .verifier-progress progress::-webkit-progress-value { background: var(--accent); border-radius: inherit; transition: width .25s ease; }
 .verifier-queue { margin-block: 1.15rem .8rem; }
-.verifier-queue .verifier-section-header h2 { font-size: 1.08rem; }
+
 .verifier-queue-run {
   grid-template-columns: auto minmax(0, 1.1fr) minmax(0, 1fr) auto;
   padding: .7rem .55rem;
@@ -316,6 +298,14 @@ button.verifier-metric:hover { border-color: var(--accent); }
   padding: .8rem .45rem;
   border-block-end: 1px solid var(--border);
 }
+.verifier-history-list { display: grid; gap: .35rem; }
+.verifier-history .verifier-history-run {
+  padding: .7rem .8rem;
+  border: 1px solid var(--border);
+  border-radius: .55rem;
+  background: var(--panel2);
+}
+.verifier-history .verifier-history-run:hover { background: var(--verifier-surface); }
 .verifier-history-run:hover .verifier-run-title strong { color: var(--accent); }
 .verifier-pagination { justify-content: center; margin-block-start: .75rem; color: var(--muted); font-size: .86rem; }
 .verifier-breakdowns,
@@ -431,7 +421,7 @@ button.verifier-metric:hover { border-color: var(--accent); }
   .verifier-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
   .verifier-metric { min-block-size: 6.4rem; padding: .7rem; }
   .verifier-metric-label svg { display: none; }
-  .verifier-control-strip { align-items: start; }
+  .verifier-toolbar { align-items: start; }
   .verifier-active-run { grid-template-columns: auto minmax(0,1fr); }
   .verifier-active-end { grid-column: 2; display: flex; justify-content: space-between; align-items: center; }
   .verifier-queue-run { grid-template-columns: auto minmax(0,1fr) auto; }
