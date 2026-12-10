@@ -11,7 +11,7 @@ test('mint signs a bounded GitHub App JWT and requests only the current reposito
   const call=githubAppRepositoryReader({issuer:'123',installation:'321',secret,
     repository:'Kgray44/treasurehuntSoT',now:()=>now,fetcher:async(url,init)=>{
       assert.equal(url,'https://api.github.com/app/installations/321/access_tokens');
-      assert.equal(init.redirect,'error');
+      assert.equal(init.redirect,'manual');
       assert.equal(new Headers(init.headers).get('user-agent'),'ECC-Checks-Reader');
       const [head,payload,sig]=new Headers(init.headers).get('authorization').slice(7).split('.');
       assert.equal(verify('RSA-SHA256',Buffer.from(head+'.'+payload),pair.publicKey,Buffer.from(sig,'base64url')),true);
@@ -39,4 +39,24 @@ test('mint rejects broader, write-capable, or mismatched responses',async()=>{
         permissions:{checks:'read'},repositories:[{full_name:'Kgray44/Aetherwake'}],...bad},{status:201})});
     assert.equal(await call(),null);
   }
+});
+
+test('mint rejects redirects without sending credentials to the redirected host',async()=>{
+  const outcomes=[];
+  let requests=0;
+  const call=githubAppRepositoryReader({issuer:'123',installation:'321',secret,
+    repository:'Kgray44/Aetherwake',now:()=>now,diagnostic:status=>outcomes.push(status),
+    fetcher:async()=>{requests++;return new Response(null,{status:302,headers:{location:'https://example.invalid/'}});}});
+  assert.equal(await call(),null);
+  assert.equal(requests,1);
+  assert.deepEqual(outcomes,['github_http_302']);
+});
+
+test('transport diagnostics cannot leak the signing JWT or upstream exception text',async()=>{
+  const outcomes=[];
+  const call=githubAppRepositoryReader({issuer:'123',installation:'321',secret,
+    repository:'Kgray44/Aetherwake',now:()=>now,diagnostic:status=>outcomes.push(status),
+    fetcher:async()=>{throw new DOMException('private request metadata','TimeoutError');}});
+  assert.equal(await call(),null);
+  assert.deepEqual(outcomes,['github_transport_timeout']);
 });
