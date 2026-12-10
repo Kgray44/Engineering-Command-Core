@@ -48,7 +48,7 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
  const rpc=result=>reply({jsonrpc:'2.0',id,result});
  const fail=(code,text)=>reply({jsonrpc:'2.0',id,error:{code,message:text}});
  if(message.method==='server/discover')return rpc({supportedVersions:['2026-07-28'],capabilities:{tools:{}}});
- const activeTools=tools.filter(t=>t.name!=='verifier_v1'||(application&&isTaskWorkerKey(env.OBSERVATORY_VERIFIER_WORKER_KEY)&&env.OBSERVATORY_VERIFIER_WORKER_KEY!==env.OBSERVATORY_TASK_WORKER_KEY));
+ const activeTools=tools.filter(t=>t.name!=='verifier_v1'||application);
  if(message.method==='tools/list')return rpc({tools:activeTools});
  if(message.method!=='tools/call')return fail(-32601,'Method not found');
  const name=message.params?.name,args=message.params?.arguments??{};
