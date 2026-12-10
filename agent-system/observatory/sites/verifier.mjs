@@ -3,6 +3,8 @@ import { validateExecutionSettings } from '../execution-options.mjs';
 import { isRevision } from './github.mjs';
 import { operationId } from './proposal-controls.mjs';
 import { sha256 } from './task-telemetry.mjs';
+import { currentVerifierCandidate } from './verifier-candidate.mjs';
+import { isVerifierWorkerId, redactVerifierText, verifierTelemetryOperation } from './verifier-telemetry.mjs';
 
 export const verifierPath = '/api/verifier/v1';
 const uuid = value => typeof value === 'string' && operationId.test(value);
@@ -11,6 +13,10 @@ const isAttemptId = value => typeof value==='string' && value.startsWith('attemp
 const isTaskId = value => typeof value === 'string' && value.startsWith('task_') && uuid(value.slice(5));
 const outcomes = ['passed', 'repair-required', 'externally-blocked', 'rejected'];
 const statuses = ['passed', 'failed', 'blocked'];
+const advisorySeverities = ['info','low','medium'];
+const findingSeverities = [...advisorySeverities,'high','critical'];
+const findingCategories = ['missing-functionality','incorrect-behavior','incomplete-implementation','regression','security',
+  'authorization','data-integrity','accessibility','performance','insufficient-evidence','scope-violation','infrastructure'];
 const bounded = (value, max) => typeof value === 'string' && value.length <= max && value.trim().length > 0;
 const ok = body => ({ status:200, body });
 const fail = (status,error) => ({ status, body:{error} });
@@ -24,31 +30,66 @@ const whereScope = 'v.owner_id=? AND v.namespace=? AND v.repository=?';
 const leaseMs = 45 * 60_000;
 const maxRows = 200;
 
+function validatedEvidence(items, required) {
+  if (!Array.isArray(items) || items.length>6 || (required && !items.length)) return null;
+  const evidence=[];
+  for (const proof of items) {
+    if (!proof || !['source','test','native','artifact'].includes(proof.type) || !bounded(proof.detail,700) ||
+        !bounded(proof.path,300) || !/^[A-Za-z0-9_./@+:-]+$/.test(proof.path) ||
+        (!(proof.type==='source'&&proof.path==='.') && !proof.path.split('/').every(s=>s.length&&s!=='.'&&s!=='..')) || proof.path.startsWith('/')) return null;
+    evidence.push({type:proof.type,path:proof.path,detail:proof.detail});
+  }
+  return evidence;
+}
+
+function findingLabels(item, severities) {
+  const {severity,category}=item;
+  if ((severity!=null && !severities.includes(severity)) || (category!=null && !findingCategories.includes(category))) return null;
+  return {...(severity!==undefined?{severity}:{}),...(category!==undefined?{category}:{})};
+}
+
+function validatedAdvisories(items, declared) {
+  if (!Array.isArray(items) || items.length>20) return null;
+  const seen=new Set();
+  const findings=[];
+  for (const item of items) {
+    if (!item || typeof item.id!=='string' || !/^[A-Za-z0-9_-]{1,48}$/.test(item.id) || seen.has(item.id) ||
+        !declared.has(item.criterion_id) || !bounded(item.summary,1200) || (item.repair!=null && !bounded(item.repair,1200))) return null;
+    const evidence=validatedEvidence(item.evidence,true);
+    const labels=findingLabels(item,advisorySeverities);
+    if (!evidence || !labels) return null;
+    seen.add(item.id);
+    findings.push({id:item.id,criterion_id:item.criterion_id,summary:item.summary,evidence,...labels,
+      ...(item.repair?{repair:item.repair}:{})});
+  }
+  return findings;
+}
+
 function validatedReport(report, snapshot) {
   if (!report || !outcomes.includes(report.outcome) || report.base !== snapshot.base_revision ||
       report.revision !== snapshot.revision || !isRevision(report.tree) ||
       !sessionId(report.session_id) || report.session_id===snapshot.implementation_session ||
       !Array.isArray(report.criteria) || report.criteria.length !== snapshot.criteria.length) return null;
-  const remaining = new Set(snapshot.criteria.map(c=>c.id));
+  const declared = new Set(snapshot.criteria.map(c=>c.id));
+  const remaining = new Set(declared);
   const criteria = [];
   for (const item of report.criteria) {
     if (!item || !remaining.delete(item.id) || !statuses.includes(item.status) || !bounded(item.finding,1200) ||
-        !Array.isArray(item.evidence) || item.evidence.length>6 ||
-        (item.status==='passed' && !item.evidence.length)) return null;
-    const evidence = [];
-    for (const proof of item.evidence) {
-      if (!proof || !['source','test','native','artifact'].includes(proof.type) || !bounded(proof.detail,700) ||
-          !bounded(proof.path,300) || !/^[A-Za-z0-9_./@+:-]+$/.test(proof.path) ||
-          (!(proof.type==='source'&&proof.path==='.') && !proof.path.split('/').every(s=>s.length&&s!=='.'&&s!=='..')) || proof.path.startsWith('/')) return null;
-      evidence.push({type:proof.type,path:proof.path,detail:proof.detail});
-    }
-    if (item.repair!=null && !bounded(item.repair,1200)) return null;
-    criteria.push({id:item.id,status:item.status,finding:item.finding,evidence,...(item.repair?{repair:item.repair}:{})});
+        (item.repair!=null && !bounded(item.repair,1200))) return null;
+    const evidence=validatedEvidence(item.evidence,item.status==='passed');
+    const labels=findingLabels(item,item.status==='passed'?advisorySeverities:findingSeverities);
+    if (!evidence || !labels) return null;
+    criteria.push({id:item.id,status:item.status,finding:item.finding,evidence,...(item.repair?{repair:item.repair}:{}),...labels});
   }
   if ((report.outcome==='passed' && !criteria.every(x=>x.status==='passed')) ||
       (report.outcome==='repair-required' && !criteria.some(x=>x.status==='failed'&&x.repair)) ||
       (report.outcome==='externally-blocked' && !criteria.some(x=>x.status==='blocked')) ||
       (report.outcome==='rejected' && criteria.every(x=>x.status==='passed'))) return null;
+  let advisories=report.nonblocking_findings;
+  if (advisories!=null) {
+    advisories=validatedAdvisories(advisories,declared);
+    if (!advisories) return null;
+  }
   let telemetry;
   if (report.telemetry!==undefined) {
     const observed=report.telemetry;
@@ -63,15 +104,25 @@ function validatedReport(report, snapshot) {
     telemetry={source:observed.source,duration_ms:observed.duration_ms,usage:Object.fromEntries(counts),
       selection:{model,thinking},observed_model:null,observed_thinking:null};
   }
-  return {criteria,tree:report.tree,session_id:report.session_id,outcome:report.outcome,...(telemetry?{telemetry}:{})};
+  return {criteria,tree:report.tree,session_id:report.session_id,outcome:report.outcome,...(telemetry?{telemetry}:{}),
+    ...(advisories!==undefined?{nonblocking_findings:advisories}:{})};
+}
+
+function redactFindings(items, field) {
+  return items.map(item=>({...item,[field]:redactVerifierText(item[field]),
+    ...(item.repair?{repair:redactVerifierText(item.repair)}:{}),
+    evidence:item.evidence.map(proof=>({...proof,path:redactVerifierText(proof.path),detail:redactVerifierText(proof.detail)}))}));
 }
 
 function publicReview(row, now) {
   const snapshot=JSON.parse(row.snapshot), report=row.report ? JSON.parse(row.report) : null;
   const {task_id,attempt_id,revision,id}=row;
   return {id,task_id,attempt_id,revision,base_revision:snapshot.base_revision,spec_version:snapshot.spec_version,
-    tree:report?.tree??null,criteria:report?.criteria??snapshot.criteria.map(x=>({id:x.id,status:'pending'})),
-    state:!row.current?'superseded':row.state==='active'&&row.lease_until<=now?'externally-blocked':row.state,
+    tree:report?.tree??null,criteria:Array.isArray(report?.criteria)?redactFindings(report.criteria,'finding'):
+      snapshot.criteria?.map(x=>({id:x.id,status:'pending'}))??[],
+    ...(Array.isArray(report?.nonblocking_findings)?{nonblocking_findings:redactFindings(report.nonblocking_findings,'summary')}:{}),
+    state:row.cancelled_at!==null?'cancelled':!row.current?'superseded':row.state==='active'&&row.lease_until<=now?'externally-blocked':row.state,
+    outcome:report?.outcome??null,previous_review_id:snapshot.previous_review_id??null,diagnostic:Boolean(row.diagnostic_request_id),
     telemetry:report?.telemetry??null,authority:'independent_assessment_only',updated_at:nowISO(row.updated_at)};
 }
 
@@ -82,6 +133,10 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
   const args=[owner,namespace,repository];
   const select=`SELECT v.*, ${sourceCurrent} AS current FROM verifier_reviews v`;
   switch (body?.op) {
+    case 'events':
+    case 'heartbeat':
+    case 'interrupt':
+      return verifierTelemetryOperation({db,args,body,access,now,sourceCurrent});
     case 'list': {
       if (access!=='owner') return fail(403,'Verifier owner access required');
       const {results}=await q(`${select} WHERE ${whereScope} ORDER BY updated_at DESC,id LIMIT ?`,...args,maxRows).all();
@@ -112,41 +167,90 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
       if (!isTaskId(body.task_id)||!isAttemptId(body.attempt_id)||!isRevision(body.revision)) return fail(400,'Exact Task candidate required');
       const taskRow=await q('SELECT * FROM proposals WHERE owner_id=? AND namespace=? AND task_id=?',owner,namespace,body.task_id).first();
       if (!taskRow?.engine) return fail(404,'Task unavailable');
-      const task=JSON.parse(taskRow.record), engine=JSON.parse(taskRow.engine), attempt=engine.attempts.at(-1);
-      if (task.repository!==repository || engine.state!=='verifying' || attempt?.state!=='verifying' ||
-          attempt.id!==body.attempt_id || attempt.candidate_revision!==body.revision || !isRevision(attempt.revision) ||
-          attempt.revision===body.revision || !sessionId(attempt.session_id) || engine.pending_spec) return fail(409,'Current candidate with known implementation session required');
-      const criteria=task.acceptance?.criteria;
-      if (!Array.isArray(criteria)||!criteria.length||criteria.length>40||new Set(criteria.map(c=>c?.id)).size!==criteria.length||
-          criteria.some(c=>!bounded(c?.id,100))) return fail(409,'Task has no stable acceptance criteria');
+      const task=JSON.parse(taskRow.record), engine=JSON.parse(taskRow.engine);
+      const {attempt,criteria,blocker}=currentVerifierCandidate(task,engine,repository);
+      if (blocker) return fail(409,blocker);
+      if (attempt.id!==body.attempt_id || attempt.candidate_revision!==body.revision)
+        return fail(409,'Current candidate with known implementation session required');
       const policy=access==='scheduler'?await q(`SELECT * FROM verifier_policies WHERE ${scope} AND task_id=? AND expires_at>?`,
         ...args,body.task_id,now).first():null;
       if(access==='scheduler'&&!policy) return fail(409,'Verifier policy expired or revoked');
+      const repair=engine.feedback_origin==='verifier' && (engine.verifier_repairs??[]).findLast(item=>item.revision===attempt.revision);
+      const candidateReady=typeof attempt.finished_at==='string' ? Date.parse(attempt.finished_at) : NaN;
       const snapshot=JSON.stringify({...(policy?{policy:JSON.parse(policy.configuration)}:{}),title:task.title,objective:task.objective,criteria,acceptance:task.acceptance,
+        project_id:taskRow.project_id??null,trigger:policy?(repair?'reverification':'automatic'):'manual',
+        ...(repair?{previous_review_id:repair.review_id}:{}),
+        ...(Number.isFinite(candidateReady)&&candidateReady<=now?{candidate_ready_at:candidateReady}:{}),
         instructions:task.instructions,prerequisites:task.prerequisites,addenda:engine.addenda??[],
         spec_version:attempt.spec_version??engine.spec_version??1,base_revision:attempt.revision,
         implementation_session:attempt.session_id,revision:body.revision,branch:attempt.branch});
       if (snapshot.length>100_000) return fail(409,'Verifier specification is too large');
-      await q(`INSERT INTO verifier_reviews (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,policy_id,state,snapshot,updated_at)
-        SELECT ?,?,?,?,?,?,?,?,?,'queued',?,? FROM proposals p
+      await q(`INSERT INTO verifier_reviews (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,policy_id,state,snapshot,updated_at,requested_at)
+        SELECT ?,?,?,?,?,?,?,?,?,'queued',?,?,? FROM proposals p
         WHERE p.owner_id=? AND p.namespace=? AND p.task_id=? AND p.version=?
         ON CONFLICT DO NOTHING`,
-        ...args,crypto.randomUUID(),body.task_id,taskRow.version,body.attempt_id,body.revision,policy?.id??null,snapshot,now,
+        ...args,crypto.randomUUID(),body.task_id,taskRow.version,body.attempt_id,body.revision,policy?.id??null,snapshot,now,now,
         owner,namespace,body.task_id,taskRow.version).run();
-      const enrolled=await q(`${select} WHERE ${whereScope} AND task_id=? AND task_version=? AND attempt_id=? AND revision=? AND policy_id IS ?`,
+      const enrolled=await q(`${select} WHERE ${whereScope} AND task_id=? AND task_version=? AND attempt_id=? AND revision=?
+        AND policy_id IS ? AND diagnostic_request_id IS NULL`,
         ...args,body.task_id,taskRow.version,body.attempt_id,body.revision,policy?.id??null).first();
       return enrolled?.current ? ok({review:publicReview(enrolled,now)}) : fail(409,'Task advanced during enrollment');
     }
+    case 'cancel': {
+      if (access!=='owner') return fail(403,'Verifier owner access required');
+      if (!uuid(body.id)) return fail(400,'Exact review ID required');
+      await q(`UPDATE verifier_reviews AS v SET cancelled_at=?,updated_at=?
+        WHERE ${whereScope} AND id=? AND state='queued' AND cancelled_at IS NULL AND ${sourceCurrent}`,
+        now,now,...args,body.id).run();
+      const row=await q(`${select} WHERE ${whereScope} AND id=?`,...args,body.id).first();
+      if (!row) return fail(404,'Review unavailable');
+      return row.cancelled_at!==null ? ok({review:publicReview(row,now)}) : fail(409,'Only a current queued review can be cancelled');
+    }
+    case 'reverify': {
+      if (access!=='owner') return fail(403,'Verifier owner access required');
+      if (!uuid(body.id)||!uuid(body.operation_id)) return fail(400,'Exact prior review and stable operation ID required');
+      const existing=()=>q(`${select} WHERE ${whereScope} AND diagnostic_request_id=?`,...args,body.operation_id).first();
+      const replay=await existing();
+      if (replay) return JSON.parse(replay.snapshot).previous_review_id===body.id ?
+        ok({review:publicReview(replay,now)}) : fail(409,'Verification operation ID belongs to another request');
+      const prior=await q(`${select} WHERE ${whereScope} AND id=?`,...args,body.id).first();
+      if (!prior) return fail(404,'Review unavailable');
+      if ((prior.state==='queued'&&prior.cancelled_at===null)||(prior.state==='active'&&prior.lease_until>now))
+        return fail(409,'Wait for the exact prior review to finish');
+      const taskRow=await q('SELECT * FROM proposals WHERE owner_id=? AND namespace=? AND task_id=?',owner,namespace,prior.task_id).first();
+      if (!taskRow?.engine||taskRow.version!==prior.task_version) return fail(409,'Prior review no longer matches the current Task revision');
+      const {attempt,blocker}=currentVerifierCandidate(JSON.parse(taskRow.record),JSON.parse(taskRow.engine),repository);
+      if (blocker || attempt.id!==prior.attempt_id || attempt.candidate_revision!==prior.revision)
+        return fail(409,'Prior review no longer matches the current eligible candidate');
+      const {policy:unusedPolicy,...source}=JSON.parse(prior.snapshot);
+      const snapshot=JSON.stringify({...source,trigger:'reverification',previous_review_id:prior.id,diagnostic:true});
+      await q(`INSERT INTO verifier_reviews (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,state,
+        snapshot,updated_at,requested_at,diagnostic_request_id)
+        SELECT ?,?,?,?,?,?,?,?,'queued',?,?,?,? FROM proposals p WHERE p.owner_id=? AND p.namespace=? AND p.task_id=? AND p.version=?
+        AND NOT EXISTS (SELECT 1 FROM verifier_reviews q WHERE q.owner_id=p.owner_id AND q.namespace=p.namespace
+          AND q.repository=? AND q.task_id=p.task_id AND q.task_version=p.version AND q.attempt_id=? AND q.revision=?
+          AND q.cancelled_at IS NULL AND (q.state='queued' OR (q.state='active' AND q.lease_until>?)))
+        ON CONFLICT DO NOTHING`,...args,crypto.randomUUID(),prior.task_id,prior.task_version,prior.attempt_id,prior.revision,
+        snapshot,now,now,body.operation_id,owner,namespace,prior.task_id,prior.task_version,repository,prior.attempt_id,prior.revision,now).run();
+      const saved=await existing();
+      if (!saved) return fail(409,'An exact review is already queued or running, or the candidate advanced');
+      return JSON.parse(saved.snapshot).previous_review_id===body.id ?
+        ok({review:publicReview(saved,now)}) : fail(409,'Verification operation ID belongs to another request');
+    }
     case 'claim': {
       if (access!=='worker') return fail(403,'Independent verifier worker access required');
-      if (!uuid(body.receipt)) return fail(400,'Stable claim receipt required');
+      if (!uuid(body.receipt) || (body.worker_id!==undefined&&!isVerifierWorkerId(body.worker_id))) return fail(400,'Stable claim receipt required');
       function claimBody(row) {
-        return ok({claim:row?.state==='active'&&row.current&&row.lease_until>now ?
+        return ok({claim:row?.state==='active'&&row.current&&row.lease_until>now&&(!row.worker_id||row.worker_id===body.worker_id) ?
           {id:row.id,task_id:row.task_id,attempt_id:row.attempt_id,repository,lease_until:nowISO(row.lease_until),...JSON.parse(row.snapshot)}:null});
       }
       const byReceipt=()=>q(`${select} WHERE ${whereScope} AND receipt=?`,...args,body.receipt).first();
       let row=await byReceipt();
       if (row) return claimBody(row);
+      await q(`UPDATE verifier_reviews SET interrupted_at=?,interruption_reason='lease_expired',updated_at=?
+        WHERE ${scope} AND id IN (SELECT id FROM verifier_reviews WHERE ${scope}
+          AND state='active' AND lease_until<=? AND assigned_at IS NOT NULL AND interrupted_at IS NULL
+          ORDER BY lease_until,id LIMIT 16)`,now,now,...args,...args,now).run();
       if(taskValidate) {
         const {results:repairs}=await q(`${select} WHERE ${whereScope} AND state='repair-required'
           AND policy_id IS NOT NULL AND ${sourceCurrent}
@@ -174,19 +278,19 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
         if (attempt?.candidate_revision) await verifierOperation({db,owner,namespace,repository,access:'scheduler',now,
           body:{op:'enroll',task_id:item.task_id,attempt_id:attempt.id,revision:attempt.candidate_revision}});
       }
-      await q(`UPDATE verifier_reviews AS v SET state='active',receipt=?,
+      await q(`UPDATE verifier_reviews AS v SET state='active',receipt=?,worker_id=?,assigned_at=?,
         lease_until=MIN(?,COALESCE(json_extract(snapshot,'$.policy.expires_at'),?)),updated_at=?
-        WHERE ${whereScope} AND state='queued' AND ${sourceCurrent}
+        WHERE ${whereScope} AND state='queued' AND cancelled_at IS NULL AND ${sourceCurrent}
         AND (SELECT COUNT(*) FROM verifier_reviews r WHERE r.owner_id=v.owner_id AND r.namespace=v.namespace
           AND r.repository=v.repository AND r.state='active' AND r.lease_until>?)<2
         AND NOT EXISTS (SELECT 1 FROM verifier_reviews r WHERE r.owner_id=v.owner_id AND r.namespace=v.namespace
           AND r.repository=v.repository AND r.receipt=?)
         AND id=(SELECT q.id FROM verifier_reviews q JOIN proposals p ON p.owner_id=q.owner_id
           AND p.namespace=q.namespace AND p.task_id=q.task_id AND p.version=q.task_version
-          WHERE q.owner_id=v.owner_id AND q.namespace=v.namespace AND q.repository=v.repository AND q.state='queued'
+          WHERE q.owner_id=v.owner_id AND q.namespace=v.namespace AND q.repository=v.repository AND q.state='queued' AND q.cancelled_at IS NULL
           AND (q.policy_id IS NULL OR EXISTS (SELECT 1 FROM verifier_policies k WHERE k.owner_id=q.owner_id
             AND k.namespace=q.namespace AND k.repository=q.repository AND k.task_id=q.task_id AND k.id=q.policy_id AND k.expires_at>?))
-          ORDER BY q.updated_at,q.id LIMIT 1)`,body.receipt,now+leaseMs,now+leaseMs,now,...args,now,body.receipt,now).run();
+          ORDER BY q.updated_at,q.id LIMIT 1)`,body.receipt,body.worker_id??null,now,now+leaseMs,now+leaseMs,now,...args,now,body.receipt,now).run();
       return claimBody(await byReceipt());
     }
     case 'report': {
@@ -198,14 +302,20 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
       if (!row.current) return fail(409,'Task advanced while verification was running');
       const report=validatedReport(body.report,JSON.parse(row.snapshot));
       if (!report) return fail(400,'Exact independent report with all criteria and supporting evidence required');
-      const payload=JSON.stringify(report), digest=await sha256(payload);
-      if (row.report_digest===digest) return ok({review:publicReview(row,now)});
+      const payload=JSON.stringify({...report,criteria:redactFindings(report.criteria,'finding'),
+        ...(Array.isArray(report.nonblocking_findings)?{nonblocking_findings:redactFindings(report.nonblocking_findings,'summary')}:{})});
+      const digest=await sha256(payload);
+      if (row.report_digest===digest ||
+          (row.report_digest && row.report_digest===await sha256(JSON.stringify(report)))) return ok({review:publicReview(row,now)});
       if (row.state!=='active'||row.lease_until<=now) return fail(409,'Verifier claim is expired or already resolved');
-      await q(`UPDATE verifier_reviews AS v SET state=?,report=?,report_digest=?,updated_at=? WHERE ${whereScope}
-        AND id=? AND receipt=? AND state='active' AND lease_until>? AND ${sourceCurrent}`,
-        report.outcome,payload,digest,now,...args,body.id,body.receipt,now).run();
+      await q(`UPDATE verifier_reviews AS v SET state=?,report=?,report_digest=?,updated_at=?,completed_at=? WHERE ${whereScope}
+        AND id=? AND receipt=? AND state='active' AND lease_until>? AND ${sourceCurrent}
+        AND NOT EXISTS (SELECT 1 FROM verifier_run_events e WHERE e.owner_id=v.owner_id AND e.namespace=v.namespace
+          AND e.repository=v.repository AND e.review_id=v.id AND e.kind='candidate_validated' AND json_extract(e.payload,'$.tree')<>?)`,
+        report.outcome,payload,digest,now,now,...args,body.id,body.receipt,now,report.tree).run();
       const saved=await read();
-      return saved?.report_digest===digest&&saved.current ? ok({review:publicReview(saved,now)}) : fail(409,'Task or verifier claim advanced');
+      return saved?.report_digest===digest&&saved.current ? ok({review:publicReview(saved,now)}) :
+        fail(409,'Task, candidate tree, or verifier claim changed');
     }
     default: return fail(400,'Unknown Verifier operation');
   }

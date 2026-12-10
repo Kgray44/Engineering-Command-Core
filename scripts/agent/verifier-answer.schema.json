@@ -1,22 +1,49 @@
 {
   "type": "object",
   "additionalProperties": false,
-  "required": ["outcome", "criteria"],
+  "required": ["outcome", "criteria", "nonblocking_findings"],
   "properties": {
     "outcome": {"type":"string","enum":["passed","repair-required","externally-blocked","rejected"]},
     "criteria": {"type":"array","items":{
       "type":"object","additionalProperties":false,
-      "required":["id","status","finding","evidence","repair"],
+      "required":["id","status","finding","evidence","repair","severity","category"],
       "properties":{
         "id":{"type":"string"},
         "status":{"type":"string","enum":["passed","failed","blocked"]},
         "finding":{"type":"string"},
         "repair":{"type":["string","null"]},
-        "evidence":{"type":"array","items":{
-          "type":"object","additionalProperties":false,"required":["type","detail","path"],
-          "properties":{"type":{"type":"string","enum":["source","test","native","artifact"]},"detail":{"type":"string"},"path":{"type":"string"}}
-        }}
+        "severity":{"type":["string","null"],"enum":["info","low","medium","high","critical",null]},
+        "category":{"$ref":"#/$defs/category"},
+        "evidence":{"type":"array","items":{"$ref":"#/$defs/evidence"}}
+      }
+    }},
+    "nonblocking_findings":{"type":["array","null"],"items":{
+      "type":"object","additionalProperties":false,
+      "required":["id","criterion_id","summary","severity","category","evidence","repair"],
+      "properties":{
+        "id":{"type":"string"},
+        "criterion_id":{"type":"string"},
+        "summary":{"type":"string"},
+        "severity":{"type":["string","null"],"enum":["info","low","medium",null]},
+        "category":{"$ref":"#/$defs/category"},
+        "evidence":{"type":"array","items":{"$ref":"#/$defs/evidence"}},
+        "repair":{"type":["string","null"]}
       }
     }}
+  },
+  "$defs":{
+    "category":{
+      "type":["string","null"],
+      "enum":["missing-functionality","incorrect-behavior","incomplete-implementation","regression","security",
+        "authorization","data-integrity","accessibility","performance","insufficient-evidence","scope-violation","infrastructure",null]
+    },
+    "evidence":{
+      "type":"object","additionalProperties":false,"required":["type","detail","path"],
+      "properties":{
+        "type":{"type":"string","enum":["source","test","native","artifact"]},
+        "detail":{"type":"string"},
+        "path":{"type":"string"}
+      }
+    }
   }
 }

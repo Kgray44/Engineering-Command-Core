@@ -1,0 +1,23 @@
+# Operating The Verifier
+
+Open **The Verifier** in the application's Engineering Command Core workspace. Use **Live** for the current repository and owner partition. The connection indicator reports the last successful operations refresh. A disconnected worker can leave a request queued while previously recorded reviews remain readable.
+
+## Request a review
+
+Choose **New verification**, find a Task, and inspect its exact candidate commit and base in the preview. A standard request requires a current candidate in the Task's verification stage, a recorded implementation session, and stable acceptance criteria. ECC checks these again when the request arrives. Submitting the same eligible candidate again returns the existing standard review. Open the queued run from the dispatch receipt or the **Verification queue**.
+
+A current terminal review may offer **Queue diagnostic reverification**. This creates its own run and retains the original result. It has no repair or delivery authority. For a changed candidate, request a standard review of the new exact source once the Task is eligible. **Cancel queued request** removes a still-queued run from acquisition. The worker lease governs an active run.
+
+## Follow work and read evidence
+
+Open a run from active operations, the queue, history, or the Task's verification links. Copy its direct link or candidate identifier to reference that exact review. Use **Objectives** for criterion results and **Timeline** for ordered lifecycle events. The timer updates locally while execution is active. An objective can remain pending during open-ended investigation until the verifier records a progress signal or its final decision.
+
+**Tests** displays independently observed command receipts when the worker identifies a supported test runner. **Logs** displays sanitized structured records. **Evidence** links the criterion findings to their recorded sources. Historical records with limited telemetry retain their original decisions and show missing data as unavailable.
+
+**Related runs** links implementation attempts, recorded repair dispositions, independent reviews and revision-matched delivery records. Read the current-source and original-outcome indicators together. CI, owner acceptance and protected integration retain their own evidence and permissions.
+
+## Analytics and worker health
+
+Date filters apply to runs by request time. Older runs use their last recorded activity where request time is unavailable. Pass rate includes passed, repair-required and rejected outcomes. Timing samples include measured values, with queue and execution duration kept distinct. First and eventual pass rates use decided lineages anchored to their first decided run in the selected scope. Repair success requires an independent pass on a linked repair candidate.
+
+Worker availability reflects an authenticated heartbeat in the last two minutes. An expired lease or recorded interruption explains a stopped run. If the application has no configured verifier worker, authorized users can still inspect evidence. Ask the operator responsible for the application to verify its independent worker connectivity before dispatching a new review.

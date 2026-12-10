@@ -87,6 +87,24 @@ function setup(t,{deliveryIngress=false}={}) {
 const taskFields = { title: 'Synthetic task', objective: 'Write a synthetic evidence file', primary: 'backend',
   profile_id: 'backend', criteria: ['Evidence is readable'] };
 
+test('staging routes verifier telemetry only to the scoped independent worker',async t=>{
+  const {workerRPC,call,one,two,env}=setup(t,{deliveryIngress:true});
+  env.ONE.OBSERVATORY_VERIFIER_WORKER_KEY='c'.repeat(64);
+  env.TWO.OBSERVATORY_VERIFIER_WORKER_KEY='d'.repeat(64);
+  const worker_id=crypto.randomUUID();
+  const request={op:'heartbeat',worker_id,version:'fixture'};
+  const tick=(app,application_id,key)=>workerRPC(app,'verifier_v1',{application_id,request},key.repeat(64));
+  assert.equal((await tick(0,'aetherwake','a')).status,403);
+  assert.equal((await tick(0,'voyagewright','c')).status,403);
+  assert.equal((await tick(1,'voyagewright','c')).status,403);
+  assert.ok((await call(0,'/api/verifier/v1',request)).status>=400);
+  const reply=await tick(0,'aetherwake','c');
+  assert.equal(reply.status,200);
+  assert.equal(reply.body.result.structuredContent.accepted,true);
+  assert.equal(one.sqlite.prepare('SELECT worker_id FROM verifier_workers').get().worker_id,worker_id);
+  assert.equal(two.sqlite.prepare('SELECT COUNT(*) AS n FROM verifier_workers').get().n,0);
+});
+
 test('scoped worker ingress delivers a preauthorized independently reviewed Task only in its application',async t=>{
   const {workerRPC,one,two,env}=setup(t,{deliveryIngress:true});
   const task='task_'+crypto.randomUUID(), attempt='attempt_'+crypto.randomUUID(), session=crypto.randomUUID();

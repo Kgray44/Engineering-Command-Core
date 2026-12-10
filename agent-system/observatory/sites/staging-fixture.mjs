@@ -8,10 +8,11 @@ const fixtureRevision = 'a'.repeat(40);
 const appId = 'aetherwake';
 const repository = 'synthetic/observatory';
 export async function startStage(part, { assets = {}, revision = fixtureRevision, applicationId = appId,
-  applicationRepository = repository, fetcher, githubToken, trustedWorkerOwnsCI, cloudEnabled, selectorsEnabled } = {}) {
+  applicationRepository = repository, applicationName = 'Synthetic staging application', fetcher, githubToken,
+  trustedWorkerOwnsCI, cloudEnabled, selectorsEnabled, verifierKey } = {}) {
   let core;
   let origin;
-  const env = { FIRST: { DB: part.DB, OBSERVATORY_TASK_ENGINE_OWNER_ID: owner, OBSERVATORY_TASK_WORKER_KEY: workerKey, GITHUB_READ_TOKEN: githubToken,
+  const env = { FIRST: { DB: part.DB, OBSERVATORY_TASK_ENGINE_OWNER_ID: owner, OBSERVATORY_TASK_WORKER_KEY: workerKey, OBSERVATORY_VERIFIER_WORKER_KEY:verifierKey, GITHUB_READ_TOKEN: githubToken,
     OBSERVATORY_CODEX_CLOUD:cloudEnabled?'enabled':undefined, OBSERVATORY_CODEX_SELECTORS:selectorsEnabled?'enabled':undefined } };
   const server = createServer(async (incoming, outgoing) => {
     try {
@@ -30,15 +31,27 @@ export async function startStage(part, { assets = {}, revision = fixtureRevision
   origin = 'http://127.0.0.1:' + server.address().port;
   core = createCommandCore({
     legacyApplication: applicationId,
-    applications: [{ id: applicationId, name: 'Synthetic staging application', repository: applicationRepository, origin, binding: 'FIRST' }],
+    applications: [{ id: applicationId, name: applicationName, repository: applicationRepository, origin, binding: 'FIRST' }],
     trustedIdentity: request => request.headers.get('authorization') === 'Bearer ' + proof ? owner : null,
-    ...(trustedWorkerOwnsCI ? { trustedWorkerIngress: () => false } : {}),
+    ...(verifierKey ? { trustedWorkerIngress:request=>request.headers.get('x-fixture-ingress')===proof } :
+      trustedWorkerOwnsCI ? { trustedWorkerIngress:()=>false } : {}),
     validate: () => true, validateEvent: () => true, assets, sourceRevision: revision,
     fetcher: fetcher ?? (async url => String(url).endsWith('/git/ref/heads/main')
       ? Response.json({ ref: 'refs/heads/main', object: { sha: revision } }) : new Response('', { status: 404 })),
   });
+  async function workerTool(name,request,key) {
+    const response = await fetch(origin+'/worker/mcp', {method:'POST',headers:{
+      'content-type':'application/json',authorization:'Bearer '+key,'x-fixture-ingress':proof,
+    },body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{
+      name,arguments:{application_id:applicationId,request},
+    }})});
+    const result = await response.json();
+    return result.result?.structuredContent ?? {status:response.status,error:result.error};
+  }
   return {
     origin, proof,
+    verifier: (request,key=verifierKey) => workerTool('verifier_v1',request,key),
+    taskWorker: request => workerTool('task_engine_v1',request,workerKey),
     close: () => new Promise((resolve, reject) => {
       server.close(error => error ? reject(error) : resolve());
       server.closeAllConnections();

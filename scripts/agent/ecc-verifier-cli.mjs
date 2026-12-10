@@ -29,9 +29,21 @@ export async function runOnce(env=process.env) {
   const lock=await open(lockPath,'wx',0o600);
   const dataPath=join(directory,app+'-review.json');
   try {
+    const identityPath=join(directory,app+'-worker-id');
+    let workerId;
+    try {workerId=(await readFile(identityPath,'utf8')).trim();}
+    catch(e) {
+      if (e.code!=='ENOENT') throw e;
+      workerId=crypto.randomUUID();
+      await atomicWriteFile(identityPath,workerId+'\n');
+    }
+    if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(workerId)) {
+      throw Error('Verifier worker identity is invalid');
+    }
     const connector=openCommandCoreStageConnector({endpoint:url,application:app,workerKey:key,siteServiceToken:token});
     await connector.ready();
     const result=await runVerifierCycle({
+      workerId,
       store:{
         load:async()=>{try{return JSON.parse(await readFile(dataPath,'utf8'));}catch(e){if(e.code==='ENOENT')return null;throw e;}},
         save:value=>atomicWriteFile(dataPath,JSON.stringify(value)),

@@ -68,7 +68,7 @@ for (const verifierGranted of [false,true]) test('delivery poll versions exact c
   const sqlite=new DatabaseSync(':memory:');
   t.after(()=>sqlite.close());
   for(const file of ['0000_proposals','0003_proposal_publication','0004_cached_proposal_revision','0007_proposal_controls',
-    '0011_task_engine','0015_integration_runs','0022_verifier','0023_delivery_policy']) {
+    '0011_task_engine','0015_integration_runs','0022_verifier','0023_delivery_policy','0024_verifier_operations']) {
     sqlite.exec(readFileSync(new URL('./drizzle/'+file+'.sql',import.meta.url),'utf8'));
   }
   const db={prepare:sql=>({bind:(...args)=>({first:async()=>sqlite.prepare(sql).get(...args),
@@ -85,12 +85,12 @@ for (const verifierGranted of [false,true]) test('delivery poll versions exact c
   }]};
   sqlite.prepare('INSERT INTO proposals(owner_id,namespace,task_id,created_at,record,version,engine) VALUES(?,?,?,?,?,?,?)')
     .run('owner','live',task,new Date(now).toISOString(),JSON.stringify(taskRecord),5,JSON.stringify(engine));
-  const addReview=(version,revision=candidate)=>sqlite.prepare(`INSERT INTO verifier_reviews
-      (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,state,snapshot,report,updated_at)
-      VALUES(?,?,?,?,?,?,?,?,'passed',?,?,?)`)
+  const addReview=(version,revision=candidate,diagnostic=null)=>sqlite.prepare(`INSERT INTO verifier_reviews
+      (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,state,snapshot,report,updated_at,diagnostic_request_id)
+      VALUES(?,?,?,?,?,?,?,?,'passed',?,?,?,?)`)
     .run('owner','live',repo,crypto.randomUUID(),task,version,attempt,revision,JSON.stringify({
       base_revision:base,spec_version:1,revision,implementation_session:implementation,
-    }),JSON.stringify({tree,outcome:'passed',session_id:crypto.randomUUID()}),now);
+    }),JSON.stringify({tree,outcome:'passed',session_id:crypto.randomUUID()}),now,diagnostic);
   const github={
     publicationSource:async source=>{assert.equal(source.tree_sha,tree);return uploaded?
       {available:true,tree_sha:tree,branch_exists:true}:{transfer_required:true};},
@@ -115,6 +115,8 @@ for (const verifierGranted of [false,true]) test('delivery poll versions exact c
     assert.equal((await tick()).body.step,null,'independent review alone cannot authorize publication');
     access.automatic_delivery_verifier_grant={task_id:task,repository:repo,spec_version:1,expires_at:now+3600_000};
     assert.equal((await tick()).body.step,null,'preauthorizing delivery does not allow a stale Verifier report');
+    addReview(5,candidate,crypto.randomUUID());
+    assert.equal((await tick()).body.step,null,'an exact diagnostic pass cannot authorize delivery');
     addReview(5);
     assert.equal((await run({op:'delivery_tick',operation_id:crypto.randomUUID()}, {worker:true,deliveryWorker:true,
       access:{...access,automatic_delivery_verifier_grant:{...access.automatic_delivery_verifier_grant,spec_version:2}}})).body.step,null);

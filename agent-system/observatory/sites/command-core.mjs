@@ -156,7 +156,7 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
       scoped.ECC_GITHUB_CHECKS_INSTALLATION_ID=env.ECC_GITHUB_CHECKS_INSTALLATION_ID;
       for (const key of ['GITHUB_INTEGRATION_MERGE_TOKEN','GITHUB_INTEGRATION_PUBLISH_TOKEN',
         'GITHUB_ACTIONS_TOKEN','OBSERVATORY_INTEGRATION_TRANSFER_ENABLED']) scoped[key]=full[key];
-    } else if (isVerifier && name === 'verifier_v1' && ['claim','report'].includes(params.request?.op)) {
+    } else if (isVerifier && name === 'verifier_v1' && ['claim','report','events','heartbeat','interrupt'].includes(params.request?.op)) {
       params.verifier_key=workerKey;
     } else if (isExecutor && name === 'task_engine_v1' && stagingWorkerOps.has(params.request?.op)) {
       params.worker_key = workerKey;

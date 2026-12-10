@@ -129,7 +129,7 @@ async function deliveryReview(query,args,row,task) {
   const exact=task.authorization==='scoped_independent_verifier';
   const proof=await query(`SELECT report,snapshot FROM verifier_reviews
     WHERE owner_id=? AND namespace=? AND repository=? AND task_id=? AND attempt_id=? AND revision=?
-    AND state='passed' AND task_version >= ? AND task_version <= ?
+    AND state='passed' AND diagnostic_request_id IS NULL AND task_version >= ? AND task_version <= ?
     ORDER BY updated_at DESC LIMIT 1`,...args,task.id,task.attempt_id,task.head_sha,row.version-(exact?0:1),row.version).first();
   if (!proof) return null;
   const report=JSON.parse(proof.report), snapshot=JSON.parse(proof.snapshot);
