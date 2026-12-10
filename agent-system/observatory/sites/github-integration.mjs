@@ -339,7 +339,8 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
       });
       if (ref && (ref.data?.ref !== 'refs/heads/' + branch || ref.data.object?.type !== 'commit' ||
           ref.data.object.sha !== task.head_sha)) return { reason: 'The integration branch points at a different commit.' };
-      const commit = await reader.get('/commits/' + task.head_sha).catch(error => {
+      // The Git Database endpoint returns 404 for a missing object; the history endpoint returns 422.
+      const commit = await reader.get('/git/commits/' + task.head_sha).catch(error => {
         if (error.status === 404) return null;
         throw error;
       });
@@ -348,7 +349,7 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
       }
       if (commit?.data?.sha !== task.head_sha ||
           commit.data.parents?.length !== 1 || commit.data.parents[0]?.sha !== task.parent_sha ||
-          !isRevision(commit.data.commit?.tree?.sha)) return { reason: 'GitHub did not confirm the reviewed candidate and its parent.' };
+          !isRevision(commit.data.tree?.sha)) return { reason: 'GitHub did not confirm the reviewed candidate and its parent.' };
       const [account] = repository.split('/');
       const filtered = await reader.get('/pulls?state=open&base=main&head=' + encodeURIComponent(account + ':' + branch) + '&per_page=5');
       if (filtered.hasNext || !Array.isArray(filtered.data)) return { reason: 'GitHub did not return an unambiguous pull request set.' };
@@ -357,7 +358,7 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
       if (matching.length > 1 || (filtered.data.length && matching.length !== filtered.data.length)) {
         return { reason: 'GitHub returned a pull request outside the confirmed source identity.' };
       }
-      return { available: true, branch_exists: Boolean(ref), pr_number: matching[0]?.number, tree_sha: commit.data.commit.tree.sha };
+      return { available: true, branch_exists: Boolean(ref), pr_number: matching[0]?.number, tree_sha: commit.data.tree.sha };
     } catch (error) {
       return { reason: error.status === 404 ? 'The exact candidate branch is not available on GitHub.' : classify(error).detail };
     }
