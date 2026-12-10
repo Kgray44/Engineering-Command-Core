@@ -1,4 +1,5 @@
 import { validProjectIcon } from '../src/workspace-icon-manifest.mjs';
+import { readLandedCIReceipts } from './landed-ci-receipts.mjs';
 import { accountEngineeringTokens } from '../src/engineering-token-accounting.mjs';
 import { readTaskRows, storedTaskDispatch, taskAttemptRecord } from './task-engine.mjs';
 import { combinedTelemetry } from './task-telemetry.mjs';
@@ -173,6 +174,7 @@ export async function projectOperation({ db, owner, namespace, application, body
     ]);
     const project = serialize(current);
     const { linked, ...summary } = view.forProject(project);
+    const landedCI = await readLandedCIReceipts({ db, owner, namespace, repository:application.repository, taskRows:linked });
     const projectTasks = [], projectAttempts = [], artifacts = [], github = [];
     const telemetry = { attempts: 0, retries: 0, failures: 0, execution_ms: null, costs: null, ci_usage: null };
     for (const row of linked) {
@@ -203,7 +205,7 @@ export async function projectOperation({ db, owner, namespace, application, body
       output_tokens: measured.observed.outputTokens });
     const hierarchy = projectHierarchy(projectRows.results.map(serialize), categories, row => row.id === project.id ? summary.progress : view.forProject(row).progress);
     const { aggregate_progress } = hierarchy.project(project);
-    return success({ project: { ...project, aggregate_progress }, ...summary, aggregate_progress, breadcrumbs: hierarchy.breadcrumbs(project), artifacts, github,
+    return success({ project: { ...project, aggregate_progress }, ...summary, aggregate_progress, landed_ci_receipts:[...landedCI.values()], breadcrumbs: hierarchy.breadcrumbs(project), artifacts, github,
       history: [...history.results, ...milestoneHistory.results, ...relationshipHistory.results].sort((a,b) => a.occurred_at.localeCompare(b.occurred_at)), task_milestones: associations.results, telemetry });
   }
   if (body.op === 'register_task') {

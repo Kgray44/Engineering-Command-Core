@@ -1,3 +1,4 @@
+import { LandedCIEvidence } from './landed-ci-evidence.jsx';
 import React, { useEffect, useRef, useState } from 'react';
 import { motion, useReducedMotion } from 'motion/react';
 import { Activity, Archive, ArrowRight, CheckCircle2, Clock3, GitBranch, Link2, Pause, Play, RotateCcw, Square, XCircle } from 'lucide-react';
@@ -352,7 +353,7 @@ function EvidenceReference({ uri, label, revision }) {
   </>;
 }
 
-export function TaskDeliveryEvidence({ task, lifecycle }) {
+export function TaskDeliveryEvidence({ task, lifecycle, landedCI }) {
   const criteria = new Map(task.acceptance.criteria.map(criterion => [criterion.id, criterion.description]));
   const links = lifecycle.links ?? [];
   const reviewed = lifecycle.evidence ?? [];
@@ -361,6 +362,8 @@ export function TaskDeliveryEvidence({ task, lifecycle }) {
     {links.length ? <ul className="task-links">{links.map((link, index) =>
       <li key={index}><EvidenceReference uri={link.uri} label={humanize(link.kind)} revision={link.revision}/></li>
     )}</ul> : <p>No delivery references attached.</p>}
+    <h3>Post-merge evidence</h3>
+    <LandedCIEvidence receipt={landedCI}/>
     <h3>Owner-reviewed criteria</h3>
     {reviewed.length ? <ul className="task-links">{reviewed.map(item =>
       <li key={item.criterion_id}><EvidenceReference uri={item.uri}
