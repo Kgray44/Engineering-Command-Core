@@ -830,7 +830,8 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
       }
       next.publication = { id: action.operation_id, at, status: 'reserved', tree_sha: source.tree_sha, branch };
       if (!await update(next, current.version, action.operation_id, 'publication_reserved')) return conflict();
-      const response = await sameCandidate() ? await github.openCandidatePull(sourceFor(next), branch, source) : { status: 'rejected' };
+      const response = await sameCandidate() ? await github.openCandidatePull(sourceFor(next), branch, source,
+        current.task?.authorization==='scoped_independent_verifier'?sameCandidate:undefined) : { status: 'rejected' };
       next.publication = { ...next.publication, status: response.status };
       if (response.pr_number) {
         const inspected = { ...next, pr_number: response.pr_number, published_branch: branch };
@@ -878,7 +879,8 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
       if (!await update(next, current.version, action.operation_id, 'merge_reserved')) return conflict();
       let response = { status: 'unavailable' };
       if (await sameCandidate()) {
-        response = await github.requestMerge(next.pr_number, next.head_sha, action.method, next.evidence.queue_required, action.base_sha);
+        response = await github.requestMerge(next.pr_number, next.head_sha, action.method, next.evidence.queue_required, action.base_sha,
+          current.task?.authorization==='scoped_independent_verifier'?sameCandidate:undefined);
       }
       next.merge_attempt = { ...next.merge_attempt, ...response };
       next.version += 1;
