@@ -150,6 +150,9 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
       params.delivery_key=workerKey;
       // Mutation credentials are passed only into the separately authenticated delivery call.
       const full=scopedEnvironment(env,runtime.binding);
+      scoped.ECC_GITHUB_CHECKS_APP_PEM=env.ECC_GITHUB_CHECKS_APP_PEM;
+      scoped.ECC_GITHUB_CHECKS_APP_ID=env.ECC_GITHUB_CHECKS_APP_ID;
+      scoped.ECC_GITHUB_CHECKS_INSTALLATION_ID=env.ECC_GITHUB_CHECKS_INSTALLATION_ID;
       for (const key of ['GITHUB_INTEGRATION_MERGE_TOKEN','GITHUB_INTEGRATION_PUBLISH_TOKEN',
         'GITHUB_ACTIONS_TOKEN','OBSERVATORY_INTEGRATION_TRANSFER_ENABLED']) scoped[key]=full[key];
     } else if (isVerifier && name === 'verifier_v1' && ['claim','report'].includes(params.request?.op)) {

@@ -1,3 +1,4 @@
+import { githubAppRepositoryReader } from './github-app-reader.mjs';
 import { readBounded } from './github.mjs';
 import { MAX_SYNC_BYTES, validateProjection, storeProjection } from './sync.mjs';
 import { isTaskWorkerKey, taskOperation } from './task-engine.mjs';
@@ -74,8 +75,12 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
        !['delivery_tick','integration_claim','integration_begin','integration_report'].includes(args.request?.op)) return result({status:403,error:'Separate live delivery authorization required'},true);
    const rerunJob=integrationCIRerunner({env,owner,verification:null,fetcher,repository});
    const access={...integrationAccess(env,owner,'live'),ci_enabled:Boolean(rerunJob)};
+   const reader=githubAppRepositoryReader({issuer:env.ECC_GITHUB_CHECKS_APP_ID,installation:env.ECC_GITHUB_CHECKS_INSTALLATION_ID,
+     secret:env.ECC_GITHUB_CHECKS_APP_PEM,repository,fetcher});
+   const readToken=await reader();
+   if (!readToken) return result({status:503,error:'Authenticated GitHub Checks reader unavailable'},true);
    const response=await integrationOperation({db:env.DB,owner,namespace,repository,body:args.request,access,worker:true,deliveryWorker:true,rerunJob,
-     github:githubIntegration(fetcher,env.GITHUB_READ_TOKEN,access.merge_enabled?env.GITHUB_INTEGRATION_MERGE_TOKEN:null,
+     github:githubIntegration(fetcher,readToken,access.merge_enabled?env.GITHUB_INTEGRATION_MERGE_TOKEN:null,
        access.publish_enabled?env.GITHUB_INTEGRATION_PUBLISH_TOKEN:null,repository)});
    return result({status:response.status,...response.body},response.status>=400);
   }
