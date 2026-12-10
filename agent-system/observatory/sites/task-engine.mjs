@@ -383,8 +383,12 @@ function commandChange(task, lifecycle, { action, now, rows, access, nextVersion
     if (typeof action.changed_assumption !== 'string' || !action.changed_assumption.trim() || action.changed_assumption.length > 500) {
       return failure(400, 'A changed assumption is required before retrying');
     }
+    const prior=lifecycle.attempts.at(-1);
+    if (prior?.executor==='codex_cloud' && !['not_submitted','provider_failed'].includes(prior.cloud_outcome)) {
+      return failure(409, 'Cloud outcome is unconfirmed. Reconcile the previous provider task before starting another attempt.');
+    }
     const assumption=action.changed_assumption.trim();
-    if (lifecycle.attempts.at(-1)?.state==='orphaned' && assumption===lifecycle.changed_assumption) {
+    if (prior?.state==='orphaned' && assumption===lifecycle.changed_assumption) {
       return failure(409, 'This is the previous retry assumption. Reconcile the interrupted attempt and record what changed.');
     }
     return { lifecycle: { ...lifecycle, state: 'queued', changed_assumption: assumption,
@@ -499,6 +503,14 @@ function workerChange(lifecycle, body, now) {
     if (!cloud || typeof report.cloud_task_id!=='string' || !cloudTaskIdPattern.test(report.cloud_task_id) ||
       (active.cloud_task_id && active.cloud_task_id!==report.cloud_task_id)) return failure(400,'Invalid or changed Cloud task ID');
     active.cloud_task_id=report.cloud_task_id;
+  }
+  if (report?.cloud_outcome!==undefined) {
+    if (!cloud || report.type!=='failed' || !['not_submitted','provider_failed','uncertain'].includes(report.cloud_outcome) ||
+        (report.cloud_outcome==='not_submitted' && active.cloud_task_id) ||
+        (report.cloud_outcome==='provider_failed' && !active.cloud_task_id)) {
+      return failure(400,'Invalid Cloud dispatch outcome');
+    }
+    active.cloud_outcome=report.cloud_outcome;
   }
   if (cloud && (report?.session_id!==undefined || report?.execution_identity!==undefined ||
       report?.branch!==undefined || report?.revision!==undefined || report?.candidate_revision!==undefined ||
@@ -634,6 +646,7 @@ export async function readTaskRows({ db, owner, namespace, now = Date.now(), rec
     if (lifecycle.state !== 'running') delete attempt.recovery_commitment;
     if (attempt.recovery_commitment) attempt.recovery_until = now + candidateRecoveryMs;
     attempt.state = 'orphaned';
+    if (attempt.executor==='codex_cloud') attempt.cloud_outcome='uncertain';
     const deadlineReached = attempt.lease_until === attempt.deadline;
     attempt.failure_kind = deadlineReached ? 'time_limit' : 'lease';
     attempt.failure = deadlineReached
