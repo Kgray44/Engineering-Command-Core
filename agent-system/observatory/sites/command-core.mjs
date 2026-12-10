@@ -9,7 +9,8 @@ import { createWorker } from './worker.mjs';
 const identityHeader = 'oai-authenticated-user-id';
 const stagingWorkerOps = new Set(['claim', 'report', 'worker_pulse', 'recover_worker_candidate']);
 const environmentKeys = [
-  'OBSERVATORY_VERIFIER_WORKER_KEY',
+  'OBSERVATORY_VERIFIER_WORKER_KEY', 'OBSERVATORY_DELIVERY_WORKER_KEY',
+  'OBSERVATORY_AUTOMATIC_DELIVERY_OWNER_ID', 'OBSERVATORY_AUTOMATIC_DELIVERY_SINCE',
   'DB', 'OBSERVATORY_TASK_ENGINE_OWNER_ID', 'OBSERVATORY_TASK_WORKER_KEY', 'OBSERVATORY_CI_OWNER_ID', 'OBSERVATORY_CODEX_CLOUD','OBSERVATORY_CODEX_SELECTORS',
   'OBSERVATORY_INTEGRATION_MERGE_OWNER_ID', 'OBSERVATORY_INTEGRATION_PUBLISH_OWNER_ID',
   'OBSERVATORY_INTEGRATION_SOURCE_REPAIR_OWNER_ID', 'OBSERVATORY_INTEGRATION_TRANSFER_ENABLED', 'GITHUB_READ_TOKEN', 'GITHUB_PROPOSAL_TOKEN',
@@ -124,7 +125,9 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
       digest===await sha256(scoped.OBSERVATORY_TASK_WORKER_KEY);
     const isVerifier=!isExecutor && isTaskWorkerKey(scoped.OBSERVATORY_VERIFIER_WORKER_KEY) &&
       digest===await sha256(scoped.OBSERVATORY_VERIFIER_WORKER_KEY);
-    if (!isExecutor && !isVerifier) return error('Executor authorization required',403);
+    const isDelivery=!isExecutor && !isVerifier && isTaskWorkerKey(scoped.OBSERVATORY_DELIVERY_WORKER_KEY) &&
+      digest===await sha256(scoped.OBSERVATORY_DELIVERY_WORKER_KEY);
+    if (!isExecutor && !isVerifier && !isDelivery) return error('Executor authorization required',403);
     if (request.method !== 'POST') return error('Method not allowed', 405);
     if (request.headers.has('origin') || request.headers.has('sec-fetch-site')) return error('Worker client required', 403);
     if (request.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
@@ -143,7 +146,13 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
       return error('Worker application scope required', 403);
     }
     const { application_id: _applicationId, ...params } = args;
-    if (isVerifier && name === 'verifier_v1' && ['claim','report'].includes(params.request?.op)) {
+    if (isDelivery && name==='delivery_v1' && params.request?.op==='delivery_tick' && !params.verification) {
+      params.delivery_key=workerKey;
+      // Mutation credentials are passed only into the separately authenticated delivery call.
+      const full=scopedEnvironment(env,runtime.binding);
+      for (const key of ['GITHUB_INTEGRATION_MERGE_TOKEN','GITHUB_INTEGRATION_PUBLISH_TOKEN',
+        'GITHUB_ACTIONS_TOKEN','OBSERVATORY_INTEGRATION_TRANSFER_ENABLED']) scoped[key]=full[key];
+    } else if (isVerifier && name === 'verifier_v1' && ['claim','report'].includes(params.request?.op)) {
       params.verifier_key=workerKey;
     } else if (isExecutor && name === 'task_engine_v1' && stagingWorkerOps.has(params.request?.op)) {
       params.worker_key = workerKey;

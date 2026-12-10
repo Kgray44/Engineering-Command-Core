@@ -10,6 +10,11 @@ import { integrationCIRerunner } from './ci-controls.mjs';
 import { verifierOperation } from './verifier.mjs';
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const tools=[
+ {name:'delivery_v1',description:'Advance one eligible independently reviewed Task using the live repository defaults. A dedicated delivery credential is required.',
+   inputSchema:{type:'object',additionalProperties:false,required:['request'],properties:{
+     request:{type:'object',required:['op','operation_id'],properties:{op:{const:'delivery_tick'},operation_id:{type:'string',format:'uuid'}}},
+     delivery_key:{type:'string'}
+   }}},
  {name:'verifier_v1',description:'Private scoped candidate assessment. Reports cannot authorize publication, acceptance, or merge.',
    inputSchema:{type:'object',additionalProperties:false,required:['request'],properties:{
      request:{type:'object',required:['op'],properties:{op:{enum:['list','enroll','policy','claim','report']}}},
@@ -48,19 +53,32 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
  const rpc=result=>reply({jsonrpc:'2.0',id,result});
  const fail=(code,text)=>reply({jsonrpc:'2.0',id,error:{code,message:text}});
  if(message.method==='server/discover')return rpc({supportedVersions:['2026-07-28'],capabilities:{tools:{}}});
- const activeTools=tools.filter(t=>t.name!=='verifier_v1'||application);
+ const activeTools=tools.filter(t=>!['verifier_v1','delivery_v1'].includes(t.name)||application);
  if(message.method==='tools/list')return rpc({tools:activeTools});
  if(message.method!=='tools/call')return fail(-32601,'Method not found');
  const name=message.params?.name,args=message.params?.arguments??{};
  if(!activeTools.some(t=>t.name===name))return fail(-32601,'Tool not found');
- const fields = name==='verifier_v1' ? ['request','verifier_key'] : name==='task_engine_v1' ? ['request','worker_key'] : name==='project_execution_snapshot' ? ['projection'] : name==='sync_task_telemetry' ? ['task_id','change'] : [];
+ const fields = name==='delivery_v1' ? ['request','delivery_key'] : name==='verifier_v1' ? ['request','verifier_key'] : name==='task_engine_v1' ? ['request','worker_key'] : name==='project_execution_snapshot' ? ['projection'] : name==='sync_task_telemetry' ? ['task_id','change'] : [];
  if(!args||Array.isArray(args)||typeof args!=='object'||Object.keys(args).some(k=>!['verification',...fields].includes(k)))return fail(-32602,'Invalid arguments');
  if(args.verification!==undefined&&!UUID.test(args.verification))return fail(-32602,'Invalid verification namespace');
  const namespace=args.verification?'verification:'+args.verification:'live';
  const result=(data,isError=false)=>rpc({content:[{type:'text',text:JSON.stringify(data)}],isError,
-  ...(['task_engine_v1','verifier_v1'].includes(name)?{structuredContent:data}:{})});
+  ...(['task_engine_v1','verifier_v1','delivery_v1'].includes(name)?{structuredContent:data}:{})});
  if(!env.DB)return result({error:'Storage unavailable'},true);
  try{
+  if(name==='delivery_v1'){
+   const key=env.OBSERVATORY_DELIVERY_WORKER_KEY;
+   if (!application||args.verification!==undefined||owner!==env.OBSERVATORY_TASK_ENGINE_OWNER_ID ||
+       !isTaskWorkerKey(key)||[env.OBSERVATORY_TASK_WORKER_KEY,env.OBSERVATORY_VERIFIER_WORKER_KEY].includes(key)||
+       !isTaskWorkerKey(args.delivery_key)||await sha256(args.delivery_key)!==await sha256(key) ||
+       args.request?.op!=='delivery_tick') return result({status:403,error:'Separate live delivery authorization required'},true);
+   const rerunJob=integrationCIRerunner({env,owner,verification:null,fetcher,repository});
+   const access={...integrationAccess(env,owner,'live'),ci_enabled:Boolean(rerunJob)};
+   const response=await integrationOperation({db:env.DB,owner,namespace,repository,body:args.request,access,worker:true,rerunJob,
+     github:githubIntegration(fetcher,env.GITHUB_READ_TOKEN,access.merge_enabled?env.GITHUB_INTEGRATION_MERGE_TOKEN:null,
+       access.publish_enabled?env.GITHUB_INTEGRATION_PUBLISH_TOKEN:null,repository)});
+   return result({status:response.status,...response.body},response.status>=400);
+  }
   if(name==='verifier_v1'){
    if(!application || owner!==env.OBSERVATORY_TASK_ENGINE_OWNER_ID ||
        !isTaskWorkerKey(env.OBSERVATORY_VERIFIER_WORKER_KEY) ||

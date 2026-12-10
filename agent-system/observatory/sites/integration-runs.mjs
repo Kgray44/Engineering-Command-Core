@@ -1,3 +1,4 @@
+import { deliveryPolicy, nextDeliveryAction } from './delivery-policy.mjs';
 import { isRevision, REPO } from './github.mjs';
 import { operationId } from './proposal-controls.mjs';
 import { sha256 } from './task-telemetry.mjs';
@@ -18,7 +19,7 @@ const repairBackoff = 30_000;
 const maxEvents = 100;
 const transferLeaseMs = 3 * 60_000;
 const repairWorkerOps = new Set(['repair_tick', 'repair_claim', 'repair_begin', 'repair_status', 'repair_report']);
-export const integrationWorkerOps = new Set(['integration_claim', 'integration_begin', 'integration_report', 'ci_tick', ...repairWorkerOps]);
+export const integrationWorkerOps = new Set(['delivery_tick', 'integration_claim', 'integration_begin', 'integration_report', 'ci_tick', ...repairWorkerOps]);
 const sourceFor = run => run.reviewed_source ?? run.task;
 const branchFor = run => 'aads/integration/' + (run.reviewed_source?.repair_id ?? run.id);
 const repairsUsed = run => (run.source_repairs?.length ?? 0) + (run.repair_attempts?.length ?? 0);
@@ -53,6 +54,11 @@ export function integrationAccess(env, owner, namespace) {
     scopedToken(publishToken) && publishToken !== token;
   return { merge_enabled: enabled, publish_enabled: publish,
     ...(publish && env.OBSERVATORY_INTEGRATION_TRANSFER_ENABLED === 'true' ? { transfer_enabled: true } : {}),
+
+    ...(namespace === 'live' && (enabled || publish) && env.OBSERVATORY_AUTOMATIC_DELIVERY_OWNER_ID === owner &&
+      typeof env.OBSERVATORY_AUTOMATIC_DELIVERY_SINCE === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(env.OBSERVATORY_AUTOMATIC_DELIVERY_SINCE) &&
+      Number.isFinite(Date.parse(env.OBSERVATORY_AUTOMATIC_DELIVERY_SINCE)) ?
+      { automatic_delivery_enabled:true, automatic_delivery_since:new Date(env.OBSERVATORY_AUTOMATIC_DELIVERY_SINCE).toISOString() } : {}),
     ...(namespace === 'live' && env.OBSERVATORY_INTEGRATION_SOURCE_REPAIR_OWNER_ID === owner ? { repair_enabled: true } : {}) };
 }
 
@@ -138,7 +144,82 @@ function actionFor(body) {
   return null;
 }
 
-export async function integrationOperation({ db, owner, namespace, github, access, rerunJob, worker = false, body, repository = REPO, now = Date.now() }) {
+
+async function tickDelivery(context) {
+  const {db,owner,namespace,repository,access,body,now}=context;
+  const scoped=body.task_ids;
+  if (!uuid(body.operation_id) || (scoped!==undefined &&
+      (!Array.isArray(scoped)||scoped.length>50||!scoped.every(taskId)))) return errors(400,'Invalid delivery poll');
+  if (!access.automatic_delivery_enabled||namespace!=='live') return errors(403,'Autonomous delivery worker unavailable');
+  const policy=await deliveryPolicy({...context,worker:false,body:{op:'delivery_policy'}});
+  if (policy.status!==200) return policy;
+  const {settings,capabilities}=policy.body;
+  const args=[owner,namespace,repository];
+  const query=(sql,...values)=>db.prepare(sql).bind(...values);
+  const currentReview=async(row,task)=> {
+    const engine=JSON.parse(row.engine);
+    const attempt=engine.attempts.at(-1);
+    const review=await query(`SELECT report,snapshot FROM verifier_reviews
+      WHERE owner_id=? AND namespace=? AND repository=? AND task_id=? AND attempt_id=? AND revision=?
+      AND state='passed' AND task_version >= ?-1 AND task_version <= ?
+      ORDER BY updated_at DESC LIMIT 1`,...args,task.id,task.attempt_id,task.head_sha,row.version,row.version).first();
+    if (!review) return null;
+    const report=JSON.parse(review.report), snapshot=JSON.parse(review.snapshot);
+    return report.outcome==='passed'&&isRevision(report.tree)&&snapshot.base_revision===task.parent_sha&&
+      snapshot.spec_version===(attempt.spec_version??engine.spec_version??1)&&snapshot.revision===task.head_sha&&
+      snapshot.implementation_session===attempt.session_id&&report.session_id!==attempt.session_id
+      ? {revision:task.head_sha,tree:report.tree}:null;
+  };
+  const {results}=await query(`SELECT p.version,p.record,p.engine,i.record AS integration
+    FROM proposals p LEFT JOIN integration_runs i ON i.owner_id=p.owner_id AND i.namespace=p.namespace AND i.task_id=p.task_id
+      AND i.task_attempt_id=json_extract(p.engine,'$.attempts[#-1].id')
+    WHERE p.owner_id=? AND p.namespace=? AND json_extract(p.record,'$.repository')=?
+      AND json_extract(p.record,'$.owner_acceptance')='accepted'
+      AND json_extract(p.engine,'$.state')='completed'
+      AND json_extract(p.engine,'$.accepted_at')>=?
+      AND (? IS NULL OR p.task_id IN (SELECT value FROM json_each(?)))
+      AND (i.id IS NULL OR (i.state NOT IN ('merged','deployed') AND json_extract(i.record,'$.policy.approval')='verified_delivery_defaults'
+        AND COALESCE(json_extract(i.record,'$.stopped'),0)=0 AND i.updated_at<=?))
+    ORDER BY CASE WHEN i.id IS NULL THEN 1 ELSE 0 END,COALESCE(i.updated_at,p.created_at),p.task_id LIMIT 12`,
+    ...args,access.automatic_delivery_since,scoped?JSON.stringify(scoped):null,scoped?JSON.stringify(scoped):null,
+    new Date(now-30_000).toISOString()).all();
+  for (const row of results) {
+    const task=acceptedCandidate(row,repository);
+    if (!task) continue;
+    const reviewed=await currentReview(row,task);
+    if (!reviewed) continue;
+    const run=row.integration?JSON.parse(row.integration):null;
+    let action=run?nextDeliveryAction({run,settings,capabilities,review:reviewed}):
+      settings.auto_pr&&capabilities.pr?{op:'start',task_id:task.id,head_sha:task.head_sha}:null;
+    if (run && !action && settings.auto_ci && access.ci_enabled && run.evidence?.reason==='ci_infrastructure' &&
+        !run.merge_attempt && repairsUsed(run)<run.policy.repair_limit) {
+      const prior=run.repair_attempts?.at(-1);
+      if (unresolvedCI.has(prior?.status)) action={op:'refresh',id:run.id,expected_version:run.version};
+      else if (!prior || now-Date.parse(prior.at)>=repairBackoff) {
+        const job=run.evidence.jobs?.find(item=>item.infrastructure&&item.required_check&&item.head_sha===run.head_sha&&
+          !run.repair_attempts?.some(old=>old.run_id===item.run_id&&old.run_attempt===item.attempt&&old.job_id===item.job_id));
+        if (job) action={op:'rerun_job',id:run.id,expected_version:run.version,job_id:job.job_id};
+      }
+    }
+    if (!action) continue;
+    const guard=async()=>{
+      const active=await deliveryPolicy({...context,worker:false,body:{op:'delivery_policy'}});
+      if(active.status!==200 || active.body.version!==policy.body.version) return false;
+      const latest=await query('SELECT version,record,engine FROM proposals WHERE owner_id=? AND namespace=? AND task_id=?',
+        owner,namespace,task.id).first();
+      return latest?.version===row.version&&await currentReview(latest,task).then(proof=>proof?.tree===reviewed.tree);
+    };
+    if (!await guard()) continue;
+    const response=await integrationOperation({...context,worker:false,
+      automation:{guard,tree:reviewed.tree},body:{...action,operation_id:body.operation_id}});
+    return response.status<300?success({step:action.op,run:response.body.run}):response;
+  }
+  return success({step:null});
+}
+
+export async function integrationOperation({ db, owner, namespace, github, access, rerunJob, worker = false, body, repository = REPO, now = Date.now(), automation }) {
+  if (['delivery_policy','save_delivery_policy'].includes(body?.op)) return deliveryPolicy({db,owner,namespace,repository,access,worker,body});
+  if (body?.op === 'delivery_tick') return worker ? tickDelivery({db,owner,namespace,repository,access,body,github,rerunJob,now}) : errors(403,'Executor authorization required');
   const scope = [owner, namespace];
   const query = (sql, ...args) => db.prepare(sql).bind(...args);
   const get = async id => decode(await query(
@@ -232,7 +313,7 @@ export async function integrationOperation({ db, owner, namespace, github, acces
   if (previous) return previous;
   const at = new Date(now).toISOString();
   const makeEvent = (run, operation, kind, inputDigest) => ({
-    operation_id: operation, digest: inputDigest, actor: worker ? 'executor' : kind.endsWith('_response') ? 'github' : 'owner',
+    operation_id: operation, digest: inputDigest, actor: kind.endsWith('_response') ? 'github' : worker || automation ? 'executor' : 'owner',
     at, kind, state: run.state, reason: run.evidence?.reason ?? null, head_sha: run.head_sha,
     base_sha: run.evidence?.base_sha ?? null, pr_number: run.pr_number, version: run.version,
     ...(run.merge_attempt ? { merge_attempt: run.merge_attempt } : {}),
@@ -262,8 +343,8 @@ export async function integrationOperation({ db, owner, namespace, github, acces
     }
     const run = {
       id: action.operation_id, version: 1, repository, target: 'main', created_at: at,
-      task, head_sha: task?.head_sha ?? action.head_sha, pr_number: action.pr_number ?? null,
-      state: 'awaiting_pr', policy: { approval: 'explicit_owner_confirmation', repair_limit: action.repair_limit },
+      task:automation ? {...task,tree_sha:automation.tree} : task, head_sha: task?.head_sha ?? action.head_sha, pr_number: action.pr_number ?? null,
+      state: 'awaiting_pr', policy: { approval: automation ? 'verified_delivery_defaults' : 'explicit_owner_confirmation', repair_limit: action.repair_limit },
     };
     if (run.pr_number) {
       applyEvidence(run, await github.inspect(run));
@@ -287,8 +368,8 @@ export async function integrationOperation({ db, owner, namespace, github, acces
   if (!current) return errors(404, 'Integration run not found');
   if (current.version !== action.expected_version) return conflict();
   if (merged(current)) return errors(409, 'The integration already has verified merge evidence');
-  const sameCandidate = async () => !current.task ||
-    acceptedCandidate(await candidateRow(current.task.id), repository)?.attempt_id === current.task.attempt_id;
+  const sameCandidate = async () => (!automation || await automation.guard()) && (!current.task ||
+    acceptedCandidate(await candidateRow(current.task.id), repository)?.attempt_id === current.task.attempt_id);
   if (!await sameCandidate() && !['stop', 'refresh','repair_tick','ci_tick','disarm_ci_reruns','repair_claim','integration_claim'].includes(action.op)) {
     return errors(409, 'Task acceptance changed. A new review and integration run are required');
   }
