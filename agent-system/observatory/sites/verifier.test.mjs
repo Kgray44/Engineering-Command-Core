@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { applyMigrations, openPartition } from './sqlite-runtime.mjs';
+import { sha256 } from './task-telemetry.mjs';
 import { verifierOperation } from './verifier.mjs';
 
 const task_id = 'task_10000000-0000-4000-8000-000000000001';
@@ -34,6 +35,143 @@ async function claim(run) {
 const successful=()=>({tree,session_id:crypto.randomUUID(),base,revision,outcome:'passed',criteria:[
   {id:'proof-1',status:'passed',finding:'Test exit 0',evidence:[{type:'test',path:'tests/proof.test.mjs',detail:'Passed 1 test'}]}
 ]});
+
+test('worker observations are durable, receipt-bound, incrementally ordered and safe to replay',async t=>{
+  const {run,sqlite}=fixture(t);
+  const worker_id=crypto.randomUUID(), receipt=crypto.randomUUID();
+  const {body:{review}}=await run({op:'enroll',task_id,attempt_id,revision});
+  const {body:{claim}}=await run({op:'claim',receipt,worker_id},'worker',1100);
+  assert.equal(claim.id,review.id);
+  const observation={id:crypto.randomUUID(),kind:'objective_started',criterion_id:'proof-1'};
+  const request={op:'events',id:review.id,receipt,worker_id,events:[observation]};
+  assert.equal((await run(request,'owner',1200)).status,403);
+  assert.equal((await run({...request,receipt:crypto.randomUUID()},'worker',1200)).status,404);
+  assert.equal((await run({...request,events:[{...observation,criterion_id:'another-task'}]},'worker',1200)).status,400);
+  assert.equal((await run({...request,events:[{...observation,output:'native private stream'}]},'worker',1200)).status,400);
+  assert.equal((await run(request,'worker',1200)).status,200);
+  assert.equal((await run(request,'worker',1300)).status,200);
+  assert.equal((await run({...request,events:[{id:observation.id,kind:'worker_started'}]},'worker',1300)).status,409);
+  const observed={...request,events:[{id:crypto.randomUUID(),kind:'worker_started',observed_at:1150}]};
+  assert.equal((await run(observed,'worker',1300)).status,200);
+  const heartbeat={op:'heartbeat',id:review.id,receipt,worker_id,version:'test-1'};
+  assert.equal((await run(heartbeat,'worker',1350)).status,200);
+  assert.equal(sqlite.prepare('SELECT last_seen_at FROM verifier_workers').get().last_seen_at,1350);
+  const pinned={...request,events:[{id:crypto.randomUUID(),kind:'candidate_validated',tree}]};
+  assert.equal((await run(pinned,'worker',1351)).status,200);
+  const result=successful();
+  result.criteria[0].finding='A credential sk-fixture-secret01234567890123 was redacted';
+  assert.equal((await run({op:'report',receipt,id:review.id,report:{...result,tree:'d'.repeat(40)}},'worker',1390)).status,409);
+  assert.equal((await run({op:'report',receipt,id:review.id,report:result},'worker',1400)).status,200);
+  assert.equal((await run(pinned,'worker',1410)).status,200);
+  assert.equal((await run({...pinned,events:[{id:crypto.randomUUID(),kind:'candidate_validated',tree}]},'worker',1411)).status,409);
+  assert.equal((await run({op:'interrupt',id:review.id,receipt,worker_id,reason:'execution_stopped'},'worker',1412)).status,409);
+  assert.equal((await run({...heartbeat},'worker',1413)).status,409);
+  assert.equal((await run({op:'cancel',id:review.id},'owner',1414)).status,409);
+  assert.deepEqual(sqlite.prepare('SELECT kind FROM verifier_run_events ORDER BY sequence').all().map(x=>x.kind),
+    ['queued','assigned','objective_started','worker_started','candidate_validated','objective_completed','finalized']);
+  const row=sqlite.prepare('SELECT * FROM verifier_reviews').get();
+  assert.equal(row.requested_at,1000);
+  assert.equal(row.assigned_at,1100);
+  assert.equal(row.started_at,1150);
+  assert.equal(row.completed_at,1400);
+  assert.equal(row.heartbeat_at,1350);
+  assert.doesNotMatch(row.report,/fixture-secret/);
+});
+
+test('legacy report replay redacts its projection without changing the original report or digest',async t=>{
+  const {run,sqlite}=fixture(t);
+  const key=await claim(run);
+  const report=successful();
+  report.criteria[0].finding='A credential sk-fixture-secret01234567890123 was redacted';
+  const bytes=JSON.stringify({criteria:report.criteria,tree:report.tree,session_id:report.session_id,outcome:report.outcome});
+  const digest=await sha256(bytes);
+  sqlite.prepare("UPDATE verifier_reviews SET state='passed',report=?,report_digest=? WHERE id=?").run(bytes,digest,key.id);
+  const replay=await run({op:'report',...key,report},'worker',1300);
+  assert.equal(replay.status,200);
+  assert.doesNotMatch(JSON.stringify(replay.body),/fixture-secret/);
+  const row=sqlite.prepare('SELECT report,report_digest,completed_at FROM verifier_reviews WHERE id=?').get(key.id);
+  assert.deepEqual({...row},{report:bytes,report_digest:digest,completed_at:null});
+});
+
+test('structured advisory findings preserve exact scope and cannot replace a blocking criterion',async t=>{
+  const {run,sqlite}=fixture(t);
+  const key=await claim(run);
+  const report=successful();
+  report.criteria[0].severity=null;
+  report.criteria[0].category='performance';
+  const finding={id:'slow-path',criterion_id:'proof-1',summary:'Optional follow-up sk-fixture-secret01234567890123',
+    severity:'low',category:'performance',evidence:[{type:'source',path:'src/path.mjs',detail:'Bounded extra lookup'}]};
+  for (const invalid of [{...finding,criterion_id:'unrelated'},{...finding,severity:'critical'},
+    {...finding,category:'unrecognized'}, {...finding,evidence:[]}]) {
+    assert.equal((await run({op:'report',...key,report:{...report,nonblocking_findings:[invalid]}},'worker',1150)).status,400);
+  }
+  assert.equal((await run({op:'report',...key,report:{...report,nonblocking_findings:[finding,finding]}},'worker',1150)).status,400);
+  assert.equal((await run({op:'report',...key,report:{...report,nonblocking_findings:[finding],
+    criteria:[{...report.criteria[0],category:'fabricated'}]}},'worker',1150)).status,400);
+  assert.equal((await run({op:'report',...key,report:{...report,outcome:'repair-required',nonblocking_findings:[finding]}},'worker',1150)).status,400);
+  const saved=await run({op:'report',...key,report:{...report,nonblocking_findings:[finding]}},'worker',1200);
+  assert.equal(saved.status,200);
+  assert.equal(saved.body.review.nonblocking_findings[0].id,'slow-path');
+  assert.equal(saved.body.review.nonblocking_findings[0].criterion_id,'proof-1');
+  assert.equal(saved.body.review.criteria[0].category,'performance');
+  assert.doesNotMatch(sqlite.prepare('SELECT report FROM verifier_reviews WHERE id=?').get(key.id).report,/fixture-secret/);
+});
+
+test('a worker interruption releases its claim and cannot become application evidence',async t=>{
+  const {run,sqlite}=fixture(t);
+  const worker_id=crypto.randomUUID(), receipt=crypto.randomUUID();
+  const {body:{review}}=await run({op:'enroll',task_id,attempt_id,revision});
+  await run({op:'claim',receipt,worker_id},'worker',1100);
+  const interruption={op:'interrupt',id:review.id,receipt,worker_id,reason:'execution_stopped'};
+  assert.equal((await run(interruption,'worker',1300)).status,200);
+  assert.equal((await run(interruption,'worker',1310)).status,200);
+  assert.equal((await run({op:'report',id:review.id,receipt,report:successful()},'worker',1400)).status,409);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM verifier_run_events WHERE kind='execution_interrupted'").get().n,1);
+  const row=sqlite.prepare('SELECT interrupted_at,report FROM verifier_reviews').get();
+  assert.equal(row.interrupted_at,1300);
+  assert.equal(row.report,null);
+});
+
+test('queued cancellation is owner-only, idempotent, and prevents acquisition',async t=>{
+  const {run,sqlite}=fixture(t);
+  const {body:{review}}=await run({op:'enroll',task_id,attempt_id,revision});
+  const request={op:'cancel',id:review.id};
+  assert.equal((await run(request,'worker',1200)).status,403);
+  assert.equal((await run(request,'owner',1200)).body.review.state,'cancelled');
+  assert.equal((await run(request,'owner',1250)).body.review.state,'cancelled');
+  assert.equal((await run({op:'claim',receipt:crypto.randomUUID()},'worker',1300)).body.claim,null);
+  assert.equal(sqlite.prepare('SELECT cancelled_at FROM verifier_reviews').get().cancelled_at,1200);
+  assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM verifier_run_events WHERE kind='cancelled'").get().n,1);
+});
+
+test('diagnostic reverification binds the exact prior candidate, replays one request and preserves prior evidence',async t=>{
+  const {run,sqlite}=fixture(t);
+  const key=await claim(run);
+  assert.equal((await run({op:'cancel',id:key.id})).status,409);
+  const first=successful();
+  assert.equal((await run({op:'report',...key,report:first},'worker',1200)).status,200);
+  const request={op:'reverify',id:key.id,operation_id:crypto.randomUUID()};
+  assert.equal((await run(request,'worker',1250)).status,403);
+  const contenders=await Promise.all([run(request,'owner',1250),
+    run({...request,operation_id:crypto.randomUUID()},'owner',1250)]);
+  assert.equal(contenders.filter(result=>result.status===200).length,1);
+  const winner=contenders[0].status===200?request:
+    {op:'reverify',id:key.id,operation_id:sqlite.prepare('SELECT diagnostic_request_id FROM verifier_reviews WHERE diagnostic_request_id IS NOT NULL').get().diagnostic_request_id};
+  const created=contenders.find(result=>result.status===200).body.review;
+  assert.ok(created.id!==key.id);
+  assert.equal(created.previous_review_id,key.id);
+  assert.equal(created.diagnostic,true);
+  assert.equal((await run(winner,'owner',1251)).body.review.id,created.id);
+  assert.equal((await run({...request,operation_id:crypto.randomUUID()},'owner',1252)).status,409);
+  const receipt=crypto.randomUUID();
+  assert.equal((await run({op:'claim',receipt},'worker',1300)).body.claim.id,created.id);
+  assert.equal((await run({op:'report',id:created.id,receipt,report:successful()},'worker',1400)).status,200);
+  assert.equal(sqlite.prepare('SELECT diagnostic_request_id FROM verifier_reviews WHERE id=?').get(created.id).diagnostic_request_id,winner.operation_id);
+  assert.equal(JSON.parse(sqlite.prepare('SELECT report FROM verifier_reviews WHERE id=?').get(key.id).report).session_id,first.session_id);
+  sqlite.prepare('UPDATE proposals SET version=2').run();
+  assert.equal((await run({...request,operation_id:crypto.randomUUID()},'owner',1450)).status,409);
+  assert.equal((await run(winner,'owner',1450)).body.review.id,created.id);
+});
 
 test('manual is default; scoped enrollment is explicit and a verifier never grants human acceptance',async t=>{
   const {run,sqlite}=fixture(t);

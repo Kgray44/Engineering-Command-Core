@@ -1,5 +1,6 @@
 import { isTaskWorkerKey, readTaskRows, taskAttemptRecord, taskEnginePath, taskOperation } from './task-engine.mjs';
 import { verifierOperation, verifierPath } from './verifier.mjs';
+import { verifierQuery } from './verifier-queries.mjs';
 import { mcp } from './mcp.mjs';
 import { MAX_SYNC_BYTES, validateProjection, storeProjection } from './sync.mjs';
 import { proposedTask, TASK_REQUEST_MAX_BYTES } from '../intake.mjs';
@@ -80,10 +81,14 @@ export function createWorker({ assets, validate, sourceRevision, validateEvent, 
       let body;
       try { body = readOnly ? {op:'list'} : JSON.parse(await readBounded(request.body,4096)); }
       catch (cause) { return error('Invalid Verifier request',cause instanceof RangeError?413:400); }
-      if (!readOnly && !['enroll','policy'].includes(body?.op)) return error('Unsupported owner operation',400);
-      if (!isTaskWorkerKey(env.OBSERVATORY_VERIFIER_WORKER_KEY) || env.OBSERVATORY_VERIFIER_WORKER_KEY===env.OBSERVATORY_TASK_WORKER_KEY) {
-        return readOnly ? json({access:{enabled:false},reviews:[]}) : error('Independent verifier worker not configured',503);
+      if (!readOnly && !['enroll','policy','cancel','reverify'].includes(body?.op)) return error('Unsupported owner operation',400);
+      const dispatch = isTaskWorkerKey(env.OBSERVATORY_VERIFIER_WORKER_KEY) &&
+        env.OBSERVATORY_VERIFIER_WORKER_KEY!==env.OBSERVATORY_TASK_WORKER_KEY;
+      if (readOnly && url.searchParams.size) {
+        const result = await verifierQuery({db:env.DB,owner,namespace,repository,params:url.searchParams,dispatch});
+        return json(result.body,result.status);
       }
+      if (!dispatch && !readOnly && body?.op!=='cancel') return error('Independent verifier worker not configured',503);
       const result = await verifierOperation({db:env.DB,owner,namespace,repository,body,access:'owner'});
       return json(result.body,result.status);
     }
