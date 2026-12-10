@@ -1,4 +1,5 @@
-import { CategoryIconPicker } from './category-icon-picker.jsx';
+import { CategoryIconPicker, WorkspaceIcon, WorkspaceIconPicker } from './category-icon-picker.jsx';
+import { loadedWorkspaceIcons } from './workspace-icon-manifest.mjs';
 import { ScopedProjectOrder, projectOrderWithHidden } from './scoped-project-order.jsx';
 import { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
@@ -47,6 +48,7 @@ function ProjectForm({ project = {}, projects = [], categories = [], onSave, bus
     onSave({ ...fields, participants: participants.split(',').map(value => value.trim()).filter(Boolean),
       parent_project_id: parentId || null, category_id: parentId ? null : category || null });
   }}>
+    <WorkspaceIconPicker type="project" defaultValue={project.icon ?? (project.id ? '' : 'boxes')} preserve={Boolean(project.id)} workspaceIcons={loadedWorkspaceIcons(projects,categories)}/>
     <label>Name <input name="name" defaultValue={project.name} required maxLength={150}/></label>
     {fixedParent ? <p className="project-category-description">Under {fixedParent.name}</p> : <div className="form-grid">
       <label>Parent project <select aria-label="Parent project" value={parent} onChange={event => setParent(event.target.value)}>
@@ -107,7 +109,7 @@ const rootCategory = item => item.category_id ?? uncategorized;
 const byPosition = (a, b) => (a.position ?? 0) - (b.position ?? 0) || a.id.localeCompare(b.id);
 const progressTitle = progress => progress?.tasks ? progress.tasks.completed + '/' + progress.tasks.total + ' Tasks complete' : '';
 
-function CategoryForm({ category, onSave, busy }) {
+function CategoryForm({ category, onSave, busy, workspaceIcons }) {
   const createId = useRef(crypto.randomUUID());
   return <form className="form project-category-form" onSubmit={event => {
     event.preventDefault();
@@ -117,7 +119,7 @@ function CategoryForm({ category, onSave, busy }) {
   }}>
     <div className="form-grid">
       <label>Category name <input name="name" required maxLength={100} defaultValue={category?.name}/></label>
-      <CategoryIconPicker key={category?.id ?? 'new-category'} defaultValue={category?.icon}/>
+      <CategoryIconPicker key={category?.id ?? 'new-category'} defaultValue={category?.icon} preserve={Boolean(category)} workspaceIcons={workspaceIcons}/>
       <label>Category color <input type="color" name="color" defaultValue={category?.color || '#83d6dc'}/></label>
     </div>
     <label>Category description <textarea name="description" maxLength={2000} defaultValue={category?.description}/></label>
@@ -207,10 +209,10 @@ function ProjectExplorer({ application, projects, categories, unassigned, filter
           const descendants = childrenOf(item.id);
           return <div className={parent ? 'project-branch-item' : 'project-card project-root-card'}>
             {parent
-              ? <a href={projectHref(item.id)} aria-label={item.name} {...controls.draggable()}><Boxes size={16} aria-hidden="true"/><span>{item.name}</span><Status value={item.status}/></a>
+              ? <a href={projectHref(item.id)} aria-label={item.name} {...controls.draggable()}><WorkspaceIcon id={item.icon} size={16}/><span>{item.name}</span><Status value={item.status}/></a>
               : <motion.a className="project-card-link" href={projectHref(item.id)} {...interaction}
                 {...controls.draggable(() => setDragging(item.id), clearDrag)}>
-                <Boxes size={21} aria-hidden="true"/><strong className="project-card-name">{item.name}</strong>
+                <WorkspaceIcon id={item.icon}/><strong className="project-card-name">{item.name}</strong>
                 {item.description && <small className="project-card-description">{item.description}</small>}
                 <span className="project-card-status"><Status value={item.status}/> <small>{item.priority} priority</small></span>
                 {item.progress && <small>{progressTitle(item.progress)} · {item.progress.tasks.active} running · {item.progress.tasks.blocked} blocked · {item.progress.milestones.accepted}/{item.progress.milestones.total} milestones accepted</small>}
@@ -248,7 +250,7 @@ function ProjectExplorer({ application, projects, categories, unassigned, filter
         <Plus size={16} aria-hidden="true"/>{editing ? 'Close form' : 'New project'}
       </button>
     </div>}>
-      {categoryEdit === 'new' && <CategoryForm busy={busy} onSave={request => submit(request, () => setCategoryEdit(null))}/>}
+      {categoryEdit === 'new' && <CategoryForm workspaceIcons={loadedWorkspaceIcons(projects,categories)} busy={busy} onSave={request => submit(request, () => setCategoryEdit(null))}/>}
       {children}
       <nav className="task-work-filters" aria-label="Project activity views">
         {views.map(([id, label, rows]) => <motion.button type="button" key={id} className="quiet-button task-work-filter"
@@ -297,7 +299,7 @@ function ProjectExplorer({ application, projects, categories, unassigned, filter
           <div className="project-category-heading">
             <button type="button" className="quiet-button project-category-toggle" {...(!synthetic ? controls.draggable() : {})} aria-expanded={!closed} onClick={() => toggle(id)}>
               {closed ? <ChevronRight size={15} aria-hidden="true"/> : <ChevronDown size={15} aria-hidden="true"/>}
-              {category.icon && <span aria-hidden="true">{category.icon}</span>}<strong>{name}</strong>
+              {category.icon && <WorkspaceIcon id={category.icon} type="category" size={16}/>}<strong>{name}</strong>
             </button>
             {category.progress && <small className="project-category-progress">{category.progress.projects?.total ?? siblings.length} Projects · {progressTitle(category.progress)}</small>}
             {!synthetic && <div className="project-category-actions">
@@ -308,7 +310,7 @@ function ProjectExplorer({ application, projects, categories, unassigned, filter
             </div>}
             {!synthetic && controls.grip}
           </div>
-          {categoryEdit === id && <CategoryForm key={id + ':' + category.version} category={category} busy={busy} onSave={request => submit(request, () => setCategoryEdit(null))}/>}
+          {categoryEdit === id && <CategoryForm workspaceIcons={loadedWorkspaceIcons(projects,categories)} key={id + ':' + category.version} category={category} busy={busy} onSave={request => submit(request, () => setCategoryEdit(null))}/>}
           {!closed && <>
             {category.description && <p className="project-category-description">{category.description}</p>}
             {renderRows(siblings, null, synthetic ? null : id) ?? <p className="project-category-description">No Projects here yet.</p>}
@@ -408,7 +410,7 @@ export function ProjectsWorkspace({ projectId, headers, Panel, Status, Metric, D
         </button>}
       </div>
       {(category || breadcrumbs.length > 0) && <nav className="project-breadcrumbs" aria-label="Project hierarchy">
-        {category && <span>{category.icon && <span aria-hidden="true">{category.icon} </span>}{category.name}</span>}
+        {category && <span>{category.icon && <WorkspaceIcon id={category.icon} type="category" size={16}/>}{category.name}</span>}
         {breadcrumbs.map(item => <a href={projectHref(item.id)} key={item.id}>{item.name}</a>)}
         <span aria-current="page">{project.name}</span>
       </nav>}
@@ -466,7 +468,7 @@ export function ProjectsWorkspace({ projectId, headers, Panel, Status, Metric, D
         </li>)}</ul>}
         {children.length > 0 && aggregate_progress && <p>Including this project and its descendants: {progressTitle(aggregate_progress)}.</p>}
         {!children.length && taskList && <p>No subprojects yet.</p>}
-        {addingSubproject && <ProjectForm busy={busy} fixedParent={project} onSave={createProject}/>}
+        {addingSubproject && <ProjectForm busy={busy} fixedParent={project} projects={taskList?.projects} categories={taskList?.categories} onSave={createProject}/>}
       </Panel>
       <Panel id="project-tasks" title="Tasks">
         <ul className="project-list">{tasks.map(task => <li key={task.id}>

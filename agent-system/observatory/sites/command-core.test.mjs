@@ -542,3 +542,22 @@ test('The hierarchy migration leaves old Project metadata, milestones and versio
   assert.deepEqual(tables.map(rows), before);
   assert.deepEqual(rows('project_categories'), []);
 });
+
+test('Project and Category icon choices round-trip with independent color and legacy text', async t => {
+  const { write, list, create, category, get } = projectClient(t);
+  const icon = 'category-glyph:\u{1f9ed}';
+  const cat=await category({ name:'Compass', icon:'legacy-project-icon:git-branch', color:'#123456' });
+  const project=await create({ name:'Voyage', icon, category_id:cat });
+  assert.equal((await get(project)).body.project.icon,icon);
+  assert.equal((await write({ op:'update', id:project, expected_version:1, fields:{ description:'Edited without touching its icon' } })).status,200);
+  assert.equal((await get(project)).body.project.icon,icon);
+  assert.equal((await list()).body.categories.find(entry=>entry.id===cat).color,'#123456');
+  assert.equal((await list()).body.categories.find(entry=>entry.id===cat).icon,'legacy-project-icon:git-branch');
+  const literal=await category({ name:'Literal', icon:'git-branch' });
+  assert.equal((await list()).body.categories.find(entry=>entry.id===literal).icon,'git-branch');
+  const legacy=await create({ name:'Legacy', icon:'git-branch' });
+  assert.equal((await get(legacy)).body.project.icon,'git-branch');
+  for(const value of ['unregistered-id','category-glyph:'+String.fromCodePoint(0x1f9ed).repeat(9),'category-glyph:\u0001']) {
+    assert.equal((await write({op:'update',id:legacy,expected_version:1,fields:{icon:value}})).status,400);
+  }
+});
