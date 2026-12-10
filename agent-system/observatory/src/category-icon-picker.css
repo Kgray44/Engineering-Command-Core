@@ -90,3 +90,6 @@
   .category-icon-picker__grid { grid-template-columns: repeat(auto-fill, minmax(2.75rem, 1fr)); }
   .category-icon-picker__tile, .category-icon-picker__clear, .category-icon-picker__saved { min-block-size: 2.75rem; }
 }
+
+.project-appearance-controls > .category-icon-picker { flex:1 1 100%; }
+.workspace-icon-glyph { display:inline-grid; place-items:center; line-height:1.15; overflow-wrap:anywhere; font-family:'Segoe UI Emoji','Apple Color Emoji','Noto Color Emoji',sans-serif; }

@@ -1,69 +1,28 @@
 import { useId, useRef, useState } from 'react';
+import { Activity, Boxes, Code, Flag, FlaskConical, GitBranch, Map as MapIcon, Milestone, Rocket, Search, Shield, Target, Wrench } from 'lucide-react';
+import { decodeIcon, encodeIcon, workspaceIconGroups } from './workspace-icon-manifest.mjs';
 import './category-icon-picker.css';
 
-const groups = [
-  ['Work and planning', [
-    ['🧭', 'Compass', 'direction roadmap navigation voyage'],
-    ['📁', 'Folder', 'files archive workspace'],
-    ['📋', 'Clipboard', 'checklist tasks operations'],
-    ['📌', 'Pushpin', 'pin priority milestone'],
-    ['📅', 'Calendar', 'time date schedule'],
-    ['🎯', 'Target', 'objective aim goals'],
-    ['🏁', 'Finish flag', 'milestone launch finish'],
-    ['🗺️', 'Map', 'route exploration spatial'],
-    ['🗂️', 'Dividers', 'organize archive filing'],
-    ['🏷️', 'Label', 'tag category'],
-  ]],
-  ['Build and research', [
-    ['⚙️', 'Gear', 'engineering backend systems settings'],
-    ['🛠️', 'Tools', 'repair development engineering'],
-    ['🧪', 'Test tube', 'test experiment chemistry'],
-    ['🧠', 'Brain', 'intelligence AI research'],
-    ['🔬', 'Microscope', 'science research inspect'],
-    ['🧩', 'Puzzle piece', 'game integration component'],
-    ['💻', 'Laptop', 'code software desktop computer'],
-    ['📱', 'Phone', 'mobile device app android ios'],
-    ['🔌', 'Plug', 'connector hardware integration'],
-    ['📡', 'Satellite dish', 'radio radar network'],
-    ['🛰️', 'Satellite', 'space communication'],
-    ['🛡️', 'Shield', 'security privacy protection'],
-    ['🗝️', 'Key', 'access authentication credential'],
-    ['⚡', 'Lightning', 'power speed performance'],
-  ]],
-  ['Design and media', [
-    ['🎨', 'Palette', 'design art colors'],
-    ['✏️', 'Pencil', 'writing draft notes'],
-    ['📚', 'Books', 'reading study documentation'],
-    ['📖', 'Open book', 'journal story notes'],
-    ['🎬', 'Clapperboard', 'video movie recording'],
-    ['📷', 'Camera', 'photo vision hardware'],
-    ['🎮', 'Game controller', 'game play interaction'],
-    ['✨', 'Sparkles', 'motion polish new'],
-    ['💡', 'Light bulb', 'idea inspiration lighting'],
-    ['💎', 'Gem', 'glass crystal premium'],
-    ['🪟', 'Window', 'glass screen dashboard'],
-    ['🎵', 'Music note', 'audio sound performance'],
-  ]],
-  ['Places and symbols', [
-    ['🚀', 'Rocket', 'ship launch deployment'],
-    ['⚓', 'Anchor', 'ship port secure hold'],
-    ['🌊', 'Wave', 'sea ocean water'],
-    ['🛟', 'Life ring', 'help support rescue'],
-    ['🏠', 'House', 'home building bedroom'],
-    ['🏔️', 'Mountain', 'land terrain adventure'],
-    ['🌍', 'Globe', 'earth world geography'],
-    ['☁️', 'Cloud', 'internet remote weather'],
-    ['🌙', 'Moon', 'night dark space'],
-    ['⭐', 'Star', 'favorite magic space'],
-    ['🦉', 'Owl', 'night bird'],
-    ['🪴', 'Plant', 'garden growth'],
-  ]],
-];
-const labelsByGlyph = new Map(groups.flatMap(([, icons]) => icons.map(([icon, label]) => [icon, label])));
-
+const components = {
+  activity: Activity, boxes: Boxes, code: Code, flag: Flag, flask: FlaskConical, 'git-branch': GitBranch,
+  map: MapIcon, milestone: Milestone, rocket: Rocket, search: Search, shield: Shield, target: Target, wrench: Wrench,
+};
+function IconMark({icon,size}) {
+  if (icon.startsWith('glyph:')) return <span className="workspace-icon-glyph" aria-hidden="true">{icon.slice(6)}</span>;
+  const Icon = icon.startsWith('id:') && Object.hasOwn(components,icon.slice(3)) ? components[icon.slice(3)] : Boxes;
+  return <Icon size={size} aria-hidden="true"/>;
+}
+export function WorkspaceIcon({ id, type = 'project', size = 21 }) {
+  if(type==='category' && !id) return null;
+  return <IconMark icon={decodeIcon(id,type)} size={size}/>;
+}
 /** A single form field; legacy glyphs pass through unless the owner changes them. */
-export function CategoryIconPicker({ defaultValue = '', name = 'icon' }) {
+export function WorkspaceIconPicker({ defaultValue = '', name = 'icon', type = 'category', workspaceIcons = [], preserve = false, accent }) {
   const [value, setValue] = useState(() => typeof defaultValue === 'string' ? defaultValue : '');
+  const initial = typeof defaultValue === 'string' ? defaultValue : '';
+  const key = decodeIcon(value,type);
+  const groups = workspaceIconGroups(workspaceIcons);
+  const labels = new Map(groups.flatMap(([, entries])=>entries.map(([id,label])=>[id,label])));
   const [search, setSearch] = useState('');
   const [focused, setFocused] = useState('');
   const searchRef = useRef(null);
@@ -74,9 +33,9 @@ export function CategoryIconPicker({ defaultValue = '', name = 'icon' }) {
     words.every(word => [icon, label, keywords, group].join(' ').toLocaleLowerCase().includes(word)),
   )]).filter(([, icons]) => icons.length);
   const flat = visible.flatMap(([, icons]) => icons.map(([icon]) => icon));
-  const tabbable = flat.includes(focused) ? focused : flat.includes(value) ? value : flat[0];
-  const custom = value && !labelsByGlyph.has(value);
-  const currentLabel = labelsByGlyph.get(value) ?? (value ? 'Current custom icon' : 'No icon');
+  const tabbable = flat.includes(focused) ? focused : flat.includes(key) ? key : flat[0];
+  const custom = value && !labels.has(key);
+  const currentLabel = labels.get(key) ?? (value ? 'Current custom icon' : 'No icon');
 
   function moveFocus(event, icon) {
     const index = flat.indexOf(icon);
@@ -97,17 +56,17 @@ export function CategoryIconPicker({ defaultValue = '', name = 'icon' }) {
   }
 
   return <fieldset className="category-icon-picker" aria-describedby={instructions}>
-    <legend>Category icon</legend>
-    <input type="hidden" name={name} value={value}/>
+    <legend>{type==='project'?'Project icon':'Category icon'}</legend>
+    <input type="hidden" name={name} value={value} disabled={preserve && value===initial}/>
     <div className="category-icon-picker__current">
       {custom ? <span className="category-icon-picker__saved">
-        <span aria-hidden="true">{value}</span> Current custom icon
-      </span> : <span className="category-icon-picker__preview">
-        {value && <span aria-hidden="true">{value}</span>} {currentLabel}
+        <WorkspaceIcon id={value} type={type} size={17}/> Current custom icon
+      </span> : <span className="category-icon-picker__preview" data-accent={accent}>
+        {value && <WorkspaceIcon id={value} type={type} size={17}/>} {currentLabel}
       </span>}
       <button type="button" className="category-icon-picker__clear" aria-pressed={!value} onClick={() => setValue('')}>No icon</button>
     </div>
-    <input className="category-icon-picker__search" ref={searchRef} aria-label="Search category icons" type="search"
+    <input className="category-icon-picker__search" ref={searchRef} aria-label={type==="project"?"Search project icons":"Search category icons"} type="search"
       placeholder="Search icons…" maxLength={75} value={search} onChange={event => setSearch(event.target.value)}
       onKeyDown={event => {
         if (event.key === 'Enter') event.preventDefault();
@@ -121,10 +80,10 @@ export function CategoryIconPicker({ defaultValue = '', name = 'icon' }) {
         <span className="category-icon-picker__group-label">{group}</span>
         <div className="category-icon-picker__grid" role="group" aria-label={group}>
           {icons.map(([icon, label]) => <button className="category-icon-picker__tile" type="button" key={icon}
-            data-category-icon="" aria-label={label} title={label} aria-pressed={icon === value}
+            data-category-icon="" aria-label={label} title={label} aria-pressed={icon === key}
             tabIndex={icon === tabbable ? 0 : -1} onFocus={() => setFocused(icon)}
-            onKeyDown={event => moveFocus(event, icon)} onClick={() => setValue(icon)}>
-            <span aria-hidden="true">{icon}</span>
+            onKeyDown={event => moveFocus(event, icon)} onClick={() => setValue(encodeIcon(icon,type))}>
+            <IconMark icon={icon} size={21}/>
           </button>)}
         </div>
       </div>)}
@@ -132,4 +91,8 @@ export function CategoryIconPicker({ defaultValue = '', name = 'icon' }) {
     </div>
     <span className="category-icon-picker__sr-only" id={instructions}>Use the arrow keys to move between icons and Enter or Space to select one.</span>
   </fieldset>;
+}
+
+export function CategoryIconPicker(props) {
+  return <WorkspaceIconPicker {...props} type="category"/>;
 }

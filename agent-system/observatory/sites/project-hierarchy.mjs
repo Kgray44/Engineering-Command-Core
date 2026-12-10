@@ -1,4 +1,5 @@
 import { uuid } from './application-config.mjs';
+import { storedCategoryProjectId } from '../src/workspace-icon-manifest.mjs';
 
 const isId = value => typeof value === 'string' && uuid.test(value);
 const nullableId = value => value === null || isId(value);
@@ -20,7 +21,7 @@ function cleanCategory(fields, previous = {}) {
   const value = { name: previous.name, description: previous.description ?? '', icon: previous.icon ?? '', color: previous.color ?? '' };
   const limits = { name: 100, description: 2000, icon: 16, color: 7 };
   for (const [key, content] of Object.entries(fields)) {
-    if (!Object.hasOwn(limits, key) || typeof content !== 'string' || content.length > limits[key]) throw Error('Invalid category field: ' + key);
+    if (!Object.hasOwn(limits, key) || typeof content !== 'string' || (content.length > limits[key] && !(key==='icon' && storedCategoryProjectId(content)))) throw Error('Invalid category field: ' + key);
     value[key] = content.trim().normalize('NFC');
     if (key !== 'description' && /\p{Cc}/u.test(value[key])) throw Error('Invalid category field: ' + key);
   }

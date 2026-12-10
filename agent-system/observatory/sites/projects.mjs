@@ -1,3 +1,4 @@
+import { validProjectIcon } from '../src/workspace-icon-manifest.mjs';
 import { accountEngineeringTokens } from '../src/engineering-token-accounting.mjs';
 import { readTaskRows, storedTaskDispatch, taskAttemptRecord } from './task-engine.mjs';
 import { combinedTelemetry } from './task-telemetry.mjs';
@@ -26,6 +27,8 @@ function projectFields(fields, repository) {
       if (key.endsWith('_date') && value && (!/^\d{4}-\d{2}-\d{2}$/.test(value) ||
           !Number.isFinite(Date.parse(value)) || new Date(value).toISOString().slice(0, 10) !== value)) throw Error('Invalid date');
       result[key] = value.trim();
+    } else if (key === 'icon' && validProjectIcon(value)) {
+      result[key] = value;
     } else if (key === 'category_id' || key === 'parent_project_id') {
       if (value !== null && !isId(value)) throw Error('Invalid ' + key);
       result[key] = value;

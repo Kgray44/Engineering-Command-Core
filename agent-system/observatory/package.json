@@ -6,7 +6,7 @@
     "dev": "vite --host 127.0.0.1",
     "build": "vite build",
     "preview": "vite preview --host 127.0.0.1",
-    "test:workspace:e2e": "npm run build && node --test task-workspace.e2e.mjs sites/staging-browser.e2e.mjs",
+    "test:workspace:e2e": "npm run build && node --test task-workspace.e2e.mjs sites/staging-browser.e2e.mjs category-icon-picker.e2e.mjs workspace-icons.e2e.mjs",
     "start": "node server.mjs",
     "test": "node --test test.mjs acceptance.test.mjs engineering-analytics.test.mjs failure-investigation.test.mjs task-workspace.test.mjs",
     "build:sites": "npm run build && node sites/build.mjs",
