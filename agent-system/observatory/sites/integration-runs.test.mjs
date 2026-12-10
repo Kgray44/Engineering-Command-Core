@@ -880,6 +880,7 @@ test('candidate publication creates an exact protected ref before opening a pull
       }
       return Response.json({ number: 27 }, { status: 201 });
     }
+    if (init.headers.Authorization==='Bearer publish-token') assert.ok(path.endsWith('/rulesets/1'),'publisher fallback is restricted to the exact ruleset read');
     if (path.endsWith('/git/commits/' + head)) return hasObject ? Response.json({
       sha: head, parents: [{ sha: base }], tree: { sha: merged },
     }) : new Response(null, { status: 404 });
@@ -889,12 +890,17 @@ test('candidate publication creates an exact protected ref before opening a pull
     if (path.includes('/rules/branches/')) return Response.json(['update', 'deletion'].map(type => ({
       type, ruleset_source_type: 'Repository', ruleset_source: repo.full_name, ruleset_id: 1,
     })));
-    if (path.endsWith('/rulesets/1')) return Response.json({ enforcement: 'active', bypass_actors: bypass });
+    if (path.endsWith('/rulesets/1')) return Response.json({ id: 1, enforcement: 'active',
+      ...(init.headers.Authorization==='Bearer publish-token' && bypass!==undefined ? {bypass_actors:bypass} : {}),
+    });
     if (path.includes('/git/ref/heads/')) return ref ? Response.json(ref) : new Response(null, { status: 404 });
     if (path.endsWith('/pulls')) return Response.json([]);
     throw new Error('Unexpected URL');
   };
   const github = githubIntegration(fetcher, 'read-token', null, 'publish-token');
+  assert.match((await github.publicationSource(task, branch)).reason, /disallows bypass/);
+  assert.equal(writes.length, 0);
+  bypass = undefined;
   assert.match((await github.publicationSource(task, branch)).reason, /disallows bypass/);
   assert.equal(writes.length, 0);
   bypass = [];
