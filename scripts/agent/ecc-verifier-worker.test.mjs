@@ -166,3 +166,30 @@ test('reconnect replays durable observations and a lost report response without 
   assert.equal(launches,1);
   assert.ok((new Set(allSent)).size<allSent.length);
 });
+test('Windows guarded review scratch is the only added write root and shell temp location',()=>{
+  const scratch='D:/verifier/scratch/review-new';
+  const {args,env}=verifierCommand({cwd:'D:/verifier/source',schema:'D:/schema.json',parentEnv:{
+    SYSTEMROOT:'C:/Windows',TEMP:'C:/old-temp',TMP:'C:/other-temp',GH_TOKEN:'not inherited',
+  },windowsIsolation:{gitRoot:'C:/Tools/Git',nodeRoot:'C:/Tools/Node',scratch}});
+  const filesystem=args.find(x=>x.startsWith('permissions.ecc-review.filesystem='));
+  assert.match(filesystem, /":workspace_roots" = \{ "\." = "read" \}/);
+  assert.deepEqual([...filesystem.matchAll(/"([^"]+)" = "write"/g)].map(m=>m[1]),[scratch]);
+  for(const key of ['TEMP','TMP','TMPDIR']) assert.ok(args.includes('shell_environment_policy.set.'+key+'="D:/verifier/scratch/review-new"'));
+  assert.ok(args.includes('permissions.ecc-review.network.enabled=false'));
+  assert.equal(env.GH_TOKEN,undefined);
+  assert.throws(()=>verifierCommand({cwd:'D:/verifier/source',schema:'D:/schema.json',parentEnv:{SYSTEMROOT:'C:/Windows'},
+    windowsIsolation:{gitRoot:'C:/Tools/Git',nodeRoot:'C:/Tools/Node',scratch:'D:/verifier'}}),/scratch/i);
+  assert.throws(()=>verifierCommand({cwd:'D:/verifier/source',schema:'D:/schema.json',parentEnv:{SYSTEMROOT:'C:/Windows'},
+    windowsIsolation:{gitRoot:'C:/Tools/Git',nodeRoot:'C:/Tools/Node',scratch:'D:/verifier/source/temp'}}),/scratch/i);
+});
+
+test('installed reserve decision is denied on malformed receipt, omitted or insufficient reserve', async()=>{
+  const {verifierScratchAdmission}=await import('./ecc-verifier-scratch.mjs');
+  const floor=30*1024**3, write=64*1024**2, enough=floor+2*write;
+  const ok={allowed:true,floorBytesEach:floor,cFreeBytes:enough,dFreeBytes:enough,estimatedCBytes:write,estimatedDBytes:write};
+  assert.equal(verifierScratchAdmission(JSON.stringify(ok)),true);
+  for (const change of [{allowed:false},{floorBytesEach:floor-1},{cFreeBytes:floor+write},{dFreeBytes:floor+write},{estimatedDBytes:0},{dFreeBytes:undefined}]){
+    assert.equal(verifierScratchAdmission(JSON.stringify({...ok,...change})),false);
+  }
+  assert.equal(verifierScratchAdmission('allowed'),false);
+});

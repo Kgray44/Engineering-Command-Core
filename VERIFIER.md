@@ -21,3 +21,22 @@ Open a run from active operations, the queue, history, or the Task's verificatio
 Date filters apply to runs by request time. Older runs use their last recorded activity where request time is unavailable. Pass rate includes passed, repair-required and rejected outcomes. Timing samples include measured values, with queue and execution duration kept distinct. First and eventual pass rates use decided lineages anchored to their first decided run in the selected scope. Repair success requires an independent pass on a linked repair candidate.
 
 Worker availability reflects an authenticated heartbeat in the last two minutes. An expired lease or recorded interruption explains a stopped run. If the application has no configured verifier worker, authorized users can still inspect evidence. Ask the operator responsible for the application to verify its independent worker connectivity before dispatching a new review.
+
+### Guarded scratch for Windows verification
+
+The Windows reviewer defaults to a read-only filesystem profile with no network.
+Where an approved native test needs temporary files, the trusted supervisor may
+set both `ECC_VERIFIER_SCRATCH_ROOT` and `ECC_VERIFIER_STORAGE_GUARD`. The scratch
+parent must already exist on the host's D: workspace drive, outside the review
+state, retained checkouts, and trusted tool roots. The guard is the installed
+local reserve-check PowerShell script, not code from the candidate. The
+supervisor runs it with a 64 MiB allowance on each drive and checks its typed
+receipt before exposing a fresh per-review scratch directory as the only extra
+writable path. The child receives that directory through TEMP, TMP and TMPDIR;
+source stays read-only and network remains disabled.
+
+The supervisor checks both live reserves while the review runs and again before
+it reports evidence. Failure to read the guard, an invalid receipt, or a lost
+reserve cannot produce a passing review. This is reserve monitoring, not an OS
+filesystem quota. Scratch from interrupted reviews is retained for diagnosis;
+clean it under the owning supervisor's retention policy, not from the sandbox.
