@@ -329,8 +329,16 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
         rule.ruleset_source === repository && positive(rule.ruleset_id) &&
         rules.some(item => item.ruleset_id === rule.ruleset_id && item.type === 'deletion'));
       if (!frozen) return { reason: 'The integration branch needs an active ruleset restricting updates and deletion.' };
-      const ruleset = await reader.get('/rulesets/' + frozen.ruleset_id);
-      if (ruleset.data?.enforcement !== 'active' || !Array.isArray(ruleset.data.bypass_actors) || ruleset.data.bypass_actors.length) {
+      const rulesetPath = '/rulesets/' + frozen.ruleset_id;
+      let ruleset = (await reader.get(rulesetPath)).data;
+      // GitHub omits bypass_actors for callers without write access to rulesets.
+      // Only this GET may consult the already-authorized repository publisher.
+      if (ruleset?.enforcement === 'active' && !Object.hasOwn(ruleset, 'bypass_actors') && publishToken) {
+        const policyReader = githubReader(read, AbortSignal.timeout(5000), publishToken, Date.now, null, 0, repository);
+        ruleset = (await policyReader.get(rulesetPath)).data;
+        if (ruleset?.id !== frozen.ruleset_id) return { reason: 'GitHub did not confirm the immutable ruleset identity.' };
+      }
+      if (ruleset?.enforcement !== 'active' || !Array.isArray(ruleset.bypass_actors) || ruleset.bypass_actors.length) {
         return { reason: 'GitHub did not confirm that the integration branch ruleset disallows bypass.' };
       }
       const ref = await reader.get('/git/ref/heads/' + branch.split('/').map(encodeURIComponent).join('/')).catch(error => {
