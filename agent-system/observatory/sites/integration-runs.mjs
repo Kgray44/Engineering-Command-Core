@@ -8,6 +8,8 @@ export const integrationPath = '/api/integrations/v1';
 const errors = (status, error) => ({ status, body: { error } });
 const success = body => ({ status: 200, body });
 const uuid = value => typeof value === 'string' && operationId.test(value);
+// Native Codex session identifiers use UUIDv7; operation IDs still require UUIDv4.
+const codexSessionId = value => typeof value === 'string' && /^[a-f0-9]{8}-[a-f0-9]{4}-[47][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
 const taskId = value => typeof value === 'string' && value.startsWith('task_') && uuid(value.slice(5));
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const merged = run => ['merged', 'deployed'].includes(run.state);
@@ -117,7 +119,7 @@ function eligibleDeliveryCandidate(row,repository,grant) {
   const task=JSON.parse(row.record), engine=JSON.parse(row.engine), attempt=engine.attempts.at(-1);
   if (task.repository!==repository || task.id!==grant.task_id || task.owner_acceptance!=='not_reviewed' ||
     engine.state!=='verifying' || engine.pending_spec || attempt?.state!=='verifying' || attempt.executor!=='codex' ||
-    (attempt.spec_version??engine.spec_version??1)!==grant.spec_version || !uuid(attempt.session_id) ||
+    (attempt.spec_version??engine.spec_version??1)!==grant.spec_version || !codexSessionId(attempt.session_id) ||
     !isRevision(attempt.revision) || !isRevision(attempt.candidate_revision) || attempt.revision===attempt.candidate_revision ||
     typeof attempt.branch!=='string' || !/^codex\/[a-zA-Z0-9/_-]+$/.test(attempt.branch)) return null;
   return {id:task.id,attempt_id:attempt.id,head_sha:attempt.candidate_revision,parent_sha:attempt.revision,
@@ -135,7 +137,7 @@ async function deliveryReview(query,args,row,task) {
   const report=JSON.parse(proof.report), snapshot=JSON.parse(proof.snapshot);
   return report.outcome==='passed'&&isRevision(report.tree)&&snapshot.base_revision===task.parent_sha&&
     snapshot.spec_version===(attempt.spec_version??engine.spec_version??1)&&snapshot.revision===task.head_sha&&
-    snapshot.implementation_session===attempt.session_id&&uuid(report.session_id)&&report.session_id!==attempt.session_id
+    snapshot.implementation_session===attempt.session_id&&codexSessionId(report.session_id)&&report.session_id!==attempt.session_id
     ? {revision:task.head_sha,tree:report.tree}:null;
 }
 

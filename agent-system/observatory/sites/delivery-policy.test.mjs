@@ -64,7 +64,9 @@ test('automatic delivery selects only the next currently authorized step',()=>{
   assert.equal(plan({...ready,stopped:true}),null);
 });
 
-for (const verifierGranted of [false,true]) test('delivery poll versions exact candidate through protected merge: '+(verifierGranted?'explicit verifier grant':'accepted Task'),async t=>{
+for (const mode of ['accepted Task','explicit verifier grant with UUIDv4 sessions','explicit verifier grant with native UUIDv7 sessions']) test('delivery poll versions exact candidate through protected merge: '+mode,async t=>{
+  const verifierGranted=mode!=='accepted Task';
+  const nativeSessions=mode.includes('UUIDv7');
   const sqlite=new DatabaseSync(':memory:');
   t.after(()=>sqlite.close());
   for(const file of ['0000_proposals','0003_proposal_publication','0004_cached_proposal_revision','0007_proposal_controls',
@@ -74,7 +76,8 @@ for (const verifierGranted of [false,true]) test('delivery poll versions exact c
   const db={prepare:sql=>({bind:(...args)=>({first:async()=>sqlite.prepare(sql).get(...args),
     all:async()=>({results:sqlite.prepare(sql).all(...args)})})})};
   const repo='Kgray44/Aetherwake', candidate='a'.repeat(40), base='b'.repeat(40), tree='c'.repeat(40);
-  const task='task_'+crypto.randomUUID(), attempt='attempt_'+crypto.randomUUID(), implementation=crypto.randomUUID();
+  const task='task_'+crypto.randomUUID(), attempt='attempt_'+crypto.randomUUID(), implementation=nativeSessions?'00000000-0001-7000-8000-000000000001':crypto.randomUUID();
+  const independent=nativeSessions?'00000000-0002-7000-8000-000000000002':crypto.randomUUID();
   let now=Date.parse('2026-12-10T14:01:00.000Z'), opened=0, merges=0;
   let state='checking',uploaded=false;
   const access={automatic_delivery_enabled:true,automatic_delivery_since:'2026-12-10T14:00:00.000Z', automatic_delivery_tasks:[task],
@@ -85,12 +88,12 @@ for (const verifierGranted of [false,true]) test('delivery poll versions exact c
   }]};
   sqlite.prepare('INSERT INTO proposals(owner_id,namespace,task_id,created_at,record,version,engine) VALUES(?,?,?,?,?,?,?)')
     .run('owner','live',task,new Date(now).toISOString(),JSON.stringify(taskRecord),5,JSON.stringify(engine));
-  const addReview=(version,revision=candidate,diagnostic=null)=>sqlite.prepare(`INSERT INTO verifier_reviews
+  const addReview=(version,revision=candidate,diagnostic=null,session=independent)=>sqlite.prepare(`INSERT INTO verifier_reviews
       (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,state,snapshot,report,updated_at,diagnostic_request_id)
       VALUES(?,?,?,?,?,?,?,?,'passed',?,?,?,?)`)
     .run('owner','live',repo,crypto.randomUUID(),task,version,attempt,revision,JSON.stringify({
       base_revision:base,spec_version:1,revision,implementation_session:implementation,
-    }),JSON.stringify({tree,outcome:'passed',session_id:crypto.randomUUID()}),now,diagnostic);
+    }),JSON.stringify({tree,outcome:'passed',session_id:session}),now,diagnostic);
   const github={
     publicationSource:async source=>{assert.equal(source.tree_sha,tree);return uploaded?
       {available:true,tree_sha:tree,branch_exists:true}:{transfer_required:true};},
@@ -117,6 +120,13 @@ for (const verifierGranted of [false,true]) test('delivery poll versions exact c
     assert.equal((await tick()).body.step,null,'preauthorizing delivery does not allow a stale Verifier report');
     addReview(5,candidate,crypto.randomUUID());
     assert.equal((await tick()).body.step,null,'an exact diagnostic pass cannot authorize delivery');
+    if(nativeSessions) assert.equal((await tick({operation_id:independent})).status,400,'operation identifiers still require UUIDv4');
+    const malformed=addReview(5,candidate,null,'not-a-session');
+    assert.equal((await tick()).body.step,null,'a malformed review session cannot authorize delivery');
+    sqlite.prepare('DELETE FROM verifier_reviews WHERE rowid=?').run(malformed.lastInsertRowid);
+    const shared=addReview(5,candidate,null,implementation);
+    assert.equal((await tick()).body.step,null,'the implementation session cannot attest its own candidate');
+    sqlite.prepare('DELETE FROM verifier_reviews WHERE rowid=?').run(shared.lastInsertRowid);
     addReview(5);
     assert.equal((await run({op:'delivery_tick',operation_id:crypto.randomUUID()}, {worker:true,deliveryWorker:true,
       access:{...access,automatic_delivery_verifier_grant:{...access.automatic_delivery_verifier_grant,spec_version:2}}})).body.step,null);
