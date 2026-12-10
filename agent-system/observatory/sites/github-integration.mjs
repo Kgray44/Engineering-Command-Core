@@ -253,7 +253,7 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
     }
   }
 
-  async function requestMerge(number, head, method, queue, base) {
+  async function requestMerge(number, head, method, queue, base, authorize) {
     if (!mergeToken || !token || !isRevision(head) || !isRevision(base)) return { status: 'unavailable' };
     const reader = githubReader(read, AbortSignal.timeout(5000), token, Date.now, null, 0, repository);
     try {
@@ -269,6 +269,7 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
       return { status: 'rejected', reason: 'target_read_unavailable' };
     }
     try {
+      if (authorize && !await authorize()) return {status:'rejected',reason:'authorization_expired'};
       const response = await fetcher('https://api.github.com/repos/' + repository + '/pulls/' + number + '/merge-async', {
         method: 'PUT', redirect: 'manual', signal: AbortSignal.timeout(10_000),
         headers: {
@@ -362,7 +363,7 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
     }
   }
 
-  async function openCandidatePull(task, branch, source) {
+  async function openCandidatePull(task, branch, source, authorize) {
     if (!publishToken) return { status: 'rejected' };
     try {
       const post = (path, body) => fetcher('https://api.github.com/repos/' + repository + path, {
@@ -372,6 +373,7 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
         body: JSON.stringify(body),
       });
       if (!source.branch_exists) {
+        if (authorize && !await authorize()) return {status:'rejected',reason:'authorization_expired'};
         const created = await post('/git/refs', { ref: 'refs/heads/' + branch, sha: task.head_sha });
         await created.body?.cancel();
         if (created.status !== 201) return { status: [400, 401, 403, 404].includes(created.status) ? 'rejected' : 'unknown' };
@@ -379,6 +381,7 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
       const verified = await publicationSource(task, branch);
       if (!verified.available || !verified.branch_exists || verified.tree_sha !== source.tree_sha) return { status: 'unknown' };
       if (verified.pr_number) return { status: 'opened', pr_number: verified.pr_number };
+      if (authorize && !await authorize()) return {status:'rejected',reason:'authorization_expired'};
       // Task titles, owner feedback, and private Task identities stay in Observatory.
       const response = await post('/pulls', { title: 'Integrate reviewed candidate ' + task.head_sha.slice(0, 12),
         base: 'main', head: branch, maintainer_can_modify: false });

@@ -19,7 +19,7 @@ const repairBackoff = 30_000;
 const maxEvents = 100;
 const transferLeaseMs = 3 * 60_000;
 const repairWorkerOps = new Set(['repair_tick', 'repair_claim', 'repair_begin', 'repair_status', 'repair_report']);
-export const integrationWorkerOps = new Set(['delivery_tick', 'integration_claim', 'integration_begin', 'integration_report', 'ci_tick', ...repairWorkerOps]);
+export const integrationWorkerOps = new Set(['integration_claim', 'integration_begin', 'integration_report', 'ci_tick', ...repairWorkerOps]);
 const sourceFor = run => run.reviewed_source ?? run.task;
 const branchFor = run => 'aads/integration/' + (run.reviewed_source?.repair_id ?? run.id);
 const repairsUsed = run => (run.source_repairs?.length ?? 0) + (run.repair_attempts?.length ?? 0);
@@ -58,6 +58,24 @@ function scopedDeliveryTasks(access, requested) {
     Array.isArray(allowed) ? allowed.filter(id => !requested || requested.includes(id)) : [];
 }
 
+function configuredVerifierGrant(value) {
+  if (typeof value!=='string' || value.length>500) return null;
+  try {
+    const grant=JSON.parse(value);
+    if (!grant || !taskId(grant.task_id) || typeof grant.repository!=='string' ||
+      !/^[\w.-]+\/[\w.-]+$/.test(grant.repository) || !positive(grant.spec_version) ||
+      !positive(grant.expires_at)) return null;
+    return {task_id:grant.task_id,repository:grant.repository,spec_version:grant.spec_version,expires_at:grant.expires_at};
+  } catch { return null; }
+}
+
+function activeVerifierGrant(access,repository,now) {
+  const grant=access.automatic_delivery_verifier_grant;
+  return grant?.repository===repository && Array.isArray(access.automatic_delivery_tasks) &&
+    access.automatic_delivery_tasks.includes(grant.task_id) && grant.expires_at>now &&
+    grant.expires_at<=now+24*3600_000 ? grant : null;
+}
+
 export function integrationAccess(env, owner, namespace) {
   const token = env.GITHUB_INTEGRATION_MERGE_TOKEN;
   const publishToken = env.GITHUB_INTEGRATION_PUBLISH_TOKEN;
@@ -75,7 +93,8 @@ export function integrationAccess(env, owner, namespace) {
       typeof env.OBSERVATORY_AUTOMATIC_DELIVERY_SINCE === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(env.OBSERVATORY_AUTOMATIC_DELIVERY_SINCE) &&
       Number.isFinite(Date.parse(env.OBSERVATORY_AUTOMATIC_DELIVERY_SINCE)) ?
       { automatic_delivery_enabled:true, automatic_delivery_since:new Date(env.OBSERVATORY_AUTOMATIC_DELIVERY_SINCE).toISOString(),
-        automatic_delivery_tasks:configuredDeliveryTasks(env.OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE) } : {}),
+        automatic_delivery_tasks:configuredDeliveryTasks(env.OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE),
+        automatic_delivery_verifier_grant:configuredVerifierGrant(env.OBSERVATORY_AUTOMATIC_DELIVERY_VERIFIER_GRANT) } : {}),
     ...(namespace === 'live' && env.OBSERVATORY_INTEGRATION_SOURCE_REPAIR_OWNER_ID === owner ? { repair_enabled: true } : {}) };
 }
 
@@ -90,6 +109,34 @@ function acceptedCandidate(row, repository) {
       typeof attempt.branch !== 'string' || !/^codex\/[a-zA-Z0-9/_-]+$/.test(attempt.branch)) return null;
   return { id: task.id, attempt_id: attempt.id, head_sha: attempt.candidate_revision,
     parent_sha: attempt.revision, branch: attempt.branch, accepted_at: lifecycle.accepted_at ?? null };
+}
+
+function eligibleDeliveryCandidate(row,repository,grant) {
+  const accepted=acceptedCandidate(row,repository);
+  if (accepted || !grant || !row?.engine) return accepted;
+  const task=JSON.parse(row.record), engine=JSON.parse(row.engine), attempt=engine.attempts.at(-1);
+  if (task.repository!==repository || task.id!==grant.task_id || task.owner_acceptance!=='not_reviewed' ||
+    engine.state!=='verifying' || engine.pending_spec || attempt?.state!=='verifying' || attempt.executor!=='codex' ||
+    (attempt.spec_version??engine.spec_version??1)!==grant.spec_version || !uuid(attempt.session_id) ||
+    !isRevision(attempt.revision) || !isRevision(attempt.candidate_revision) || attempt.revision===attempt.candidate_revision ||
+    typeof attempt.branch!=='string' || !/^codex\/[a-zA-Z0-9/_-]+$/.test(attempt.branch)) return null;
+  return {id:task.id,attempt_id:attempt.id,head_sha:attempt.candidate_revision,parent_sha:attempt.revision,
+    branch:attempt.branch,accepted_at:null,authorization:'scoped_independent_verifier'};
+}
+
+async function deliveryReview(query,args,row,task) {
+  const engine=JSON.parse(row.engine), attempt=engine.attempts.at(-1);
+  const exact=task.authorization==='scoped_independent_verifier';
+  const proof=await query(`SELECT report,snapshot FROM verifier_reviews
+    WHERE owner_id=? AND namespace=? AND repository=? AND task_id=? AND attempt_id=? AND revision=?
+    AND state='passed' AND task_version >= ? AND task_version <= ?
+    ORDER BY updated_at DESC LIMIT 1`,...args,task.id,task.attempt_id,task.head_sha,row.version-(exact?0:1),row.version).first();
+  if (!proof) return null;
+  const report=JSON.parse(proof.report), snapshot=JSON.parse(proof.snapshot);
+  return report.outcome==='passed'&&isRevision(report.tree)&&snapshot.base_revision===task.parent_sha&&
+    snapshot.spec_version===(attempt.spec_version??engine.spec_version??1)&&snapshot.revision===task.head_sha&&
+    snapshot.implementation_session===attempt.session_id&&uuid(report.session_id)&&report.session_id!==attempt.session_id
+    ? {revision:task.head_sha,tree:report.tree}:null;
 }
 
 function actionFor(body) {
@@ -163,7 +210,7 @@ function actionFor(body) {
 
 
 async function tickDelivery(context) {
-  const {db,owner,namespace,repository,access,body,now}=context;
+  const {db,owner,namespace,repository,access,body,now,clock}=context;
   const requested=body.task_ids;
   if (!uuid(body.operation_id) || (requested!==undefined &&
       (!Array.isArray(requested)||requested.length>50||!requested.every(taskId)))) return errors(400,'Invalid delivery poll');
@@ -175,37 +222,25 @@ async function tickDelivery(context) {
   const {settings,capabilities}=policy.body;
   const args=[owner,namespace,repository];
   const query=(sql,...values)=>db.prepare(sql).bind(...values);
-  const currentReview=async(row,task)=> {
-    const engine=JSON.parse(row.engine);
-    const attempt=engine.attempts.at(-1);
-    const review=await query(`SELECT report,snapshot FROM verifier_reviews
-      WHERE owner_id=? AND namespace=? AND repository=? AND task_id=? AND attempt_id=? AND revision=?
-      AND state='passed' AND task_version >= ?-1 AND task_version <= ?
-      ORDER BY updated_at DESC LIMIT 1`,...args,task.id,task.attempt_id,task.head_sha,row.version,row.version).first();
-    if (!review) return null;
-    const report=JSON.parse(review.report), snapshot=JSON.parse(review.snapshot);
-    return report.outcome==='passed'&&isRevision(report.tree)&&snapshot.base_revision===task.parent_sha&&
-      snapshot.spec_version===(attempt.spec_version??engine.spec_version??1)&&snapshot.revision===task.head_sha&&
-      snapshot.implementation_session===attempt.session_id&&report.session_id!==attempt.session_id
-      ? {revision:task.head_sha,tree:report.tree}:null;
-  };
+  const grant=activeVerifierGrant(access,repository,now);
   const {results}=await query(`SELECT p.version,p.record,p.engine,i.record AS integration
     FROM proposals p LEFT JOIN integration_runs i ON i.owner_id=p.owner_id AND i.namespace=p.namespace AND i.task_id=p.task_id
       AND i.task_attempt_id=json_extract(p.engine,'$.attempts[#-1].id')
     WHERE p.owner_id=? AND p.namespace=? AND json_extract(p.record,'$.repository')=?
-      AND json_extract(p.record,'$.owner_acceptance')='accepted'
-      AND json_extract(p.engine,'$.state')='completed'
-      AND json_extract(p.engine,'$.accepted_at')>=?
+      AND ((json_extract(p.record,'$.owner_acceptance')='accepted' AND json_extract(p.engine,'$.state')='completed'
+        AND json_extract(p.engine,'$.accepted_at')>=?) OR
+        (p.task_id=? AND json_extract(p.engine,'$.state')='verifying' AND json_extract(p.engine,'$.attempts[#-1].finished_at')>=?))
       AND (? IS NULL OR p.task_id IN (SELECT value FROM json_each(?)))
       AND (i.id IS NULL OR ((i.state NOT IN ('merged','deployed') OR (i.state='merged' AND COALESCE(json_extract(i.record,'$.landed_ci.state'),'pending')='pending')) AND json_extract(i.record,'$.policy.approval')='verified_delivery_defaults'
         AND COALESCE(json_extract(i.record,'$.stopped'),0)=0 AND i.updated_at<=?))
     ORDER BY CASE WHEN i.id IS NULL THEN 1 ELSE 0 END,COALESCE(i.updated_at,p.created_at),p.task_id LIMIT 12`,
-    ...args,access.automatic_delivery_since,scoped?JSON.stringify(scoped):null,scoped?JSON.stringify(scoped):null,
+    ...args,access.automatic_delivery_since,grant?.task_id??null,access.automatic_delivery_since,
+    scoped?JSON.stringify(scoped):null,scoped?JSON.stringify(scoped):null,
     new Date(now-30_000).toISOString()).all();
   for (const row of results) {
-    const task=acceptedCandidate(row,repository);
+    const task=eligibleDeliveryCandidate(row,repository,grant);
     if (!task) continue;
-    const reviewed=await currentReview(row,task);
+    const reviewed=await deliveryReview(query,args,row,task);
     if (!reviewed) continue;
     const run=row.integration?JSON.parse(row.integration):null;
     let action=run?nextDeliveryAction({run,settings,capabilities,review:reviewed}):
@@ -222,23 +257,28 @@ async function tickDelivery(context) {
     }
     if (!action) continue;
     const guard=async()=>{
+      if(task.authorization==='scoped_independent_verifier' && !activeVerifierGrant(access,repository,clock())) return false;
       const active=await deliveryPolicy({...context,worker:false,body:{op:'delivery_policy'}});
       if(active.status!==200 || active.body.version!==policy.body.version) return false;
       const latest=await query('SELECT version,record,engine FROM proposals WHERE owner_id=? AND namespace=? AND task_id=?',
         owner,namespace,task.id).first();
-      return latest?.version===row.version&&await currentReview(latest,task).then(proof=>proof?.tree===reviewed.tree);
+      return latest?.version===row.version&&await deliveryReview(query,args,latest,task).then(proof=>proof?.tree===reviewed.tree)&&
+        (task.authorization!=='scoped_independent_verifier'||Boolean(activeVerifierGrant(access,repository,clock())));
     };
     if (!await guard()) continue;
     const response=await integrationOperation({...context,worker:false,
-      automation:{guard,tree:reviewed.tree,task_version:row.version},body:{...action,operation_id:body.operation_id}});
+      automation:{guard,tree:reviewed.tree,task_version:row.version,authorization:task.authorization},body:{...action,operation_id:body.operation_id}});
     return response.status<300?success({step:action.op,run:response.body.run}):response;
   }
   return success({step:null});
 }
 
-export async function integrationOperation({ db, owner, namespace, github, access, rerunJob, worker = false, body, repository = REPO, now = Date.now(), automation, deliveryWorker=false }) {
+export async function integrationOperation({db,owner,namespace,github,access,rerunJob,worker=false,body,
+  repository=REPO,now,clock=now===undefined?Date.now:()=>now,automation,deliveryWorker=false}) {
+  now ??= clock();
   if (['delivery_policy','save_delivery_policy'].includes(body?.op)) return deliveryPolicy({db,owner,namespace,repository,access,worker,body});
-  if (body?.op === 'delivery_tick') return worker ? tickDelivery({db,owner,namespace,repository,access,body,github,rerunJob,now}) : errors(403,'Executor authorization required');
+  if (body?.op === 'delivery_tick') return worker && deliveryWorker ?
+    tickDelivery({db,owner,namespace,repository,access,body,github,rerunJob,now,clock}) : errors(403,'Delivery executor authorization required');
   const scope = [owner, namespace];
   const query = (sql, ...args) => db.prepare(sql).bind(...args);
   const get = async id => decode(await query(
@@ -262,7 +302,8 @@ export async function integrationOperation({ db, owner, namespace, github, acces
     const scoped = scopedDeliveryTasks(access, requested);
     return Boolean(run?.repository === repository && taskId(run.task?.id) &&
       Date.parse(access.automatic_delivery_since) <= now &&
-      (scoped === null || scoped.includes(run.task.id)));
+      (scoped === null || scoped.includes(run.task.id)) &&
+      (run.task.authorization!=='scoped_independent_verifier' || activeVerifierGrant(access,repository,clock())?.task_id===run.task.id));
   }
   async function deliveryTransferAllowed() {
     if (!deliveryWorker) return true;
@@ -379,10 +420,13 @@ export async function integrationOperation({ db, owner, namespace, github, acces
 
   if (action.op === 'start') {
     const source = action.task_id ? await candidateRow(action.task_id) : null;
-    const task = acceptedCandidate(source, repository);
+    const task = automation?.authorization==='scoped_independent_verifier' ?
+      eligibleDeliveryCandidate(source,repository,activeVerifierGrant(access,repository,now)) : acceptedCandidate(source,repository);
     if (action.task_id && (!task || (action.head_sha && action.head_sha !== task.head_sha))) {
       return errors(409, 'A current owner-accepted Task candidate is required');
     }
+    if (automation && (!await automation.guard() || source?.version!==automation.task_version))
+      return errors(409,'The delivery candidate changed during enrollment');
     const run = {
       id: action.operation_id, version: 1, repository, target: 'main', created_at: at,
       task:automation ? {...task,tree_sha:automation.tree,delivery_task_version:automation.task_version} : task, head_sha: task?.head_sha ?? action.head_sha, pr_number: action.pr_number ?? null,
@@ -420,8 +464,19 @@ export async function integrationOperation({ db, owner, namespace, github, acces
       ? success({access,run:next}):conflict();
   }
   if (merged(current)) return errors(409, 'The integration already has verified merge evidence');
-  const sameCandidate = async () => (!automation || await automation.guard()) && (!current.task ||
-    acceptedCandidate(await candidateRow(current.task.id), repository)?.attempt_id === current.task.attempt_id);
+  const sameCandidate = async () => {
+    if (automation && !await automation.guard()) return false;
+    if (!current.task) return true;
+    const latest=await candidateRow(current.task.id);
+    if (current.task.authorization!=='scoped_independent_verifier')
+      return acceptedCandidate(latest,repository)?.attempt_id===current.task.attempt_id;
+    if (!automation && !deliveryWorker) return false;
+    const candidate=eligibleDeliveryCandidate(latest,repository,activeVerifierGrant(access,repository,clock()));
+    return candidate?.attempt_id===current.task.attempt_id && candidate.authorization===current.task.authorization &&
+      latest.version===current.task.delivery_task_version &&
+      await deliveryReview(query,[owner,namespace,repository],latest,candidate).then(proof=>proof?.tree===current.task.tree_sha) &&
+      activeVerifierGrant(access,repository,clock())?.task_id===current.task.id;
+  };
   if (!await sameCandidate() && !['stop', 'refresh','repair_tick','ci_tick','disarm_ci_reruns','repair_claim','integration_claim'].includes(action.op)) {
     return errors(409, 'Task acceptance changed. A new review and integration run are required');
   }
@@ -775,7 +830,8 @@ export async function integrationOperation({ db, owner, namespace, github, acces
       }
       next.publication = { id: action.operation_id, at, status: 'reserved', tree_sha: source.tree_sha, branch };
       if (!await update(next, current.version, action.operation_id, 'publication_reserved')) return conflict();
-      const response = await sameCandidate() ? await github.openCandidatePull(sourceFor(next), branch, source) : { status: 'rejected' };
+      const response = await sameCandidate() ? await github.openCandidatePull(sourceFor(next), branch, source,
+        current.task?.authorization==='scoped_independent_verifier'?sameCandidate:undefined) : { status: 'rejected' };
       next.publication = { ...next.publication, status: response.status };
       if (response.pr_number) {
         const inspected = { ...next, pr_number: response.pr_number, published_branch: branch };
@@ -823,7 +879,8 @@ export async function integrationOperation({ db, owner, namespace, github, acces
       if (!await update(next, current.version, action.operation_id, 'merge_reserved')) return conflict();
       let response = { status: 'unavailable' };
       if (await sameCandidate()) {
-        response = await github.requestMerge(next.pr_number, next.head_sha, action.method, next.evidence.queue_required, action.base_sha);
+        response = await github.requestMerge(next.pr_number, next.head_sha, action.method, next.evidence.queue_required, action.base_sha,
+          current.task?.authorization==='scoped_independent_verifier'?sameCandidate:undefined);
       }
       next.merge_attempt = { ...next.merge_attempt, ...response };
       next.version += 1;

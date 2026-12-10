@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import { generateKeyPairSync } from 'node:crypto';
 import test from 'node:test';
 import { createCommandCore } from './command-core.mjs';
 import { openCommandCoreStageConnector } from '../../../scripts/agent/command-core-stage-connector.mjs';
@@ -9,6 +10,7 @@ const fixture = [
   { id: 'aetherwake', name: 'Aetherwake', repository: 'synthetic/one', binding: 'ONE', origin: 'https://one.fixture.test' },
   { id: 'voyagewright', name: 'Voyagewright', repository: 'synthetic/two', binding: 'TWO', origin: 'https://two.fixture.test' },
 ];
+const actualRepos=fixture.map((app,index)=>({...app,repository:index?'Kgray44/treasurehuntSoT':'Kgray44/Aetherwake'}));
 const journal = JSON.parse(readFileSync(new URL('./drizzle/meta/_journal.json', import.meta.url)));
 
 function partition(t) {
@@ -28,10 +30,11 @@ function partition(t) {
   return { sqlite, DB };
 }
 
-function setup(t) {
+function setup(t,{deliveryIngress=false}={}) {
+  const applications=deliveryIngress?actualRepos:fixture;
   const one = partition(t);
   const two = partition(t);
-  for (const [part, app] of [[one, fixture[0]], [two, fixture[1]]]) {
+  for (const [part, app] of [[one, applications[0]], [two, applications[1]]]) {
     part.sqlite.prepare('INSERT INTO application_partition VALUES (1, ?, ?, ?)').run(app.id, app.repository, 'engineering');
   }
   const owner = 'synthetic-owner';
@@ -39,11 +42,21 @@ function setup(t) {
     ONE: { DB: one.DB, OBSERVATORY_TASK_ENGINE_OWNER_ID: owner, OBSERVATORY_TASK_WORKER_KEY: 'a'.repeat(64), GITHUB_READ_TOKEN: 'one-fixture' },
     TWO: { DB: two.DB, OBSERVATORY_TASK_ENGINE_OWNER_ID: owner, OBSERVATORY_TASK_WORKER_KEY: 'b'.repeat(64), GITHUB_READ_TOKEN: 'two-fixture' },
   };
+  if(deliveryIngress) Object.assign(env,{ECC_GITHUB_CHECKS_APP_ID:'123',ECC_GITHUB_CHECKS_INSTALLATION_ID:'321',
+    ECC_GITHUB_CHECKS_APP_PEM:generateKeyPairSync('rsa',{modulusLength:2048}).privateKey.export({format:'pem',type:'pkcs8'})});
   const requests = [];
   const engine = createCommandCore({
-    applications: fixture, assets: {}, trustedIdentity: request => request.headers.get('oai-authenticated-user-id'), validate: () => true, validateEvent: () => true, sourceRevision: 'd'.repeat(40),
+    applications, assets: {}, trustedIdentity: request => request.headers.get('oai-authenticated-user-id'),
+    ...(deliveryIngress?{trustedWorkerIngress:request=>request.headers.get('x-test-site-ingress')==='trusted'}:{}),
+    validate: () => true, validateEvent: () => true, sourceRevision: 'd'.repeat(40),
     fetcher: async (url, init) => {
       requests.push({ url, credential: new Headers(init?.headers).get('authorization'), method: init?.method, body: init?.body });
+      if(deliveryIngress && String(url).endsWith('/access_tokens')){
+        const {repositories}=JSON.parse(init.body);
+        return Response.json({token:'ghs_'+'g'.repeat(40),permissions:{checks:'read'},
+          expires_at:new Date(Date.now()+3600_000).toISOString(),repositories:repositories.map(name=>({full_name:'Kgray44/'+name}))},
+          {status:201});
+      }
       if (init?.method === 'PUT') return Response.json({}, { status: 201 });
       return Response.json(String(url).endsWith('/git/ref/heads/main')
         ? { ref: 'refs/heads/main', object: { sha: 'a'.repeat(40) } }
@@ -63,10 +76,50 @@ function setup(t) {
   const rpc = (app, name, args) => call(app, '/mcp', {
     jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args },
   });
-  return { call, task, rpc, requests, one, two, env };
+  const workerRPC = async (app, name, args, key) => {
+    const response=await engine.fetch(new Request(fixture[app].origin+'/worker/mcp',{method:'POST',
+      headers:{'content-type':'application/json','x-test-site-ingress':'trusted',authorization:'Bearer '+key},
+      body:JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/call',params:{name,arguments:args}})}),env);
+    return {status:response.status,body:await response.json()};
+  };
+  return { call, task, rpc, workerRPC, requests, one, two, env };
 }
 const taskFields = { title: 'Synthetic task', objective: 'Write a synthetic evidence file', primary: 'backend',
   profile_id: 'backend', criteria: ['Evidence is readable'] };
+
+test('scoped worker ingress delivers a preauthorized independently reviewed Task only in its application',async t=>{
+  const {workerRPC,one,two,env}=setup(t,{deliveryIngress:true});
+  const task='task_'+crypto.randomUUID(), attempt='attempt_'+crypto.randomUUID(), session=crypto.randomUUID();
+  const candidate='e'.repeat(40), base='a'.repeat(40), tree='f'.repeat(40);
+  const now=Date.now(), owner=env.ONE.OBSERVATORY_TASK_ENGINE_OWNER_ID;
+  for (const [part,scope,app,digit] of [[one,env.ONE,actualRepos[0],'7'],[two,env.TWO,actualRepos[1],'8']]) {
+    Object.assign(scope,{OBSERVATORY_DELIVERY_WORKER_KEY:digit.repeat(64),OBSERVATORY_INTEGRATION_PUBLISH_OWNER_ID:owner,
+      GITHUB_INTEGRATION_PUBLISH_TOKEN:'github_pat_'+digit.repeat(40),OBSERVATORY_AUTOMATIC_DELIVERY_OWNER_ID:owner,
+      OBSERVATORY_AUTOMATIC_DELIVERY_SINCE:new Date(now-60_000).toISOString(),
+      OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE:JSON.stringify([task])});
+    part.sqlite.prepare('INSERT INTO proposals(owner_id,namespace,task_id,created_at,record,version,engine) VALUES(?,?,?,?,?,?,?)')
+      .run(owner,'live',task,new Date(now).toISOString(),JSON.stringify({id:task,repository:app.repository,owner_acceptance:'not_reviewed'}),5,
+        JSON.stringify({state:'verifying',event:{operation_id:crypto.randomUUID()},attempts:[{id:attempt,executor:'codex',state:'verifying',branch:'codex/fixture',
+          session_id:session,revision:base,candidate_revision:candidate,finished_at:new Date(now).toISOString()}]}));
+    part.sqlite.prepare(`INSERT INTO verifier_reviews
+      (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,state,snapshot,report,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,'passed',?,?,?)`).run(owner,'live',app.repository,crypto.randomUUID(),task,5,attempt,candidate,
+      JSON.stringify({revision:candidate,base_revision:base,spec_version:1,implementation_session:session}),
+      JSON.stringify({outcome:'passed',tree,session_id:crypto.randomUUID()}),now);
+  }
+  const tick=(app,key)=>workerRPC(app,'delivery_v1',{application_id:fixture[app].id,
+    request:{op:'delivery_tick',operation_id:crypto.randomUUID()}},key.repeat(64));
+  const initial=(await tick(0,'7')).body.result.structuredContent;
+  assert.equal(initial.step,null,JSON.stringify(initial));
+  const grant={task_id:task,repository:actualRepos[0].repository,spec_version:1,expires_at:now+60_000};
+  env.ONE.OBSERVATORY_AUTOMATIC_DELIVERY_VERIFIER_GRANT=JSON.stringify(grant);
+  env.TWO.OBSERVATORY_AUTOMATIC_DELIVERY_VERIFIER_GRANT=JSON.stringify(grant);
+  assert.equal((await tick(0,'a')).status,403,'implementation cannot use the separate delivery role');
+  assert.equal((await tick(1,'8')).body.result.structuredContent.step,null,'same ID under another repository is not granted');
+  const observed=(await tick(0,'7')).body.result.structuredContent;
+  assert.equal(observed.step,'start');
+  assert.equal(observed.run.task.tree_sha,tree);
+});
 
 test('one engine keeps equal task IDs, credentials, and queues independent across applications', async t => {
   const { task, rpc, requests } = setup(t);

@@ -23,6 +23,20 @@ const repo = { full_name: 'Kgray44/Aetherwake', id: 42 };
 const owner = 'owner';
 const uuid = () => crypto.randomUUID();
 
+test('the final GitHub merge write rechecks scoped authorization after provider reads',async()=>{
+  let writes=0, reads=0;
+  const github=githubIntegration(async (url,init)=>{
+    if(init?.method==='PUT'){writes++;return Response.json({status:'merged'},{status:200});}
+    reads++;
+    return Response.json(String(url).endsWith('/pulls/5') ?
+      {number:5,state:'open',draft:false,head:{sha:head},base:{ref:'main',sha:base,repo}} :
+      {ref:'refs/heads/main',object:{type:'commit',sha:base}});
+  },'fixture-read','fixture-write',null,repo.full_name);
+  const result=await github.requestMerge(5,head,'squash',false,base,async()=>reads<2);
+  assert.equal(result.status,'rejected');
+  assert.equal(writes,0);
+});
+
 function policyPreviewFixture(overrides = {}) {
   const repository = overrides.repository ?? repo.full_name;
   const repoData = { ...repo, full_name: repository, private: overrides.private ?? false };
