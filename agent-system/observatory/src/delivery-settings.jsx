@@ -15,6 +15,7 @@ export function DeliverySettings({request}) {
     setBusy(true);
     try {
       const result=await request('?delivery_policy=1');
+      if (!result?.settings || !result?.capabilities || !Number.isSafeInteger(result.version)) throw Error('Delivery settings unavailable.');
       setData(result);
       setDraft(result.settings);
       setMessage('');
@@ -27,13 +28,14 @@ export function DeliverySettings({request}) {
     setBusy(true);
     try {
       const result=await request('',{op:'save_delivery_policy',expected_version:data.version,settings:draft});
+      if (!result?.settings || !result?.capabilities || !Number.isSafeInteger(result.version)) throw Error('Delivery settings unavailable.');
       setData(result);
       setDraft(result.settings);
       setMessage('Delivery settings saved.');
     } catch(error) { setMessage(error.message); }
     finally { setBusy(false); }
   }
-  const dirty=fields.some(([key])=>draft?.[key]!==data?.settings[key]);
+  const dirty=fields.some(([key])=>draft?.[key]!==data?.settings?.[key]);
   return <form className="notice delivery-settings" onSubmit={save}>
     <fieldset disabled={busy||!draft}>
       <legend>Task delivery defaults</legend>
@@ -45,7 +47,7 @@ export function DeliverySettings({request}) {
               onChange={event=>setDraft({...draft,[key]:event.target.checked})}/>
             {' '}{label}
           </label>
-          <p>{description} {data&&!data.capabilities[capability]&&'Repository authority is not configured.'}</p>
+          <p>{description} {data&&!data.capabilities?.[capability]&&'Repository authority is not configured.'}</p>
         </div>
       )}
       <button type="submit" disabled={!dirty}>Save delivery settings</button>
