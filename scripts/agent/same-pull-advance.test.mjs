@@ -1,0 +1,40 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { test } from 'node:test';
+import { samePullAdvanceArgs } from './same-pull-advance.mjs';
+
+const branch = 'aads/repair-pr/756d7521-f368-4c99-85f4-ac1695de52dc';
+const ref = 'refs/heads/' + branch;
+const git = (cwd, ...args) => execFileSync('git', ['-C', cwd, ...args], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+test('advance requires an immediate reviewed child and a dedicated repair head', () => {
+  const prior = 'a'.repeat(40), candidate = 'b'.repeat(40);
+  assert.throws(() => samePullAdvanceArgs({ branch:'main', prior, candidate, parents:[prior], remote:'origin' }));
+  assert.throws(() => samePullAdvanceArgs({ branch:'aads/integration/756d7521-f368-4c99-85f4-ac1695de52dc', prior, candidate, parents:[prior], remote:'origin' }));
+  assert.throws(() => samePullAdvanceArgs({ branch, prior, candidate, parents:['c'.repeat(40)], remote:'origin' }));
+  assert.throws(() => samePullAdvanceArgs({ branch, prior, candidate, parents:[prior, 'c'.repeat(40)], remote:'origin' }));
+});
+test('a real Git server declines a stale expected head and preserves the competing revision', t => {
+  const root = mkdtempSync(join(tmpdir(), 'ecc-same-pr-git-'));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const remote = join(root, 'remote.git');
+  git(root, 'init', '--bare', remote);
+  git(root, 'init', 'source');
+  const source = join(root, 'source');
+  git(source, 'config', 'user.name', 'ECC fixture');
+  git(source, 'config', 'user.email', 'ecc-fixture@example.invalid');
+  git(source, 'commit', '--allow-empty', '-m', 'red');
+  const prior = git(source, 'rev-parse', 'HEAD');
+  git(source, 'push', remote, prior + ':' + ref);
+  git(source, 'commit', '--allow-empty', '-m', 'reviewed repair');
+  const candidate = git(source, 'rev-parse', 'HEAD');
+  git(source, ...samePullAdvanceArgs({ branch, prior, candidate, parents:[prior], remote }));
+  assert.equal(git(remote, 'rev-parse', ref), candidate);
+  git(source, 'commit', '--allow-empty', '-m', 'competing advance');
+  const competing = git(source, 'rev-parse', 'HEAD');
+  git(source, 'push', remote, competing + ':' + ref);
+  assert.throws(() => git(source, ...samePullAdvanceArgs({ branch, prior, candidate, parents:[prior], remote })), /stale info/);
+  assert.equal(git(remote, 'rev-parse', ref), competing);
+});
