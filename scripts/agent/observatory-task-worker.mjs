@@ -148,6 +148,20 @@ function checkoutFailure(operation, error) {
   return Object.assign(failure, { checkoutFailure:true, operation, category, retryable, exitCode });
 }
 
+export function checkoutDiagnostic(checkout, durationMs) {
+  return {
+    stage:checkout.operation.startsWith('fetch from ') ? 'checkout_fetch'
+      : checkout.operation==='materialize pinned branch' ? 'checkout_materialization' : 'checkout_provisioning',
+    operation:checkout.operation, category:checkout.category, retryable:checkout.retryable,
+    duration_ms:Math.min(1_800_000,durationMs),
+    recovery_required:checkout.recoveryRequired ??
+      ['reconciliation_required','original_checkout_missing','git_lock_contention'].includes(checkout.category),
+    ...(checkout.exitCode>=0 && checkout.exitCode<=255 ? {exit_code:checkout.exitCode} : {}),
+    ...(checkout.tries ? {fetch_attempts:checkout.tries} : {}),
+  };
+}
+
+
 async function existingPrivateDirectory(path) {
   try {
     const info = await lstat(path);
@@ -291,6 +305,57 @@ export function planVoyagewrightLifecycle({root,registry,cli,task,attempt,sparse
     '--generated','node_modules,.next']};
 }
 
+function registryBusy(error) {
+  if (error?.code !== 1 || typeof error.stderr !== 'string') return false;
+  try {
+    const receipt = JSON.parse(error.stderr);
+    return receipt.operation === 'create' && receipt.error === 'REGISTRY_BUSY';
+  } catch { return false; }
+}
+
+// The lifecycle manager owns one registry and the canonical Git store.
+// Admit only one checkout at a time; released admission never waits for its Codex turn.
+export function serializeVoyagewrightAdmission() {
+  let tail = Promise.resolve();
+  return (signal, action) => {
+    let hasStarted = false;
+    let abort;
+    const cancelled = new Promise((_, reject) => {
+      abort = () => { if (!hasStarted) reject(signal.reason); };
+      signal.addEventListener('abort', abort, {once:true});
+      if (signal.aborted) abort();
+    });
+    const pending = tail.then(() => {
+      signal.throwIfAborted();
+      hasStarted = true;
+      return action();
+    });
+    tail = pending.catch(() => {});
+    return Promise.race([pending,cancelled]).finally(() => signal.removeEventListener('abort', abort));
+  };
+}
+
+// Other host tools may own the same registry briefly. REGISTRY_BUSY is emitted before
+// any reservation or worktree write; fail closed on every other CLI receipt or error.
+export async function createVoyagewrightCheckout(action, {signal, pause=sleep, budgetMs=120_000} = {}) {
+  const deadline=performance.now()+budgetMs;
+  for (let backoff=250;;backoff=Math.min(backoff*2,2000)) {
+    signal?.throwIfAborted();
+    try { return await action(); }
+    catch (error) {
+      if (!registryBusy(error)) throw error;
+      const remaining=deadline-performance.now();
+      if (remaining <= backoff) {
+        const failure=checkoutFailure('prepare checkout',{code:error.code,checkoutCategory:'git_lock_contention'});
+        failure.recoveryRequired=false;
+        failure.message='VoyageWright workspace registry remained busy. No checkout was created.';
+        throw failure;
+      }
+      await pause(backoff,undefined,{signal});
+    }
+  }
+}
+
 async function provisionVoyagewrightLifecycle(input) {
   const {root,registry,cli,task,attempt,signal,observe=(_name,action)=>action()}=input;
   const plan=planVoyagewrightLifecycle(input);
@@ -308,8 +373,8 @@ async function provisionVoyagewrightLifecycle(input) {
       throw Error('VoyageWright lifecycle requires the exact pinned main revision');
     const env={...process.env,GIT_TERMINAL_PROMPT:'0'};
     for (const key of ['AADS_TASK_WORKER_KEY','COMMAND_CORE_SITE_SERVICE_TOKEN','AADS_INTEGRATION_PUSH_TOKEN']) delete env[key];
-    await observe('checkout_materialization',()=>runFile(process.execPath,plan.args,{cwd:root,env,signal,
-      windowsHide:true,timeout:180_000,maxBuffer:128*1024}));
+    await observe('checkout_materialization',()=>createVoyagewrightCheckout(() => runFile(process.execPath,plan.args,{cwd:root,env,signal,
+      windowsHide:true,timeout:180_000,maxBuffer:128*1024}),{signal}));
   } else if (!existing.isDirectory() || existing.isSymbolicLink()) throw Error('Invalid retained VoyageWright lifecycle checkout');
   const linked=await registeredGitCheckout(plan.workspace,task.id,registry,task.repository);
   const identity=await checkoutIdentity(plan.workspace,attempt.revision,{repository:task.repository,linkedCheckout:linked});
@@ -1103,15 +1168,7 @@ export async function runClaim({ claim, send, workspace, executable, signal, adm
         : outcome?.providerStatus==='failed' ? 'Codex reported a failed turn.'
         : 'Executor or workspace failed before producing a candidate.');
       const checkout = outcome?.checkout;
-      const diagnostic = checkout && !workerSignal.aborted ? {
-        stage:checkout.operation.startsWith('fetch from ') ? 'checkout_fetch'
-          : checkout.operation==='materialize pinned branch' ? 'checkout_materialization' : 'checkout_provisioning',
-        operation:checkout.operation, category:checkout.category, retryable:checkout.retryable,
-        duration_ms:Math.min(1_800_000,outcome.checkoutDuration),
-        recovery_required:['reconciliation_required','original_checkout_missing','git_lock_contention'].includes(checkout.category),
-        ...(checkout.exitCode>=0 && checkout.exitCode<=255 ? {exit_code:checkout.exitCode} : {}),
-        ...(checkout.tries ? {fetch_attempts:checkout.tries} : {}),
-      } : null;
+      const diagnostic = checkout && !workerSignal.aborted ? checkoutDiagnostic(checkout,outcome.checkoutDuration) : null;
       const failure_kind=interruptionKind ?? (signal.aborted?'worker':workerSignal.aborted?'time_limit':
         checkout?'checkout':(outcome?.providerStatus||outcome?.modelFailure)?'provider':'worker');
       await terminal('failed', {failure,failure_kind,...(diagnostic ? {checkout_diagnostic:diagnostic} : {})});
@@ -1255,6 +1312,7 @@ async function main(configPath) {
   const { signal } = controller;
   const active = new Set();
   // Serialize local guard processes so concurrent slots cannot contend on WMI.
+  const admitVoyagewrightCheckout = serializeVoyagewrightAdmission();
   let storageCheck = Promise.resolve();
   const admitStorage = () => {
     const pending = storageCheck.then(() => checkWorkerStorage(config.storage_check, root));
@@ -1447,7 +1505,8 @@ async function main(configPath) {
               } : {}),
               ...(workspace ? {} : {prepareWorkspace:async input => {
                 if (!lifecycleManager) return provisionTaskWorkspace({root, author, gitCache, repository, sparseDirectories, ...input});
-                const provisioned=await provisionVoyagewrightLifecycle({root, sparseDirectories,...lifecycleManager,...input});
+                const provisioned=await admitVoyagewrightCheckout(input.signal, () =>
+                  provisionVoyagewrightLifecycle({root, sparseDirectories,...lifecycleManager,...input}));
                 linkedCheckout=provisioned.linkedCheckout;
                 return provisioned;
               }}),

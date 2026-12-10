@@ -70,3 +70,59 @@ test('VoyageWright lifecycle admission plans a fixed, bounded host call and reje
     assert.throws(() => planVoyagewrightLifecycle({...input,...bad}), /lifecycle/i);
   }
 });
+
+test('lifecycle admission serializes checkouts and skips aborted waiting attempts', async () => {
+  const { serializeVoyagewrightAdmission } = await import('./observatory-task-worker.mjs');
+  const admit = serializeVoyagewrightAdmission();
+  const calls = [];
+  let release;
+  const blocker = new Promise(ready => { release = ready; });
+  const cancelled = new AbortController();
+  const on = new AbortController().signal;
+  const a = admit(on, async () => { calls.push('a:start'); await blocker; calls.push('a:end'); throw Error('rejected admission'); });
+  const failed = assert.rejects(a, /rejected admission/);
+  const b = admit(cancelled.signal, () => calls.push('b'));
+  const aborted = assert.rejects(b, { name: 'AbortError' });
+  const c = admit(on, () => calls.push('c'));
+  cancelled.abort();
+  await aborted;
+  assert.deepEqual(calls, ['a:start']);
+  release();
+  await Promise.all([failed,c]);
+  assert.deepEqual(calls, ['a:start','a:end','c']);
+});
+
+test('only an exact pre-mutation registry-busy receipt is retried', async () => {
+  const { createVoyagewrightCheckout } = await import('./observatory-task-worker.mjs');
+  const signal = new AbortController().signal;
+  const busy = Object.assign(Error('busy'), { code:1, stderr:'{"operation":"create","error":"REGISTRY_BUSY"}\n' });
+  let calls = 0, waits = 0;
+  const delays = async () => { waits++; };
+  assert.equal(await createVoyagewrightCheckout(async () => {
+    if (++calls < 3) throw busy;
+    return 'created';
+  }, {signal, pause:delays}), 'created');
+  assert.deepEqual([calls,waits], [3,2]);
+  for (const receipt of ['{"operation":"create","error":"AGGREGATE_LIMIT"}','other REGISTRY_BUSY error','{"operation":"retire","error":"REGISTRY_BUSY"}']) {
+    calls = 0;
+    await assert.rejects(createVoyagewrightCheckout(async () => {
+      calls++; throw Object.assign(Error('stop'), {code:1, stderr:receipt});
+    }, {signal,pause:delays}), /stop/);
+    assert.equal(calls,1);
+  }
+});
+
+test('exhausted registry admission is a valid retryable diagnostic without a recovery obligation', async () => {
+  const { createVoyagewrightCheckout, checkoutDiagnostic } = await import('./observatory-task-worker.mjs');
+  const { validCheckoutDiagnostic } = await import('../../agent-system/observatory/checkout-diagnostic.mjs');
+  const busy = Object.assign(Error('busy'), { code:1, stderr:'{"operation":"create","error":"REGISTRY_BUSY"}\n' });
+  await assert.rejects(createVoyagewrightCheckout(async () => { throw busy; }, {budgetMs:0}), checkout => {
+    const diagnostic = checkoutDiagnostic(checkout, 0);
+    assert.equal(validCheckoutDiagnostic(diagnostic), true);
+    assert.equal(diagnostic.category, 'git_lock_contention');
+    assert.equal(diagnostic.retryable, true);
+    assert.equal(diagnostic.recovery_required, false);
+    assert.match(checkout.message, /workspace registry remained busy.*No checkout was created/);
+    return true;
+  });
+});
