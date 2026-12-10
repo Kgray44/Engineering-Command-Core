@@ -126,3 +126,66 @@ test('exhausted registry admission is a valid retryable diagnostic without a rec
     return true;
   });
 });
+
+test('claim burst is bounded and a later healthy poll replays the original ID', async () => {
+  const { createLocalClaimDispatch } = await import('./observatory-task-worker.mjs');
+  const calls = [];
+  let ids = 0;
+  const dispatch = createLocalClaimDispatch({ makeRequest: () => ({ request: { op:'claim', operation_id:'claim-'+(++ids) }, recoveryKey:'key-'+ids }),
+    send:async request=>{
+      calls.push(request.operation_id);
+      if (calls.length < 4) throw Object.assign(Error('connection lost'), {code:'connector_tool_timeout'});
+      return { claim: calls.length===4 ? { attempt:{ id:'exact-attempt' } } : null };
+    }, pause:async()=>{}, signal:new AbortController().signal });
+  await assert.rejects(dispatch(), /connection lost/);
+  assert.deepEqual(calls, ['claim-1','claim-1','claim-1']);
+  const resolved = await dispatch();
+  assert.equal(resolved.recoveryKey, 'key-1');
+  assert.equal(resolved.result.claim.attempt.id, 'exact-attempt');
+  assert.equal((await dispatch()).result.claim, null);
+  assert.deepEqual(calls, ['claim-1','claim-1','claim-1','claim-1','claim-2']);
+});
+
+test('local checkout refresh retries temporary Git errors, never credentials or reserve errors', async () => {
+  const { refreshVoyagewrightMain } = await import('./observatory-task-worker.mjs');
+  const reset=()=>Object.assign(Error('fetch failed'),{code:128,stderr:'connection reset'});
+  let calls=0;
+  const observed=[];
+  await refreshVoyagewrightMain(async()=>{
+    if (++calls<3) throw reset();
+  },{pause:async ms=>observed.push(ms)});
+  assert.deepEqual([calls,observed],[3,[500,1000]]);
+  for (const stderr of ['Authentication failed','No space left on device','not our ref','unrecognized failure']) {
+    calls=0;
+    await assert.rejects(refreshVoyagewrightMain(async()=>{
+      calls++; throw Object.assign(Error('fetch failed'),{code:128,stderr});
+    },{pause:async()=>{throw Error('unexpected retry');}}), error=>error.operation==='fetch from configured origin'&&error.tries===1);
+    assert.equal(calls,1);
+  }
+  calls=0;
+  await assert.rejects(refreshVoyagewrightMain(async()=>{calls++;throw reset();},{pause:async()=>{}}),
+    error=>error.category==='temporary_transport'&&error.tries===3);
+  assert.equal(calls,3);
+});
+
+test('repeated registry contention has a hard attempt limit even when pauses are immediate', async () => {
+  const { createVoyagewrightCheckout } = await import('./observatory-task-worker.mjs');
+  const busy = Object.assign(Error('busy'), { code:1, stderr:'{"operation":"create","error":"REGISTRY_BUSY"}' });
+  let attempts=0;
+  await assert.rejects(createVoyagewrightCheckout(async()=>{
+    if (++attempts>20) throw Error('attempt limit exceeded');
+    throw busy;
+  },{pause:async()=>{}}),/registry remained busy/);
+  assert.equal(attempts,20);
+});
+
+test('a forbidden claim stops immediately and never retries credentials', async () => {
+  const { createLocalClaimDispatch } = await import('./observatory-task-worker.mjs');
+  let calls=0;
+  const dispatch=createLocalClaimDispatch({makeRequest:()=>({request:{op:'claim'}}),send:async()=>{
+    calls++;
+    throw Object.assign(Error('forbidden'),{status:403});
+  },pause:async()=>{throw Error('unexpected retry');}});
+  await assert.rejects(dispatch(), /forbidden/);
+  assert.equal(calls,1);
+});
