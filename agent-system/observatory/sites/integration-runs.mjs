@@ -19,7 +19,7 @@ const repairBackoff = 30_000;
 const maxEvents = 100;
 const transferLeaseMs = 3 * 60_000;
 const repairWorkerOps = new Set(['repair_tick', 'repair_claim', 'repair_begin', 'repair_status', 'repair_report']);
-export const integrationWorkerOps = new Set(['delivery_tick', 'integration_claim', 'integration_begin', 'integration_report', 'ci_tick', ...repairWorkerOps]);
+export const integrationWorkerOps = new Set(['integration_claim', 'integration_begin', 'integration_report', 'ci_tick', ...repairWorkerOps]);
 const sourceFor = run => run.reviewed_source ?? run.task;
 const branchFor = run => 'aads/integration/' + (run.reviewed_source?.repair_id ?? run.id);
 const repairsUsed = run => (run.source_repairs?.length ?? 0) + (run.repair_attempts?.length ?? 0);
@@ -210,7 +210,7 @@ function actionFor(body) {
 
 
 async function tickDelivery(context) {
-  const {db,owner,namespace,repository,access,body,now}=context;
+  const {db,owner,namespace,repository,access,body,now,clock}=context;
   const requested=body.task_ids;
   if (!uuid(body.operation_id) || (requested!==undefined &&
       (!Array.isArray(requested)||requested.length>50||!requested.every(taskId)))) return errors(400,'Invalid delivery poll');
@@ -257,11 +257,13 @@ async function tickDelivery(context) {
     }
     if (!action) continue;
     const guard=async()=>{
+      if(task.authorization==='scoped_independent_verifier' && !activeVerifierGrant(access,repository,clock())) return false;
       const active=await deliveryPolicy({...context,worker:false,body:{op:'delivery_policy'}});
       if(active.status!==200 || active.body.version!==policy.body.version) return false;
       const latest=await query('SELECT version,record,engine FROM proposals WHERE owner_id=? AND namespace=? AND task_id=?',
         owner,namespace,task.id).first();
-      return latest?.version===row.version&&await deliveryReview(query,args,latest,task).then(proof=>proof?.tree===reviewed.tree);
+      return latest?.version===row.version&&await deliveryReview(query,args,latest,task).then(proof=>proof?.tree===reviewed.tree)&&
+        (task.authorization!=='scoped_independent_verifier'||Boolean(activeVerifierGrant(access,repository,clock())));
     };
     if (!await guard()) continue;
     const response=await integrationOperation({...context,worker:false,
@@ -271,9 +273,12 @@ async function tickDelivery(context) {
   return success({step:null});
 }
 
-export async function integrationOperation({ db, owner, namespace, github, access, rerunJob, worker = false, body, repository = REPO, now = Date.now(), automation, deliveryWorker=false }) {
+export async function integrationOperation({db,owner,namespace,github,access,rerunJob,worker=false,body,
+  repository=REPO,now,clock=now===undefined?Date.now:()=>now,automation,deliveryWorker=false}) {
+  now ??= clock();
   if (['delivery_policy','save_delivery_policy'].includes(body?.op)) return deliveryPolicy({db,owner,namespace,repository,access,worker,body});
-  if (body?.op === 'delivery_tick') return worker ? tickDelivery({db,owner,namespace,repository,access,body,github,rerunJob,now}) : errors(403,'Executor authorization required');
+  if (body?.op === 'delivery_tick') return worker && deliveryWorker ?
+    tickDelivery({db,owner,namespace,repository,access,body,github,rerunJob,now,clock}) : errors(403,'Delivery executor authorization required');
   const scope = [owner, namespace];
   const query = (sql, ...args) => db.prepare(sql).bind(...args);
   const get = async id => decode(await query(
@@ -297,7 +302,8 @@ export async function integrationOperation({ db, owner, namespace, github, acces
     const scoped = scopedDeliveryTasks(access, requested);
     return Boolean(run?.repository === repository && taskId(run.task?.id) &&
       Date.parse(access.automatic_delivery_since) <= now &&
-      (scoped === null || scoped.includes(run.task.id)));
+      (scoped === null || scoped.includes(run.task.id)) &&
+      (run.task.authorization!=='scoped_independent_verifier' || activeVerifierGrant(access,repository,clock())?.task_id===run.task.id));
   }
   async function deliveryTransferAllowed() {
     if (!deliveryWorker) return true;
@@ -465,10 +471,11 @@ export async function integrationOperation({ db, owner, namespace, github, acces
     if (current.task.authorization!=='scoped_independent_verifier')
       return acceptedCandidate(latest,repository)?.attempt_id===current.task.attempt_id;
     if (!automation && !deliveryWorker) return false;
-    const candidate=eligibleDeliveryCandidate(latest,repository,activeVerifierGrant(access,repository,now));
+    const candidate=eligibleDeliveryCandidate(latest,repository,activeVerifierGrant(access,repository,clock()));
     return candidate?.attempt_id===current.task.attempt_id && candidate.authorization===current.task.authorization &&
       latest.version===current.task.delivery_task_version &&
-      await deliveryReview(query,[owner,namespace,repository],latest,candidate).then(proof=>proof?.tree===current.task.tree_sha);
+      await deliveryReview(query,[owner,namespace,repository],latest,candidate).then(proof=>proof?.tree===current.task.tree_sha) &&
+      activeVerifierGrant(access,repository,clock())?.task_id===current.task.id;
   };
   if (!await sameCandidate() && !['stop', 'refresh','repair_tick','ci_tick','disarm_ci_reruns','repair_claim','integration_claim'].includes(action.op)) {
     return errors(409, 'Task acceptance changed. A new review and integration run are required');

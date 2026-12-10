@@ -103,19 +103,20 @@ for (const verifierGranted of [false,true]) test('delivery poll versions exact c
     },
   };
   const run=(body,extra={})=>integrationOperation({db,owner:'owner',namespace:'live',repository:repo,access,body,github,now,...extra});
-  const tick=(extra={})=>run({op:'delivery_tick',operation_id:crypto.randomUUID(),...extra},{worker:true});
+  const tick=(extra={})=>run({op:'delivery_tick',operation_id:crypto.randomUUID(),...extra},{worker:true,deliveryWorker:true});
   assert.equal((await run({op:'delivery_tick',operation_id:crypto.randomUUID()})).status,403);
+  assert.equal((await run({op:'delivery_tick',operation_id:crypto.randomUUID()}, {worker:true})).status,403);
   addReview(3); // review is too old for this Task version
   assert.equal((await tick()).body.step,null);
   addReview(4);
-  assert.equal((await run({op:'delivery_tick',operation_id:crypto.randomUUID()}, {worker:true,access:{...access,automatic_delivery_tasks:[]}})).body.step,null);
+  assert.equal((await run({op:'delivery_tick',operation_id:crypto.randomUUID()}, {worker:true,deliveryWorker:true,access:{...access,automatic_delivery_tasks:[]}})).body.step,null);
   assert.equal((await tick({task_ids:['task_'+crypto.randomUUID()]})).body.step,null);
   if (verifierGranted) {
     assert.equal((await tick()).body.step,null,'independent review alone cannot authorize publication');
     access.automatic_delivery_verifier_grant={task_id:task,repository:repo,spec_version:1,expires_at:now+3600_000};
     assert.equal((await tick()).body.step,null,'preauthorizing delivery does not allow a stale Verifier report');
     addReview(5);
-    assert.equal((await run({op:'delivery_tick',operation_id:crypto.randomUUID()}, {worker:true,
+    assert.equal((await run({op:'delivery_tick',operation_id:crypto.randomUUID()}, {worker:true,deliveryWorker:true,
       access:{...access,automatic_delivery_verifier_grant:{...access.automatic_delivery_verifier_grant,spec_version:2}}})).body.step,null);
   }
   const registered=await tick();
@@ -140,7 +141,10 @@ for (const verifierGranted of [false,true]) test('delivery poll versions exact c
     const expired=await run({op:'integration_begin',operation_id:crypto.randomUUID(),id:job.integration_id,
       expected_version:job.version,claim_id:job.claim_id,worker_id,tree_sha:tree},{worker:true,deliveryWorker:true,
       access:{...access,automatic_delivery_verifier_grant:{...access.automatic_delivery_verifier_grant,expires_at:now}}});
-    assert.equal(expired.status,409,'an expired grant cannot authorize transfer');
+    assert.equal(expired.status,403,'an expired grant cannot authorize transfer');
+    const expiredReplay=await run(claim,{worker:true,deliveryWorker:true,
+      access:{...access,automatic_delivery_verifier_grant:{...access.automatic_delivery_verifier_grant,expires_at:now}}});
+    assert.equal(expiredReplay.body.job,null,'an expired grant cannot replay a transfer lease');
   }
   assert.equal((await run({op:'save_delivery_policy',expected_version:0,settings:{...all,auto_pr:false}})).status,200);
   assert.equal((await host('integration_begin',job.version,{tree_sha:tree})).status,409);
@@ -154,6 +158,18 @@ for (const verifierGranted of [false,true]) test('delivery poll versions exact c
   const verified=await host('integration_report',sending.body.run.version,{status:'submitted'});
   assert.equal(verified.body.run.transfer.status,'verified');
   now+=30_001;
+  if(verifierGranted) {
+    let observedClock=now;
+    const expiredInFlight=await run({op:'delivery_tick',operation_id:crypto.randomUUID()},{
+      worker:true,deliveryWorker:true,clock:()=>observedClock,
+      github:{...github,publicationSource:async everywhere=>{
+        observedClock=access.automatic_delivery_verifier_grant.expires_at;
+        return github.publicationSource(everywhere);
+      }},
+    });
+    assert.ok(expiredInFlight.status>=400 || expiredInFlight.body.step===null);
+    assert.equal(opened,0,'a grant expiring during GitHub lookup cannot open a PR');
+  }
   const published=await tick();
   assert.equal(published.body.step,'publish');
   assert.equal(opened,1);
