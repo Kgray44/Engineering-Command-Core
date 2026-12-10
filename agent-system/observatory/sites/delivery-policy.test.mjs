@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
 import { readFileSync } from 'node:fs';
-import { integrationOperation } from './integration-runs.mjs';
+import { integrationAccess, integrationOperation } from './integration-runs.mjs';
 import { githubIntegration } from './github-integration.mjs';
 
 const all = { auto_ci:true, auto_pr:true, auto_merge:true };
@@ -77,7 +77,7 @@ test('delivery poll versions the same candidate through publication and protecte
   const task='task_'+crypto.randomUUID(), attempt='attempt_'+crypto.randomUUID(), implementation=crypto.randomUUID();
   let now=Date.parse('2026-12-10T14:01:00.000Z'), opened=0, merges=0;
   let state='checking',uploaded=false;
-  const access={automatic_delivery_enabled:true,automatic_delivery_since:'2026-12-10T14:00:00.000Z',
+  const access={automatic_delivery_enabled:true,automatic_delivery_since:'2026-12-10T14:00:00.000Z', automatic_delivery_tasks:[task],
     publish_enabled:true, merge_enabled:true, ci_enabled:true,transfer_enabled:true};
   const taskRecord={id:task,repository:repo,owner_acceptance:'accepted'};
   const engine={state:'completed',event:{operation_id:crypto.randomUUID()},accepted_at:new Date(now).toISOString(),attempts:[{
@@ -108,6 +108,7 @@ test('delivery poll versions the same candidate through publication and protecte
   addReview(3); // review is too old for this Task version
   assert.equal((await tick()).body.step,null);
   addReview(4);
+  assert.equal((await run({op:'delivery_tick',operation_id:crypto.randomUUID()}, {worker:true,access:{...access,automatic_delivery_tasks:[]}})).body.step,null);
   assert.equal((await tick({task_ids:['task_'+crypto.randomUUID()]})).body.step,null);
   const registered=await tick();
   assert.equal(registered.body.step,'start');
@@ -117,7 +118,9 @@ test('delivery poll versions the same candidate through publication and protecte
   const worker_id=crypto.randomUUID();
   const claim={op:'integration_claim',operation_id:crypto.randomUUID(),worker_id};
   assert.equal((await run(claim,{worker:true})).body.job,null,'ordinary Task worker cannot take autonomous custody');
+  assert.equal((await run(claim,{worker:true,deliveryWorker:true,access:{...access,automatic_delivery_tasks:[]}})).body.job,null);
   const {job}=(await run(claim,{worker:true,deliveryWorker:true})).body;
+  assert.equal((await run(claim,{worker:true,deliveryWorker:true,access:{...access,automatic_delivery_tasks:[]}})).body.job,null,'revocation also blocks a claim replay');
   assert.equal(job.task.head_sha,candidate);
   assert.equal(job.task.tree_sha,tree);
   const host=(op,expected_version,values)=>run({op,operation_id:crypto.randomUUID(),id:job.integration_id,
@@ -125,6 +128,9 @@ test('delivery poll versions the same candidate through publication and protecte
   assert.equal((await run({op:'save_delivery_policy',expected_version:0,settings:{...all,auto_pr:false}})).status,200);
   assert.equal((await host('integration_begin',job.version,{tree_sha:tree})).status,409);
   assert.equal((await run({op:'save_delivery_policy',expected_version:1,settings:all})).status,200);
+  const wrong=await run({op:'integration_begin',operation_id:crypto.randomUUID(),id:job.integration_id,
+    claim_id:job.claim_id,worker_id,expected_version:job.version,tree_sha:tree},{worker:true,deliveryWorker:true,access:{...access,automatic_delivery_tasks:[]}});
+  assert.equal(wrong.status,403);
   const sending=await host('integration_begin',job.version,{tree_sha:tree});
   assert.equal(sending.body.run.transfer.status,'sending');
   uploaded=true;
@@ -180,4 +186,17 @@ test('landed CI requires matching tree and a native push job on the exact main r
   assert.equal((await verify()).reason,'landed_tree_differs');
   returnedTree=tree;result='failure';
   assert.equal((await verify()).state,'failed');
+});
+
+test('scheduled writes default to no Tasks and only allow an explicit bounded scope',()=>{
+  const id='task_'+crypto.randomUUID();
+  const env={GITHUB_INTEGRATION_PUBLISH_TOKEN:'github_pat_'+'a'.repeat(30),
+    OBSERVATORY_INTEGRATION_PUBLISH_OWNER_ID:'owner',OBSERVATORY_AUTOMATIC_DELIVERY_OWNER_ID:'owner',
+    OBSERVATORY_AUTOMATIC_DELIVERY_SINCE:'2026-12-10T00:00:00Z'};
+  const scope=value=>integrationAccess({...env,OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE:value},'owner','live')
+    .automatic_delivery_tasks;
+  for(const value of [undefined,'','*','["*"]',JSON.stringify([id,id]),'not-json']) assert.deepEqual(scope(value),[]);
+  assert.deepEqual(scope(JSON.stringify([id])),[id]);
+  assert.equal(scope('all'),null);
+  assert.equal(integrationAccess(env,'other','live').automatic_delivery_enabled,undefined);
 });
