@@ -42,6 +42,22 @@ function applyEvidence(run, evidence) {
   run.state = evidence.state;
 }
 
+function configuredDeliveryTasks(value) {
+  if (value === 'all') return null;
+  if (typeof value !== 'string' || value.length > 1000) return [];
+  try {
+    const ids = JSON.parse(value);
+    return Array.isArray(ids) && ids.length <= 2 && ids.every(taskId) &&
+      new Set(ids).size === ids.length ? ids : [];
+  } catch { return []; }
+}
+
+function scopedDeliveryTasks(access, requested) {
+  const allowed = access.automatic_delivery_tasks;
+  return allowed === null ? requested ?? null :
+    Array.isArray(allowed) ? allowed.filter(id => !requested || requested.includes(id)) : [];
+}
+
 export function integrationAccess(env, owner, namespace) {
   const token = env.GITHUB_INTEGRATION_MERGE_TOKEN;
   const publishToken = env.GITHUB_INTEGRATION_PUBLISH_TOKEN;
@@ -58,7 +74,8 @@ export function integrationAccess(env, owner, namespace) {
     ...(namespace === 'live' && (enabled || publish) && env.OBSERVATORY_AUTOMATIC_DELIVERY_OWNER_ID === owner &&
       typeof env.OBSERVATORY_AUTOMATIC_DELIVERY_SINCE === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(env.OBSERVATORY_AUTOMATIC_DELIVERY_SINCE) &&
       Number.isFinite(Date.parse(env.OBSERVATORY_AUTOMATIC_DELIVERY_SINCE)) ?
-      { automatic_delivery_enabled:true, automatic_delivery_since:new Date(env.OBSERVATORY_AUTOMATIC_DELIVERY_SINCE).toISOString() } : {}),
+      { automatic_delivery_enabled:true, automatic_delivery_since:new Date(env.OBSERVATORY_AUTOMATIC_DELIVERY_SINCE).toISOString(),
+        automatic_delivery_tasks:configuredDeliveryTasks(env.OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE) } : {}),
     ...(namespace === 'live' && env.OBSERVATORY_INTEGRATION_SOURCE_REPAIR_OWNER_ID === owner ? { repair_enabled: true } : {}) };
 }
 
@@ -147,10 +164,12 @@ function actionFor(body) {
 
 async function tickDelivery(context) {
   const {db,owner,namespace,repository,access,body,now}=context;
-  const scoped=body.task_ids;
-  if (!uuid(body.operation_id) || (scoped!==undefined &&
-      (!Array.isArray(scoped)||scoped.length>50||!scoped.every(taskId)))) return errors(400,'Invalid delivery poll');
+  const requested=body.task_ids;
+  if (!uuid(body.operation_id) || (requested!==undefined &&
+      (!Array.isArray(requested)||requested.length>50||!requested.every(taskId)))) return errors(400,'Invalid delivery poll');
   if (!access.automatic_delivery_enabled||namespace!=='live') return errors(403,'Autonomous delivery worker unavailable');
+  const scoped=scopedDeliveryTasks(access,requested);
+  if (scoped?.length===0 || Date.parse(access.automatic_delivery_since)>now) return success({step:null});
   const policy=await deliveryPolicy({...context,worker:false,body:{op:'delivery_policy'}});
   if (policy.status!==200) return policy;
   const {settings,capabilities}=policy.body;
@@ -238,6 +257,13 @@ export async function integrationOperation({ db, owner, namespace, github, acces
       !['integration_claim','integration_begin','integration_report'].includes(body?.op))) {
     return errors(403,'Automatic transfer worker unavailable');
   }
+  function deliveryTransferInScope(run, requested) {
+    if (!deliveryWorker) return true;
+    const scoped = scopedDeliveryTasks(access, requested);
+    return Boolean(run?.repository === repository && taskId(run.task?.id) &&
+      Date.parse(access.automatic_delivery_since) <= now &&
+      (scoped === null || scoped.includes(run.task.id)));
+  }
   async function deliveryTransferAllowed() {
     if (!deliveryWorker) return true;
     const policy=await deliveryPolicy({db,owner,namespace,repository,access,worker:false,body:{op:'delivery_policy'}});
@@ -275,7 +301,7 @@ export async function integrationOperation({ db, owner, namespace, github, acces
     if (previous) {
       const run = await get(previous.integration_id);
       if (tick) return success({ run, replayed:true });
-      if (deliveryWorker && run?.policy?.approval!=='verified_delivery_defaults') return success({job:null});
+      if (deliveryWorker && (run?.policy?.approval!=='verified_delivery_defaults' || !deliveryTransferInScope(run,body.task_ids))) return success({job:null});
       const job = run && (repairing ? activeRepair(run) : run.transfer);
       return job?.worker_id === body.worker_id && job.claim_id === body.operation_id &&
         job.status === 'claimed' && Date.parse(job.expires_at) > now
@@ -290,7 +316,7 @@ export async function integrationOperation({ db, owner, namespace, github, acces
     tick ? tickPolicy+'.status' : repairing ? '$.source_repairs[#-1].status' : '$.transfer.status',
     tick ? 'armed' : 'queued', Number(tick), tickPolicy+'.next_poll_at', now).all();
     const run = pending.results.map(decode).find(item => (deliveryWorker ? item.policy?.approval==='verified_delivery_defaults' :
-      item.policy?.approval!=='verified_delivery_defaults') && (!body.task_ids || body.task_ids.includes(item.task?.id)));
+      item.policy?.approval!=='verified_delivery_defaults') && deliveryTransferInScope(item,body.task_ids) && (!body.task_ids || body.task_ids.includes(item.task?.id)));
     if (!run) return success({ job: null });
     body = { ...body, id: run.id, expected_version: run.version };
   }
@@ -321,7 +347,9 @@ export async function integrationOperation({ db, owner, namespace, github, acces
     const previous = await receipt(action.operation_id);
     if (!previous) return null;
     if (JSON.parse(previous.event).digest !== digest) return errors(409, 'Operation identity already used');
-    return success({ access, run: await get(previous.integration_id), replayed: true });
+    const priorRun = await get(previous.integration_id);
+    if (!deliveryTransferInScope(priorRun)) return errors(403,'Task is outside the automatic delivery scope');
+    return success({ access, run: priorRun, replayed: true });
   };
   const previous = await replay();
   if (previous) return previous;
@@ -380,6 +408,7 @@ export async function integrationOperation({ db, owner, namespace, github, acces
 
   const current = await get(action.id);
   if (!current) return errors(404, 'Integration run not found');
+  if (!deliveryTransferInScope(current)) return errors(403,'Task is outside the automatic delivery scope');
   if (worker && (deliveryWorker !== (current.policy?.approval==='verified_delivery_defaults'))) return errors(403,'Transfer authority does not match the run');
   if (current.version !== action.expected_version) return conflict();
   if (action.op==='verify_landed') {
