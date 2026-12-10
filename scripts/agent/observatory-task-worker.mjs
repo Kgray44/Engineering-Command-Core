@@ -339,13 +339,13 @@ export function serializeVoyagewrightAdmission() {
 // any reservation or worktree write; fail closed on every other CLI receipt or error.
 export async function createVoyagewrightCheckout(action, {signal, pause=sleep, budgetMs=120_000} = {}) {
   const deadline=performance.now()+budgetMs;
-  for (let backoff=250;;backoff=Math.min(backoff*2,2000)) {
+  for (let tries=1,backoff=250;;tries++,backoff=Math.min(backoff*2,8000)) {
     signal?.throwIfAborted();
     try { return await action(); }
     catch (error) {
       if (!registryBusy(error)) throw error;
       const remaining=deadline-performance.now();
-      if (remaining <= backoff) {
+      if (tries>=20 || remaining<=backoff) {
         const failure=checkoutFailure('prepare checkout',{code:error.code,checkoutCategory:'git_lock_contention'});
         failure.recoveryRequired=false;
         failure.message='VoyageWright workspace registry remained busy. No checkout was created.';
@@ -354,6 +354,49 @@ export async function createVoyagewrightCheckout(action, {signal, pause=sleep, b
       await pause(backoff,undefined,{signal});
     }
   }
+}
+
+// Fetching the same fixed remote ref is idempotent and precedes workspace creation.
+export async function refreshVoyagewrightMain(action, {signal, pause=sleep} = {}) {
+  for (let tries=1;;tries++) {
+    signal?.throwIfAborted();
+    try { return await action(); }
+    catch (error) {
+      signal?.throwIfAborted();
+      const failure=checkoutFailure('fetch from configured origin',error);
+      failure.tries=tries;
+      if (!failure.retryable || tries>=3) throw failure;
+      await pause(500*tries,undefined,{signal});
+    }
+  }
+}
+
+// A claim reply can be lost after the service admitted it. Keep the request
+// and recovery key together until a definitive response, including across polls.
+// Each poll tries at most three sends; later polls reconcile, not admit anew.
+export function createLocalClaimDispatch({makeRequest,send,signal,pause=sleep}) {
+  let pending;
+  return async () => {
+    signal?.throwIfAborted();
+    pending ??= makeRequest();
+    for (let tries=1;;tries++) {
+      signal?.throwIfAborted();
+      try {
+        const result=await send(pending.request,{signal});
+        const {recoveryKey}=pending;
+        pending=undefined;
+        return {result,recoveryKey};
+      } catch (error) {
+        signal?.throwIfAborted();
+        const status=error?.status;
+        const retryable=!Number.isInteger(status)||status>=500||status===408||status===429||
+          (status===409&&error.code==='task_version_conflict');
+        if (!retryable) { pending=undefined; throw error; }
+        if (tries>=3) throw error;
+        await pause(350*tries,undefined,{signal});
+      }
+    }
+  };
 }
 
 async function provisionVoyagewrightLifecycle(input) {
@@ -366,13 +409,15 @@ async function provisionVoyagewrightLifecycle(input) {
       !(await lstat(cli)).isFile()) throw Error('VoyageWright host lifecycle identity did not match');
   const existing=await lstat(plan.workspace).catch(error=>{if(error.code!=='ENOENT')throw error;return null;});
   if (!existing) {
+    const env={...process.env,GIT_TERMINAL_PROMPT:'0'};
+    for (const key of ['AADS_TASK_WORKER_KEY','COMMAND_CORE_SITE_SERVICE_TOKEN','AADS_INTEGRATION_PUSH_TOKEN']) delete env[key];
     if ((await git(canonical,'rev-parse','refs/remotes/origin/main'))!==attempt.revision) {
-      await observe('checkout_fetch',()=>git(canonical,'fetch','--no-tags','--filter=blob:none','origin','main:refs/remotes/origin/main'));
+      await observe('checkout_fetch',()=>refreshVoyagewrightMain(() => runFile('git', [
+        '--no-optional-locks','-C',canonical,'fetch','--no-tags','--filter=blob:none','origin','main:refs/remotes/origin/main',
+      ], {windowsHide:true,timeout:30_000,maxBuffer:64*1024,signal,env}),{signal}));
     }
     if ((await git(canonical,'rev-parse','refs/remotes/origin/main'))!==attempt.revision)
       throw Error('VoyageWright lifecycle requires the exact pinned main revision');
-    const env={...process.env,GIT_TERMINAL_PROMPT:'0'};
-    for (const key of ['AADS_TASK_WORKER_KEY','COMMAND_CORE_SITE_SERVICE_TOKEN','AADS_INTEGRATION_PUSH_TOKEN']) delete env[key];
     await observe('checkout_materialization',()=>createVoyagewrightCheckout(() => runFile(process.execPath,plan.args,{cwd:root,env,signal,
       windowsHide:true,timeout:180_000,maxBuffer:128*1024}),{signal}));
   } else if (!existing.isDirectory() || existing.isSymbolicLink()) throw Error('Invalid retained VoyageWright lifecycle checkout');
@@ -1455,6 +1500,13 @@ async function main(configPath) {
       }
     }
   }
+  const claimNext=createLocalClaimDispatch({send,signal,makeRequest:()=>{
+    const recoveryKey=appServer?randomBytes(32).toString('hex'):undefined;
+    return {recoveryKey,request:{op:'claim',operation_id:randomUUID(),worker_id:workerId,conversation_continuation:appServer,
+      ...(appServer?{execution_selectors:true}:{}),
+      ...(recoveryKey?{recovery_commitment:createHash('sha256').update(recoveryKey).digest('hex')}:{}),
+      live_addenda:appServer,separate_execution_notes:true,...(scope?{task_ids:scope}:{})}};
+  }});
   try {
     while (!signal.aborted) {
       if (active.size < taskExecutionCapacity) {
@@ -1466,15 +1518,7 @@ async function main(configPath) {
           })) continue;
           // Do not spend a new claim's lease on local App Server startup.
           await control.ready(signal);
-          const recoveryKey=appServer?randomBytes(32).toString('hex'):undefined;
-          const request = { op:'claim', operation_id:randomUUID(), worker_id:workerId, conversation_continuation:appServer,
-            ...(appServer?{execution_selectors:true}:{}),
-            ...(recoveryKey?{recovery_commitment:createHash('sha256').update(recoveryKey).digest('hex')}:{}),
-            live_addenda:appServer, separate_execution_notes:true, ...(scope ? { task_ids:scope } : {}) };
-          const result = await send(request).catch(error => {
-            if (error.status && error.status < 500) throw error;
-            return send(request);
-          });
+          const {result,recoveryKey}=await claimNext();
           if (result.claim && result.claim.task.repository !== repository) throw Error('Claim repository differs from the configured application');
           if (result.claim && !signal.aborted) {
             const workspace = workspaces.get(result.claim.task.id);

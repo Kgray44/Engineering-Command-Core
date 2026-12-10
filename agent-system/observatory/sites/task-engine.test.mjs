@@ -428,6 +428,45 @@ test('four concurrent claims fence a fifth until an active attempt releases its 
   assert.equal((await claim()).body.claim.task.id, waiting[0].task.id);
 });
 
+test('an offline queue survives and lost reconnect receipts do not consume more execution slots', async t => {
+  const { createLocalClaimDispatch }=await import('../../../scripts/agent/observatory-task-worker.mjs');
+  const { call,register,command,get,advance }=setup(t,{selectorsEnabled:true});
+  const tasks=[];
+  for (let i=0;i<4;i++) {
+    const item=await register('offline queue '+i);
+    await command(item,'admit',{executor:'codex',execution_model:'gpt-6.2-sol',execution_thinking:'high'});
+    tasks.push(item);
+  }
+  advance(8*60*60_000);
+  for (const task of tasks) {
+    const before=await get(task);
+    assert.equal(before.lifecycle.state,'ready');
+    assert.deepEqual(before.attempts,[]);
+  }
+  let sends=0;
+  const reconnect=createLocalClaimDispatch({makeRequest:()=>({request:{op:'claim',operation_id:crypto.randomUUID(),
+    execution_selectors:true}}),pause:async()=>{},send:async request=>{
+    const receipt=await call(request,'worker');
+    if (++sends<=3) throw Object.assign(Error('claim receipt lost'),{code:'connector_tool_timeout'});
+    assert.equal(receipt.status,200);
+    return receipt.body;
+  }});
+  await assert.rejects(reconnect(),/claim receipt lost/);
+  const interim=await Promise.all(tasks.map(get));
+  assert.equal(interim.filter(item=>item.attempts.length===1).length,1);
+  const claims=[];
+  for (let i=0;i<4;i++) {
+    const { result:{claim} }=await reconnect();
+    assert.equal(claim.attempt.execution_model,'gpt-6.2-sol');
+    assert.equal(claim.attempt.execution_thinking,'high');
+    claims.push(claim);
+  }
+  assert.equal(new Set(claims.map(claim=>claim.task.id)).size,4);
+  const final=await Promise.all(tasks.map(get));
+  assert.ok(final.every(item=>item.lifecycle.state==='running'&&item.attempts.length===1));
+  assert.deepEqual((await reconnect()).result,{claim:null,dispatch_state:'busy'});
+});
+
 test('owner can submit a checked recovered candidate without replaying execution or accepting it', async t=>{
   const {call,register,command,get,advance}=setup(t);
   const task=await register('recover orphan');
