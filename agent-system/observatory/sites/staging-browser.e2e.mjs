@@ -345,3 +345,62 @@ test('Phone touch grip can cancel and commit a scoped Project reorder', { timeou
   await page.reload();
   await cards.last().getByText(before[0], { exact: true }).waitFor();
 });
+
+test('CI detail shows one repository-scoped action area after refresh and navigation', { timeout: 60_000 }, async t => {
+  const repository = 'Kgray44/treasurehuntSoT';
+  const runId = 45012565380;
+  const jobId = 137177887327;
+  const runUrl = 'https://github.com/' + repository + '/actions/runs/' + runId;
+  const { stage, page } = await browserStage(t, {
+    applicationId: 'voyagewright', applicationRepository: repository, trustedWorkerOwnsCI: true,
+    browser: { viewport: { width: 390, height: 844 }, reducedMotion: 'reduce' },
+  });
+  const detail = {
+    id: runId, kind: 'run', title: 'Source-bound development', workflow_id: 34, attempt: 1,
+    created_at: new Date().toISOString(), status: 'completed', conclusion: 'failure',
+    head: { sha: 'a'.repeat(40), ref: 'candidate' }, url: runUrl, repository_owned_head: true,
+    jobs: [{ id: jobId, name: 'Focused browser development (no mainline decision)', status: 'completed',
+      conclusion: 'failure', steps: [{ number: 1, name: 'Prepare source-bound development', conclusion: 'failure' },
+        { number: 2, name: 'Run focused browser tests', conclusion: 'skipped' }] }],
+  };
+  await page.route('**/api/github/runs/' + runId, route => route.fulfill({ json: { detail, status: 'available' } }));
+  const url = stage.origin + '/#ci-runs/' + runId;
+  const actions = page.getByRole('region', { name: 'Run actions', exact: true });
+  await page.goto(url);
+  for (const operation of [
+    async () => {},
+    async () => page.getByRole('button', { name: 'Refresh details', exact: true }).click(),
+    async () => { await page.goto(stage.origin + '/#ci-runs'); await page.goto(url); },
+    async () => page.reload(),
+  ]) {
+    await operation();
+    await actions.getByText(/read-only for manual CI actions/).waitFor();
+    assert.equal(await actions.count(), 1);
+    assert.equal(await page.getByRole('heading', { name: 'CI controls', exact: true }).count(), 0);
+    assert.equal(await actions.getByRole('button').count(), 0);
+    assert.equal(await page.getByText(/a separate repository-scoped GitHub Actions write credential/i).count(), 0);
+    assert.equal(await page.getByRole('link', { name: 'Open on GitHub', exact: true }).getAttribute('href'), runUrl);
+    const failedLink = page.getByRole('link', { name: detail.jobs[0].name, exact: true });
+    assert.equal(await failedLink.getAttribute('href'), runUrl + '/job/' + jobId);
+    assert.equal(await page.getByRole('heading', { name: 'Failure investigation', exact: true }).count(), 1);
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+  }
+
+  // Browser-only authorized response fixture: no POST is required or allowed in this check.
+  await page.route('**/api/github/actions', async route => {
+    assert.equal(route.request().method(), 'GET');
+    await route.fulfill({ json: { access: { enabled: true, diagnostics: [] }, operations: [] } });
+  });
+  await page.setViewportSize({ width: 1200, height: 850 });
+  await page.reload();
+  const rerun = actions.getByRole('button', { name: 'Rerun failed workflow', exact: true });
+  await rerun.waitFor();
+  assert.equal(await actions.getByRole('button', { name: /Rerun/ }).count(), 3);
+  await rerun.focus();
+  await page.keyboard.press('Enter');
+  const confirmation = page.getByRole('region', { name: 'Confirm GitHub Actions operation' });
+  await confirmation.getByText(repository + ' · Run ' + runId + ', attempt 1').waitFor();
+  await confirmation.getByRole('button', { name: 'Back', exact: true }).click();
+  await rerun.waitFor();
+  assert.equal(await actions.count(), 1);
+});

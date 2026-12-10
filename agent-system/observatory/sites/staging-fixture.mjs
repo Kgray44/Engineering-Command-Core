@@ -8,7 +8,7 @@ const fixtureRevision = 'a'.repeat(40);
 const appId = 'aetherwake';
 const repository = 'synthetic/observatory';
 export async function startStage(part, { assets = {}, revision = fixtureRevision, applicationId = appId,
-  applicationRepository = repository, fetcher, githubToken, cloudEnabled, selectorsEnabled } = {}) {
+  applicationRepository = repository, fetcher, githubToken, trustedWorkerOwnsCI, cloudEnabled, selectorsEnabled } = {}) {
   let core;
   let origin;
   const env = { FIRST: { DB: part.DB, OBSERVATORY_TASK_ENGINE_OWNER_ID: owner, OBSERVATORY_TASK_WORKER_KEY: workerKey, GITHUB_READ_TOKEN: githubToken,
@@ -32,6 +32,7 @@ export async function startStage(part, { assets = {}, revision = fixtureRevision
     legacyApplication: applicationId,
     applications: [{ id: applicationId, name: 'Synthetic staging application', repository: applicationRepository, origin, binding: 'FIRST' }],
     trustedIdentity: request => request.headers.get('authorization') === 'Bearer ' + proof ? owner : null,
+    ...(trustedWorkerOwnsCI ? { trustedWorkerIngress: () => false } : {}),
     validate: () => true, validateEvent: () => true, assets, sourceRevision: revision,
     fetcher: fetcher ?? (async url => String(url).endsWith('/git/ref/heads/main')
       ? Response.json({ ref: 'refs/heads/main', object: { sha: revision } }) : new Response('', { status: 404 })),

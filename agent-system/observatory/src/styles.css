@@ -50,6 +50,9 @@ a.github-activity-row:focus-visible{outline:2px solid var(--accent);outline-offs
 .github-job{border:1px solid var(--border);border-radius:.5rem;margin:.45rem 0;background:var(--panel2)}
 .github-job summary{cursor:pointer;display:flex;gap:.65rem;padding:.7rem .85rem;align-items:center;flex-wrap:wrap}
 .github-job summary::before{content:"›";color:var(--accent);margin-right:.15rem}
+.github-run-actions{display:grid;gap:.5rem;border-top:1px solid var(--border);margin-block-start:.8rem;padding-block-start:.75rem;min-width:0}
+.github-run-actions h3,.github-run-actions > p{margin:0}
+.github-run-actions .form-actions{flex-wrap:wrap}
 .github-job[open] summary::before{content:"⌄"}
 .github-job summary strong{flex:1 1 10rem}
 .github-job-content{display:grid;gap:.85rem;padding:.1rem .85rem .85rem}

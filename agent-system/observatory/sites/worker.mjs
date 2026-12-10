@@ -27,7 +27,7 @@ const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; style-src-
 const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: JSON_HEADERS });
 const error = (message, status) => json({ error: message }, status);
 
-export function createWorker({ assets, validate, sourceRevision, validateEvent, fetcher = fetch, application }) {
+export function createWorker({ assets, validate, sourceRevision, validateEvent, fetcher = fetch, application, browserCIMutations = true }) {
   const repository = application?.repository;
   const lookupOpenAIPrice = createOpenAIModelPricing(fetcher);
   async function taskRevision(env) {
@@ -145,7 +145,8 @@ export function createWorker({ assets, validate, sourceRevision, validateEvent, 
     }
 
     if (ciActions) {
-      const access = ciAccess(env, owner, verification);
+      const access = browserCIMutations ? ciAccess(env, owner, verification) :
+        { enabled: false, reason: 'This ECC Site is read-only for manual CI actions.' };
       if (!access.enabled) return readOnly && !url.searchParams.has('operation')
         ? json({ access, operations: [] }) : error(access.reason, 403);
       const options = { db: env.DB, owner, fetcher, token: env.GITHUB_ACTIONS_TOKEN, repository };

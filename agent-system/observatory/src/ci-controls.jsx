@@ -44,7 +44,7 @@ function Operation({ operation }) {
   </div>;
 }
 
-export function CIControls({ run = null, mainRevision, headers, live, Panel, Rise }) {
+export function CIControls({ run = null, mainRevision, headers, live, repository, Panel, Rise }) {
   const [snapshot, setSnapshot] = useState(null);
   const [error, setError] = useState('');
   const [confirmation, setConfirmation] = useState(null);
@@ -60,6 +60,7 @@ export function CIControls({ run = null, mainRevision, headers, live, Panel, Ris
         const value = await response.json();
         if (controller.signal.aborted) return;
         if (!response.ok) throw Error(value.error || 'CI controls unavailable');
+        setError('');
         setSnapshot(value);
       })
       .catch(cause => { if (!controller.signal.aborted) setError(cause.message); });
@@ -130,10 +131,12 @@ export function CIControls({ run = null, mainRevision, headers, live, Panel, Ris
     : item.type === 'dispatch');
   const canOperate = Boolean(snapshot?.access?.enabled);
   const actions = canOperate ? choices(run, mainRevision, snapshot.access.diagnostics) : [];
-  return <Rise><Panel title={run ? 'CI controls' : 'Allowlisted diagnostics'}>
+  const content = <>
+    {run && <h3>Run actions</h3>}
     {error && <p role="status" className="notice error">{error}</p>}
     {!snapshot && !error && <p className="low">Checking CI permissions…</p>}
-    {snapshot && !canOperate && <p className="low">{snapshot.access?.reason}</p>}
+    {snapshot && !canOperate && <p className="low" role="status">{snapshot.access?.reason ||
+      'GitHub Actions controls are unavailable here.'} {run && 'Open the run on GitHub to manage it.'}</p>}
     {canOperate && !actions.length && <p className="low">{run
       ? 'This workflow attempt has no eligible action.'
       : 'A current confirmed main revision is required to dispatch the Observatory diagnostic.'}</p>}
@@ -143,7 +146,7 @@ export function CIControls({ run = null, mainRevision, headers, live, Panel, Ris
     </div>}
     {confirmation && <section aria-label="Confirm GitHub Actions operation" className="record">
       <strong>{confirmation.name}</strong>
-      <p>Kgray44/Aetherwake · {run ? 'Run ' + run.id + ', attempt ' + run.attempt : DIAGNOSTIC.name}</p>
+      <p>{repository && <>{repository} · </>}{run ? 'Run ' + run.id + ', attempt ' + run.attempt : DIAGNOSTIC.name}</p>
       <p>{run?.head?.ref ?? DIAGNOSTIC.ref} · <code>{confirmation.body.expected_revision}</code></p>
       {confirmation.body.job_id && <p>Job {confirmation.body.job_id}, including dependent jobs as scheduled by GitHub</p>}
       {run?.pull_requests?.length > 0 && <p>Pull requests {run.pull_requests.map(id => <a key={id} href={activityHref('pulls', id)}>#{id} </a>)}</p>}
@@ -162,5 +165,7 @@ export function CIControls({ run = null, mainRevision, headers, live, Panel, Ris
         <button className="quiet-button" type="button" onClick={() => { setSelected(item); setEpoch(value => value + 1); }}>Inspect receipt</button>
       </div>)}
     </details>}
-  </Panel></Rise>;
+  </>;
+  return run ? <section className="github-run-actions" aria-label="Run actions">{content}</section>
+    : <Rise><Panel title="Allowlisted diagnostics">{content}</Panel></Rise>;
 }
