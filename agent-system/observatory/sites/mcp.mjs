@@ -75,10 +75,11 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
        !['delivery_tick','integration_claim','integration_begin','integration_report'].includes(args.request?.op)) return result({status:403,error:'Separate live delivery authorization required'},true);
    const rerunJob=integrationCIRerunner({env,owner,verification:null,fetcher,repository});
    const access={...integrationAccess(env,owner,'live'),ci_enabled:Boolean(rerunJob)};
+   let readerStatus=null;
    const reader=githubAppRepositoryReader({issuer:env.ECC_GITHUB_CHECKS_APP_ID,installation:env.ECC_GITHUB_CHECKS_INSTALLATION_ID,
-     secret:env.ECC_GITHUB_CHECKS_APP_PEM,repository,fetcher});
+     secret:env.ECC_GITHUB_CHECKS_APP_PEM,repository,fetcher,diagnostic:status=>{readerStatus=status;}});
    const readToken=await reader();
-   if (!readToken) return result({status:503,error:'Authenticated GitHub Checks reader unavailable'},true);
+   if (!readToken) return result({status:503,error:'Authenticated GitHub Checks reader unavailable',reason:readerStatus},true);
    const response=await integrationOperation({db:env.DB,owner,namespace,repository,body:args.request,access,worker:true,deliveryWorker:true,rerunJob,
      github:githubIntegration(fetcher,readToken,access.merge_enabled?env.GITHUB_INTEGRATION_MERGE_TOKEN:null,
        access.publish_enabled?env.GITHUB_INTEGRATION_PUBLISH_TOKEN:null,repository)});
