@@ -1,45 +1,86 @@
 import { randomUUID } from 'node:crypto';
+import { realpath, stat, statfs } from 'node:fs/promises';
+import { isAbsolute, join, parse, relative } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { availableTransferCredential, transferReviewedCandidate } from './integration-transfer.mjs';
 
 const sites=Object.freeze({
-  aetherwake:'https://ecc-aetherwake-stage.kgamazing44.chatgpt.site/worker/mcp',
-  voyagewright:'https://ecc-voyagewright-stage.kgamazing44.chatgpt.site/worker/mcp',
+  aetherwake:{url:'https://ecc-aetherwake-stage.kgamazing44.chatgpt.site/worker/mcp',repository:'Kgray44/Aetherwake'},
+  voyagewright:{url:'https://ecc-voyagewright-stage.kgamazing44.chatgpt.site/worker/mcp',repository:'Kgray44/treasurehuntSoT'},
 });
 const application=process.argv[2];
 if (!Object.hasOwn(sites,application)||process.argv.slice(3).some(value=>value!=='--once')) throw Error('Specify a known delivery application');
+const {url,repository}=sites[application];
 const token=process.env.ECC_DELIVERY_SITE_TOKEN;
 const credential=process.env.ECC_DELIVERY_WORKER_KEY;
 if (!token || !credential || token===credential) throw Error('Distinct Site and delivery credentials are required');
+const transfer=[
+  process.env.ECC_DELIVERY_CHECKOUT_ROOT,
+  process.env.ECC_DELIVERY_TRUSTED_GIT,
+  process.env.ECC_DELIVERY_TRANSFER_TOKEN,
+];
+let root,gitBin,transferToken;
+if (transfer.some(Boolean)) {
+  if (!transfer.every(Boolean)||!transfer.slice(0,2).every(isAbsolute)||!availableTransferCredential(transfer[2])||
+      [token,credential].includes(transfer[2])) throw Error('Transfer requires a trusted checkout root, executable and separate credential');
+  [root,gitBin]=await Promise.all(transfer.slice(0,2).map(value=>realpath(value)));
+  transferToken=transfer[2];
+  const fromRoot=relative(root,gitBin);
+  if (root===parse(root).root || !fromRoot.startsWith('..') || !(await stat(root)).isDirectory() ||
+      !(await stat(gitBin)).isFile()) throw Error('Transfer host configuration failed validation');
+}
+const worker_id=randomUUID();
 const controller=new AbortController();
 for (const signal of ['SIGINT','SIGTERM']) process.once(signal,()=>controller.abort());
 const {signal}=controller;
+async function rpc(op,values={}) {
+  const id=randomUUID();
+  const response=await fetch(url,{
+    method:'POST',redirect:'error',signal:AbortSignal.any([signal,AbortSignal.timeout(25_000)]),
+    headers:{'Content-Type':'application/json','OAI-Sites-Authorization':'Bearer '+token,Authorization:'Bearer '+credential},
+    body:JSON.stringify({jsonrpc:'2.0',id,method:'tools/call',params:{name:'delivery_v1',arguments:{
+      application_id:application,request:{op,operation_id:id,...values},
+    }}}),
+  });
+  if (!response.ok) await response.body?.cancel();
+  const wire=response.ok?await response.json():null;
+  const data=wire?.id===id?wire.result?.structuredContent:null;
+  if (!data || data.status>=400) throw Object.assign(Error('Delivery request unavailable'),{status:data?.status??response.status});
+  return data;
+}
+async function storageReady() {
+  const roots=process.platform==='win32'?[parse(root).root,process.env.SystemDrive+'\\']: [root];
+  const receipts=await Promise.all([...new Set(roots)].map(path=>statfs(path,{bigint:true})));
+  return receipts.every(item=>item.bavail*item.bsize>=30n*1024n**3n);
+}
+async function transferOne() {
+  if (!root||!await storageReady()) return;
+  const {job}=await rpc('integration_claim',{worker_id});
+  if (!job) return;
+  if (!/^task_[a-f0-9-]{36}$/.test(job.task?.id??'')) throw Error('Transfer job lacks a retained Task identity');
+  let version=job.version, existing=false;
+  const transferRpc=(op,extra)=>rpc(op,{worker_id,id:job.integration_id,claim_id:job.claim_id,expected_version:version,...extra});
+  const outcome=await transferReviewedCandidate({job,workspace:join(root,job.task.id),scratchRoot:root,token:transferToken,
+    gitBin,signal,repository,authorize:async(tree_sha,shallow_base)=>{
+      if (!await storageReady()) return false;
+      const {run}=await transferRpc('integration_begin',{tree_sha,...(shallow_base?{shallow_base}:{})});
+      version=run.version;
+      existing=run.transfer.status==='verified';
+      return run.transfer.status==='sending';
+    }});
+  if (!existing&&!signal.aborted) await transferRpc('integration_report',{status:outcome.status});
+}
 let pause=30_000;
 while (!signal.aborted) {
-  const id=randomUUID();
   try {
-    const response=await fetch(sites[application],{
-      method:'POST',redirect:'error',signal:AbortSignal.any([signal,AbortSignal.timeout(25_000)]),
-      headers:{'Content-Type':'application/json','OAI-Sites-Authorization':'Bearer '+token,Authorization:'Bearer '+credential},
-      body:JSON.stringify({jsonrpc:'2.0',id,method:'tools/call',params:{name:'delivery_v1',arguments:{
-        application_id:application,request:{op:'delivery_tick',operation_id:id},
-      }}}),
-    });
-    if (!response.ok) await response.body?.cancel();
-    const wire=response.ok?await response.json():null;
-    const data=wire?.id===id?wire.result?.structuredContent:null;
-    if (!data || data.status>=400) {
-      const status=data?.status??response.status;
-      console.error('Delivery poll unavailable ('+status+'); prior mutations must reconcile before retry.');
-      if (status===403||status===401||process.argv.includes('--once')) {process.exitCode=1;break;}
-      pause=Math.min(300_000,pause*2);
-    } else {
-      if (data.step) console.log(JSON.stringify({application,step:data.step,run:data.run?.id,state:data.run?.state}));
-      pause=30_000;
-    }
+    const data=await rpc('delivery_tick');
+    if (data.step) console.log(JSON.stringify({application,step:data.step,run:data.run?.id,state:data.run?.state}));
+    await transferOne().catch(error=>{if (![403,409].includes(error.status)) throw error;});
+    pause=30_000;
   } catch(error) {
     if (signal.aborted) break;
-    console.error('Delivery connection unavailable; retry will read durable state first.');
-    if (process.argv.includes('--once')) {process.exitCode=1;break;}
+    console.error('Delivery poll unavailable ('+(error.status??'transport')+'); prior mutations must reconcile before retry.');
+    if ([401,403].includes(error.status)||process.argv.includes('--once')) {process.exitCode=1;break;}
     pause=Math.min(300_000,pause*2);
   }
   if (process.argv.includes('--once')) break;

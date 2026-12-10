@@ -146,7 +146,7 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
       return error('Worker application scope required', 403);
     }
     const { application_id: _applicationId, ...params } = args;
-    if (isDelivery && name==='delivery_v1' && params.request?.op==='delivery_tick' && !params.verification) {
+    if (isDelivery && name==='delivery_v1' && ['delivery_tick','integration_claim','integration_begin','integration_report'].includes(params.request?.op) && !params.verification) {
       params.delivery_key=workerKey;
       // Mutation credentials are passed only into the separately authenticated delivery call.
       const full=scopedEnvironment(env,runtime.binding);

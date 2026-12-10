@@ -12,7 +12,7 @@ const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}
 const tools=[
  {name:'delivery_v1',description:'Advance one eligible independently reviewed Task using the live repository defaults. A dedicated delivery credential is required.',
    inputSchema:{type:'object',additionalProperties:false,required:['request'],properties:{
-     request:{type:'object',required:['op','operation_id'],properties:{op:{const:'delivery_tick'},operation_id:{type:'string',format:'uuid'}}},
+     request:{type:'object',required:['op','operation_id'],properties:{op:{enum:['delivery_tick','integration_claim','integration_begin','integration_report']},operation_id:{type:'string',format:'uuid'}}},
      delivery_key:{type:'string'}
    }}},
  {name:'verifier_v1',description:'Private scoped candidate assessment. Reports cannot authorize publication, acceptance, or merge.',
@@ -71,10 +71,10 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
    if (!application||args.verification!==undefined||owner!==env.OBSERVATORY_TASK_ENGINE_OWNER_ID ||
        !isTaskWorkerKey(key)||[env.OBSERVATORY_TASK_WORKER_KEY,env.OBSERVATORY_VERIFIER_WORKER_KEY].includes(key)||
        !isTaskWorkerKey(args.delivery_key)||await sha256(args.delivery_key)!==await sha256(key) ||
-       args.request?.op!=='delivery_tick') return result({status:403,error:'Separate live delivery authorization required'},true);
+       !['delivery_tick','integration_claim','integration_begin','integration_report'].includes(args.request?.op)) return result({status:403,error:'Separate live delivery authorization required'},true);
    const rerunJob=integrationCIRerunner({env,owner,verification:null,fetcher,repository});
    const access={...integrationAccess(env,owner,'live'),ci_enabled:Boolean(rerunJob)};
-   const response=await integrationOperation({db:env.DB,owner,namespace,repository,body:args.request,access,worker:true,rerunJob,
+   const response=await integrationOperation({db:env.DB,owner,namespace,repository,body:args.request,access,worker:true,deliveryWorker:true,rerunJob,
      github:githubIntegration(fetcher,env.GITHUB_READ_TOKEN,access.merge_enabled?env.GITHUB_INTEGRATION_MERGE_TOKEN:null,
        access.publish_enabled?env.GITHUB_INTEGRATION_PUBLISH_TOKEN:null,repository)});
    return result({status:response.status,...response.body},response.status>=400);

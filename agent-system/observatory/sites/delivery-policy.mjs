@@ -34,8 +34,10 @@ export async function deliveryPolicy({db,owner,namespace,repository,access,worke
 
 export function nextDeliveryAction({run,settings,capabilities,review}) {
   if (!run||run.stopped||run.policy?.approval!=='verified_delivery_defaults'||
-      !review?.tree||review.revision!==run.head_sha||['merged','deployed'].includes(run.state)) return null;
+      !review?.tree||review.revision!==run.head_sha||run.state==='deployed') return null;
   const step=(op,rest={})=>({op,id:run.id,expected_version:run.version,...rest});
+  if (run.state==='merged') return settings.auto_ci && run.evidence?.merged_sha && run.merge_attempt?.checks?.length &&
+    !['passed','failed','blocked'].includes(run.landed_ci?.state) ? step('verify_landed') : null;
   if (!run.pr_number) {
     if (['queued','claimed','sending'].includes(run.transfer?.status)) return null;
     return settings.auto_pr&&capabilities.pr?step('publish',{head_sha:run.head_sha}):null;

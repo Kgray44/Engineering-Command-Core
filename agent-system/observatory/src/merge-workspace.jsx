@@ -47,6 +47,7 @@ export function IntegrationTaskStatus({ runs, loading, error, attemptId, taskId 
     <GitMerge size={16} aria-hidden="true"/>
     <strong>{loading ? 'Loading merge status' : error ? 'Merge status unavailable' : labels[run?.state] ?? 'Merge not requested'}</strong>
     {run?.evidence?.merged_sha && <code className="integration-sha">{run.evidence.merged_sha}</code>}
+    {run?.landed_ci && <span>Post-merge CI: {run.landed_ci.state}</span>}
     <a href={'#merge?task=' + encodeURIComponent(taskId)}>Open Merge Workspace</a>
   </div>;
 }

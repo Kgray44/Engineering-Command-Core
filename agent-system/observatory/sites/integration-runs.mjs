@@ -127,7 +127,7 @@ function actionFor(body) {
   }
   if (op === 'attach' && positive(body.pr_number)) return { ...action, pr_number: body.pr_number };
   if (op === 'publish' && isRevision(body.head_sha)) return { ...action, head_sha: body.head_sha };
-  if (['refresh','stop','inspect_logs','disarm_ci_reruns'].includes(op)) return action;
+  if (['refresh','stop','inspect_logs','disarm_ci_reruns','verify_landed'].includes(op)) return action;
   if (op === 'arm_ci_reruns' && isRevision(body.head_sha) && isRevision(body.base_sha)) {
     return { ...action, head_sha:body.head_sha, base_sha:body.base_sha };
   }
@@ -178,7 +178,7 @@ async function tickDelivery(context) {
       AND json_extract(p.engine,'$.state')='completed'
       AND json_extract(p.engine,'$.accepted_at')>=?
       AND (? IS NULL OR p.task_id IN (SELECT value FROM json_each(?)))
-      AND (i.id IS NULL OR (i.state NOT IN ('merged','deployed') AND json_extract(i.record,'$.policy.approval')='verified_delivery_defaults'
+      AND (i.id IS NULL OR ((i.state NOT IN ('merged','deployed') OR (i.state='merged' AND COALESCE(json_extract(i.record,'$.landed_ci.state'),'pending')='pending')) AND json_extract(i.record,'$.policy.approval')='verified_delivery_defaults'
         AND COALESCE(json_extract(i.record,'$.stopped'),0)=0 AND i.updated_at<=?))
     ORDER BY CASE WHEN i.id IS NULL THEN 1 ELSE 0 END,COALESCE(i.updated_at,p.created_at),p.task_id LIMIT 12`,
     ...args,access.automatic_delivery_since,scoped?JSON.stringify(scoped):null,scoped?JSON.stringify(scoped):null,
@@ -211,13 +211,13 @@ async function tickDelivery(context) {
     };
     if (!await guard()) continue;
     const response=await integrationOperation({...context,worker:false,
-      automation:{guard,tree:reviewed.tree},body:{...action,operation_id:body.operation_id}});
+      automation:{guard,tree:reviewed.tree,task_version:row.version},body:{...action,operation_id:body.operation_id}});
     return response.status<300?success({step:action.op,run:response.body.run}):response;
   }
   return success({step:null});
 }
 
-export async function integrationOperation({ db, owner, namespace, github, access, rerunJob, worker = false, body, repository = REPO, now = Date.now(), automation }) {
+export async function integrationOperation({ db, owner, namespace, github, access, rerunJob, worker = false, body, repository = REPO, now = Date.now(), automation, deliveryWorker=false }) {
   if (['delivery_policy','save_delivery_policy'].includes(body?.op)) return deliveryPolicy({db,owner,namespace,repository,access,worker,body});
   if (body?.op === 'delivery_tick') return worker ? tickDelivery({db,owner,namespace,repository,access,body,github,rerunJob,now}) : errors(403,'Executor authorization required');
   const scope = [owner, namespace];
@@ -234,6 +234,18 @@ export async function integrationOperation({ db, owner, namespace, github, acces
 
   if (integrationWorkerOps.has(body?.op) && !worker) return errors(403, 'Executor authorization required');
   if (worker && !integrationWorkerOps.has(body?.op)) return errors(403, 'Executor scope does not allow this operation');
+  if (deliveryWorker && (!worker || namespace!=='live' || !access.automatic_delivery_enabled ||
+      !['integration_claim','integration_begin','integration_report'].includes(body?.op))) {
+    return errors(403,'Automatic transfer worker unavailable');
+  }
+  async function deliveryTransferAllowed() {
+    if (!deliveryWorker) return true;
+    const policy=await deliveryPolicy({db,owner,namespace,repository,access,worker:false,body:{op:'delivery_policy'}});
+    return policy.status===200&&policy.body.settings.auto_pr===true;
+  }
+  if (deliveryWorker && body?.op!=='integration_report' && !await deliveryTransferAllowed()) {
+    return errors(409,'Automatic candidate publication is off');
+  }
   const repairing = repairWorkerOps.has(body?.op);
   const ciTick = body?.op === 'ci_tick';
   if (worker && !(ciTick ? access.ci_enabled && rerunJob : repairing ? access.repair_enabled : access.transfer_enabled)) {
@@ -263,6 +275,7 @@ export async function integrationOperation({ db, owner, namespace, github, acces
     if (previous) {
       const run = await get(previous.integration_id);
       if (tick) return success({ run, replayed:true });
+      if (deliveryWorker && run?.policy?.approval!=='verified_delivery_defaults') return success({job:null});
       const job = run && (repairing ? activeRepair(run) : run.transfer);
       return job?.worker_id === body.worker_id && job.claim_id === body.operation_id &&
         job.status === 'claimed' && Date.parse(job.expires_at) > now
@@ -276,7 +289,8 @@ export async function integrationOperation({ db, owner, namespace, github, acces
       ORDER BY updated_at LIMIT 100`, ...scope,
     tick ? tickPolicy+'.status' : repairing ? '$.source_repairs[#-1].status' : '$.transfer.status',
     tick ? 'armed' : 'queued', Number(tick), tickPolicy+'.next_poll_at', now).all();
-    const run = pending.results.map(decode).find(item => !body.task_ids || body.task_ids.includes(item.task?.id));
+    const run = pending.results.map(decode).find(item => (deliveryWorker ? item.policy?.approval==='verified_delivery_defaults' :
+      item.policy?.approval!=='verified_delivery_defaults') && (!body.task_ids || body.task_ids.includes(item.task?.id)));
     if (!run) return success({ job: null });
     body = { ...body, id: run.id, expected_version: run.version };
   }
@@ -343,7 +357,7 @@ export async function integrationOperation({ db, owner, namespace, github, acces
     }
     const run = {
       id: action.operation_id, version: 1, repository, target: 'main', created_at: at,
-      task:automation ? {...task,tree_sha:automation.tree} : task, head_sha: task?.head_sha ?? action.head_sha, pr_number: action.pr_number ?? null,
+      task:automation ? {...task,tree_sha:automation.tree,delivery_task_version:automation.task_version} : task, head_sha: task?.head_sha ?? action.head_sha, pr_number: action.pr_number ?? null,
       state: 'awaiting_pr', policy: { approval: automation ? 'verified_delivery_defaults' : 'explicit_owner_confirmation', repair_limit: action.repair_limit },
     };
     if (run.pr_number) {
@@ -366,7 +380,16 @@ export async function integrationOperation({ db, owner, namespace, github, acces
 
   const current = await get(action.id);
   if (!current) return errors(404, 'Integration run not found');
+  if (worker && (deliveryWorker !== (current.policy?.approval==='verified_delivery_defaults'))) return errors(403,'Transfer authority does not match the run');
   if (current.version !== action.expected_version) return conflict();
+  if (action.op==='verify_landed') {
+    if (!automation || current.state!=='merged' || !current.merge_attempt?.checks?.length ||
+        !isRevision(current.evidence?.merged_sha) || !await automation.guard()) return errors(409,'Exact automatic merge receipt required');
+    const landed_ci=await github.inspectLanded(current.evidence.merged_sha,automation.tree,current.merge_attempt.checks);
+    const next={...current,landed_ci,version:current.version+1};
+    return await update(next,current.version,action.operation_id,'landed_ci_observed')
+      ? success({access,run:next}):conflict();
+  }
   if (merged(current)) return errors(409, 'The integration already has verified merge evidence');
   const sameCandidate = async () => (!automation || await automation.guard()) && (!current.task ||
     acceptedCandidate(await candidateRow(current.task.id), repository)?.attempt_id === current.task.attempt_id);
@@ -635,6 +658,8 @@ export async function integrationOperation({ db, owner, namespace, github, acces
       return await update(next, current.version, action.operation_id, 'source_repair_finished') ? success({ run: next }) : conflict();
     }
     if (worker) {
+      if (deliveryWorker && action.op!=='integration_report' &&
+        (await candidateRow(current.task?.id ?? ''))?.version!==current.task?.delivery_task_version) return errors(409,'Task changed before local transfer');
       if (!sourceFor(current) || current.pr_number || current.stopped || !current.transfer) return errors(409, 'Transfer is no longer available');
       const transfer = current.transfer;
       if (action.op === 'integration_claim') {
@@ -666,7 +691,7 @@ export async function integrationOperation({ db, owner, namespace, github, acces
           }
           next.transfer = { ...transfer, status: 'sending', tree_sha: action.tree_sha };
         }
-        if (!await sameCandidate()) return errors(409, 'Task acceptance changed before transfer');
+        if (!await sameCandidate() || !await deliveryTransferAllowed()) return errors(409, 'Task or delivery authorization changed before transfer');
         return await update(next, current.version, action.operation_id, 'transfer_begin')
           ? success({ run: next }) : conflict();
       }
@@ -695,7 +720,7 @@ export async function integrationOperation({ db, owner, namespace, github, acces
         if (transfer?.status === 'queued' || (transfer?.status === 'claimed' && Date.parse(transfer.expires_at) > now)) {
           return errors(409, 'The exact candidate transfer is already awaiting the worker');
         }
-        if (!await sameCandidate()) return errors(409, 'Task acceptance changed before transfer');
+        if (!await sameCandidate() || !await deliveryTransferAllowed()) return errors(409, 'Task or delivery authorization changed before transfer');
         next.transfer = { id: action.operation_id, branch, status: 'queued', at };
         return await update(next, current.version, action.operation_id, 'transfer_queued')
           ? success({ access, run: next }) : conflict();
@@ -763,7 +788,8 @@ export async function integrationOperation({ db, owner, namespace, github, acces
         return await update(next, current.version, action.operation_id, 'merge_preflight') ? success({ access, run: next }) : conflict();
       }
       next.merge_attempt = { id: action.operation_id, head_sha: action.head_sha, base_sha: action.base_sha,
-        method: next.evidence.queue_required ? 'repository_queue' : action.method, requested_at: at, status: 'reserved' };
+        method: next.evidence.queue_required ? 'repository_queue' : action.method, requested_at: at, status: 'reserved',
+        ...(automation ? {checks:(next.evidence.checks??[]).map(({context,app})=>({context,app}))} : {}) };
       next.state = 'checking';
       if (!await update(next, current.version, action.operation_id, 'merge_reserved')) return conflict();
       let response = { status: 'unavailable' };
