@@ -94,6 +94,9 @@ test('Task status and Development Notes use exact attempt and session evidence i
   const started={...scope,kind:'span_start',span_id:'codex-attempt-codex_turn',occurred_at:at};
   const status={taskId:task.id,attempt,state:'running'};
   assert.equal(taskExecutionStatus(status).title,'Codex conversation connected');
+  const checkout={...started,span_id:'codex-attempt-checkout_provisioning'};
+  assert.match(taskExecutionStatus({...status,events:[checkout]}).description,/wait for another checkout/);
+
   assert.equal(taskExecutionStatus({...status,events:[started]}).title,'Codex started working');
   assert.equal(taskExecutionStatus({...status,events:[{...started,kind:'span_end'}]}).title,'Codex stopped working');
   assert.equal(taskExecutionStatus({...status,state:'failed',attempt:{...attempt,state:'failed',failure:'Pinned checkout failed.'}}).description,

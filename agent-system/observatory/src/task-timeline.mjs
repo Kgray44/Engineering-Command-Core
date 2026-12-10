@@ -79,6 +79,7 @@ export function taskExecutionStatus({taskId,state,attempt,events=[],audits=[]}) 
   return {title,tone:heartbeat?.status==='overdue'?'error':'neutral',at:latest?.occurred_at??attempt.started_at,
     description:heartbeat?.status==='overdue'?'Worker heartbeat overdue. Check the attempt for updates.'
       : stage==='codex_turn'&&latest.state==='failed'?'The Codex turn reported a failure.'
+      : stage==='checkout_provisioning'?'Checkout setup may wait for another checkout. Codex starts once its checkout is ready.'
       : !stage&&attempt.session_id?'Waiting for a Codex work event.':null};
 }
 
