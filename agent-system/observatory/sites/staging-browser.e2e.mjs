@@ -41,7 +41,10 @@ test('Projects workspace performs live project and Task mutations through the sh
   await page.getByLabel('Category name', { exact: true }).fill('Device systems');
   await page.getByRole('button', { name: 'Create category', exact: true }).click();
   await page.getByRole('region', { name: 'Device systems', exact: true }).waitFor();
-  await page.getByRole('button', { name: 'Move Device systems up' }).click();
+  const reorderCategory = page.getByRole('button', { name: 'Reorder Device systems', exact: true });
+  await reorderCategory.press('Space');
+  await reorderCategory.press('ArrowUp');
+  await reorderCategory.press('Space');
   await page.waitForFunction(() => [...document.querySelectorAll('.project-category')]
     .map(item => item.getAttribute('aria-label'))[0] === 'Device systems');
   await page.getByRole('button', { name: 'New project', exact: true }).click();
@@ -107,7 +110,9 @@ test('Projects workspace performs live project and Task mutations through the sh
   await page.getByText('No Projects match these filters.', { exact: true }).waitFor();
   await category.selectOption({ label: 'Spatial systems' });
   const group = page.getByRole('region', { name: 'Spatial systems', exact: true });
-  const child = group.getByRole('link', { name: /Synthetic subproject/ });
+  const child = group.getByRole('link', { name: 'Synthetic subproject', exact: true });
+  const subprojects = group.getByRole('button', { name: 'Subprojects of Synthetic browser project', exact: true });
+  await subprojects.click();
   await child.waitFor();
   await group.getByRole('button', { name: 'Spatial systems', exact: true }).click();
   await child.waitFor({ state: 'hidden' });
@@ -122,7 +127,7 @@ test('Projects workspace performs live project and Task mutations through the sh
   await search.fill('wrong name');
   await page.getByText('No Projects match these filters.', { exact: true }).waitFor();
   await search.fill('synthetic');
-  await page.locator('.task-row').filter({ hasText: 'Synthetic browser project' }).waitFor();
+  await page.locator('.project-card').getByText('Synthetic browser project', { exact: true }).waitFor();
   const refresh = page.waitForResponse(response => response.url().endsWith('/api/projects') && response.request().method() === 'GET');
   await page.getByRole('button', { name: 'Refresh records' }).click();
   assert.equal((await refresh).status(), 200);
@@ -132,9 +137,12 @@ test('Projects workspace performs live project and Task mutations through the sh
   await group.getByRole('link', { name: /Synthetic browser project/ })
     .dragTo(deviceGroup.getByRole('button', { name: 'Device systems', exact: true }));
   await deviceGroup.getByRole('link', { name: /Synthetic browser project/ }).waitFor();
-  await deviceGroup.getByRole('link', { name: /Synthetic subproject/ }).waitFor();
+  const targetDrawer = deviceGroup.getByRole('button', { name: 'Subprojects of Synthetic browser project', exact: true });
+  await targetDrawer.click();
+  await deviceGroup.getByRole('link', { name: 'Synthetic subproject', exact: true }).waitFor();
   await page.reload();
-  await deviceGroup.getByRole('link', { name: /Synthetic subproject/ }).waitFor();
+  await targetDrawer.click();
+  await deviceGroup.getByRole('link', { name: 'Synthetic subproject', exact: true }).waitFor();
   assert.equal(part.sqlite.prepare("SELECT count(*) AS count FROM proposals WHERE project_id IS NOT NULL").get().count, 2);
 });
 
@@ -208,4 +216,132 @@ test('execution selectors save distinct Local and Cloud settings from task admis
   record=(await stage.run(route,{op:'get',task_id:two})).body;
   assert.equal(record.lifecycle.execution_model,'gpt-6.2-astra');
   assert.equal(record.lifecycle.execution_thinking,undefined);
+});
+test('Category cards keep compact branches and preview cross-row reorder before saving', { timeout: 60_000 }, async t => {
+  const { page, stage } = await browserStage(t, { browser: { viewport: { width: 1250, height: 1450 } } });
+  const category = crypto.randomUUID();
+  assert.equal((await stage.run('/api/projects', { op: 'category_create', id: category,
+    fields: { name: 'Reorder test' } })).status, 201);
+  const ids = Array.from({ length: 9 }, () => crypto.randomUUID());
+  for (const [index, id] of ids.entries()) {
+    assert.equal((await stage.run('/api/projects', { op: 'create', id, fields: {
+      name: 'Reorder card ' + index, objective: 'Exercise scoped sibling ordering',
+      ...(index === 7 ? { parent_project_id: ids[0] } : { category_id: category }),
+    } })).status, 201);
+  }
+  const hidden = await stage.run('/api/projects/' + ids[8]);
+  assert.equal((await stage.run('/api/projects', { op: 'update', id: ids[8], expected_version: hidden.body.project.version,
+    status: 'archived' })).status, 200);
+  await page.goto(stage.origin + '/#projects');
+  const scope = page.getByRole('region', { name: 'Reorder test', exact: true });
+  await scope.getByText('Reorder card 0', { exact: true }).waitFor();
+  assert.equal(await scope.getByText('Reorder card 7', { exact: true }).count(), 0, 'Nested cards are collapsed by default');
+  assert.equal(await scope.getByRole('button', { name: /^Move Reorder card/ }).count(), 0, 'No permanent per-card arrows');
+  const cards = scope.locator('.project-card-name');
+  assert.equal(await cards.count(), 7);
+  const start = await cards.first().boundingBox(), end = await cards.last().boundingBox();
+  assert.ok(end.y > start.y + 100, 'Drag crosses a genuine grid row boundary');
+  const before = await cards.allTextContents();
+  const saving = page.waitForResponse(r => r.request().method() === 'POST' && r.request().postDataJSON().op === 'project_reorder');
+  await page.mouse.move(start.x + 4, start.y + 4);
+  await page.mouse.down();
+  await page.mouse.move(end.x + 8, end.y + 5, { steps: 30 });
+  await page.mouse.move(end.x + 11, end.y + 6);
+  await scope.locator('[data-reorder-shifting]').first().waitFor();
+  assert.deepEqual(await cards.allTextContents(), before, 'Preview does not persist a partial drag');
+  await page.mouse.up();
+  const saved = await saving;
+  assert.equal(saved.status(), 200);
+  assert.deepEqual(saved.request().postDataJSON().project_ids.slice(-1), [ids[8]], 'Retains the archived sibling slot');
+  await page.waitForFunction(name => [...document.querySelectorAll('section[aria-label="Reorder test"] .project-card-name')].at(-1).textContent === name, before[0]);
+  await page.reload();
+  await cards.last().getByText(before[0], { exact: true }).waitFor();
+  const keyboard = scope.getByRole('button', { name: 'Reorder ' + before[0], exact: true });
+  await keyboard.focus();
+  await keyboard.press('Space');
+  await keyboard.press('ArrowLeft');
+  await scope.locator('[data-reorder-shifting]').first().waitFor();
+  await keyboard.press('Escape');
+  assert.equal(await scope.locator('[data-reorder-shifting]').count(), 0);
+  await scope.getByRole('button', { name: /Subprojects of Reorder card 0/ }).click();
+  await scope.getByRole('link', { name: 'Reorder card 7', exact: true }).waitFor();
+});
+
+
+test('Category drag reorders sections and does not treat Uncategorized as a movable category', { timeout: 40_000 }, async t => {
+  const { page, stage } = await browserStage(t, { browser: { viewport: { width: 1400, height: 1000 }, reducedMotion: 'reduce' } });
+  for (const name of ['Moveable one', 'Moveable two', 'Moveable three']) {
+    assert.equal((await stage.run('/api/projects', { op: 'category_create', id: crypto.randomUUID(), fields: { name } })).status, 201);
+  }
+  await page.goto(stage.origin + '/#projects');
+  const headings = page.locator('.project-category-toggle strong');
+  await page.getByRole('region', { name: 'Moveable one', exact: true }).waitFor();
+  assert.equal(await page.getByRole('button', { name: /^Move Moveable / }).count(), 0);
+  assert.equal(await page.getByRole('button', { name: 'Reorder Uncategorized', exact: true }).count(), 0);
+  const before = await headings.allTextContents();
+  const start = await headings.first().boundingBox(), end = await headings.nth(2).boundingBox();
+  const saved = page.waitForResponse(r => r.request().method() === 'POST' && r.request().postDataJSON().op === 'category_reorder');
+  await page.mouse.move(start.x + 4, start.y + 5);
+  await page.mouse.down();
+  await page.mouse.move(end.x + 8, end.y + 5, { steps: 20 });
+  await page.mouse.move(end.x + 12, end.y + 7);
+  await page.locator('.project-category-order > [data-reorder-shifting]').first().waitFor();
+  await page.mouse.up();
+  assert.equal((await saved).status(), 200);
+  await page.reload();
+  await headings.nth(2).getByText(before[0], { exact: true }).waitFor();
+  assert.equal(await headings.last().textContent(), 'Uncategorized');
+  await page.getByRole('button', { name: 'Edit category Moveable one', exact: true }).click();
+  const picker = page.getByRole('group', { name: 'Category icon', exact: true });
+  await picker.getByRole('searchbox', { name: 'Search category icons' }).fill('brain');
+  await picker.getByRole('button', { name: 'Brain', exact: true }).click();
+  const iconSaved = page.waitForResponse(r => r.request().method() === 'POST' && r.request().postDataJSON().op === 'category_update');
+  await page.getByRole('button', { name: 'Save category', exact: true }).click();
+  assert.equal((await iconSaved).status(), 200);
+  await page.reload();
+  const edited = page.getByRole('region', { name: 'Moveable one', exact: true });
+  await edited.locator('.project-category-toggle [aria-hidden="true"]').filter({ hasText: '🧠' }).waitFor();
+});
+test('Phone touch grip can cancel and commit a scoped Project reorder', { timeout: 40_000 }, async t => {
+  const { page, stage } = await browserStage(t, { browser: {
+    hasTouch: true, isMobile: true, reducedMotion: 'reduce', viewport: { width: 390, height: 1640 },
+  } });
+  const category = crypto.randomUUID();
+  assert.equal((await stage.run('/api/projects', { op: 'category_create', id: category,
+    fields: { name: 'Phone reorder' } })).status, 201);
+  for (const name of ['Phone first', 'Phone second']) {
+    assert.equal((await stage.run('/api/projects', { op: 'create', id: crypto.randomUUID(), fields: {
+      name, category_id: category, objective: 'Qualify mobile reorder input',
+    } })).status, 201);
+  }
+  await page.goto(stage.origin + '/#projects');
+  const scope = page.getByRole('region', { name: 'Phone reorder', exact: true });
+  const cards = scope.locator('.project-card-name');
+  await cards.first().waitFor();
+  const before = await cards.allTextContents();
+  const grip = scope.getByRole('button', { name: 'Reorder ' + before[0], exact: true });
+  await grip.evaluate(el => el.scrollIntoView({ block: 'center' }));
+  assert.equal(await grip.evaluate(el => getComputedStyle(el).opacity), '1');
+  const start = await grip.boundingBox();
+  const end = await cards.last().boundingBox();
+  assert.ok(end.y > start.y && end.y < 1640, JSON.stringify({ start, end }));
+  const session = await page.context().newCDPSession(page);
+  const sendTouch = (type, point) => session.send('Input.dispatchTouchEvent', { type, touchPoints: point ? [point] : [] });
+  const from = { x: start.x + start.width / 2, y: start.y + start.height / 2 };
+  const to = { x: end.x + 8, y: end.y + 5 };
+  await sendTouch('touchStart', from);
+  await sendTouch('touchMove', to);
+  const shifted = scope.locator('[data-reorder-shifting]');
+  await shifted.first().waitFor();
+  assert.equal(await shifted.first().evaluate(el => getComputedStyle(el).transitionDuration), '0s');
+  await sendTouch('touchCancel');
+  await shifted.first().waitFor({ state: 'detached' });
+  assert.deepEqual(await cards.allTextContents(), before);
+  const saved = page.waitForResponse(r => r.request().method() === 'POST' && r.request().postDataJSON().op === 'project_reorder');
+  await sendTouch('touchStart', from);
+  await sendTouch('touchMove', to);
+  await sendTouch('touchEnd');
+  assert.equal((await saved).status(), 200);
+  await page.reload();
+  await cards.last().getByText(before[0], { exact: true }).waitFor();
 });

@@ -1,0 +1,92 @@
+.category-icon-picker {
+  grid-column: 1 / -1;
+  min-inline-size: 0;
+  margin: 0;
+  padding: .55rem .65rem .65rem;
+  color: inherit;
+  border: 1px solid var(--line, rgb(173 212 225 / .2));
+  border-radius: .8rem;
+}
+.category-icon-picker legend {
+  padding-inline: .32rem;
+  color: var(--muted, #afc3cb);
+  font-size: .78rem;
+}
+.category-icon-picker__current {
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .35rem;
+  margin-block-end: .4rem;
+}
+.category-icon-picker__preview, .category-icon-picker__saved, .category-icon-picker__clear {
+  display: inline-flex;
+  align-items: center;
+  gap: .3rem;
+  font-size: .78rem;
+  overflow-wrap: anywhere;
+}
+.category-icon-picker button {
+  color: inherit;
+  border: 1px solid var(--line, rgb(173 212 225 / .2));
+  background: rgb(166 212 228 / .05);
+}
+.category-icon-picker button:hover { background: rgb(166 212 228 / .15); }
+.category-icon-picker button:focus-visible {
+  outline: 2px solid var(--cyan, #85dce3);
+  outline-offset: 2px;
+}
+.category-icon-picker button[aria-pressed="true"] {
+  border-color: var(--cyan, #85dce3);
+  background: rgb(122 218 225 / .17);
+  box-shadow: inset 0 0 0 1px rgb(122 218 225 / .44);
+}
+.category-icon-picker__clear, .category-icon-picker__saved {
+  min-block-size: 2rem;
+  padding-inline: .45rem;
+  border-radius: .48rem;
+}
+.category-icon-picker__search { inline-size: 100%; min-inline-size: 0; box-sizing: border-box; }
+.category-icon-picker__scroll {
+  max-block-size: 12rem;
+  overflow-y: auto;
+  padding: .15rem .25rem .25rem .2rem;
+  scrollbar-width: thin;
+  scrollbar-gutter: stable;
+}
+.category-icon-picker__group-label {
+  display: block;
+  margin-block: .5rem .25rem;
+  color: var(--muted, #afc3cb);
+  font-size: .73rem;
+}
+.category-icon-picker__grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(2.35rem, 1fr));
+  gap: .3rem;
+}
+.category-icon-picker__tile {
+  display: grid;
+  place-items: center;
+  min-inline-size: 0;
+  min-block-size: 2.38rem;
+  padding: .12rem;
+  border-radius: .5rem;
+  font-size: 1.12rem;
+  font-family: "Segoe UI Emoji", "Apple Color Emoji", "Noto Color Emoji", sans-serif;
+}
+.category-icon-picker__empty { margin: .6rem .2rem .25rem; color: var(--muted, #afc3cb); font-size: .78rem; }
+.category-icon-picker__sr-only {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+@media (pointer: coarse) {
+  .category-icon-picker__grid { grid-template-columns: repeat(auto-fill, minmax(2.75rem, 1fr)); }
+  .category-icon-picker__tile, .category-icon-picker__clear, .category-icon-picker__saved { min-block-size: 2.75rem; }
+}

@@ -518,3 +518,53 @@ a.github-activity-row:focus-visible{outline:2px solid var(--accent);outline-offs
 .projects-workspace details .form { margin-block: 10px; }
 .project-metrics { display: grid; grid-template-columns: 1fr auto; gap: 8px 16px; }
 .project-metrics dd { margin: 0; font-variant-numeric: tabular-nums; }
+
+.project-card-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 15rem), 1fr)); gap: 1rem; }
+.project-card-link { min-height: 13.5rem; display: flex; flex-direction: column; align-items: flex-start; gap: .65rem; padding: 1rem;
+  border: 1px solid var(--border); border-radius: 14px; background: linear-gradient(145deg, color-mix(in srgb, var(--accent) 9%, transparent), transparent 65%); color: inherit; text-decoration: none; }
+.project-card-link:hover { border-color: var(--accent); }
+.project-card-name, .project-card-description { overflow-wrap: anywhere; }
+.project-card-status, .project-card-action { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem; }
+.project-card-action { margin-top: auto; color: var(--accent); }
+
+/* Shared by the Project library's category, root, and compact branch lists. */
+.project-order-surface { position: relative; min-width: 0; list-style: none; padding: 0; }
+.project-order-item { position: relative; min-width: 0; transform: translate(var(--reorder-x, 0), var(--reorder-y, 0)); transition: transform .25s cubic-bezier(.22,.75,.28,1); }
+.project-order-item[data-reorder-source] { z-index: 1; }
+.project-order-item[data-reorder-source] > :is(.project-card,.project-branch-item,.project-category) {
+  outline: 2px solid var(--accent); outline-offset: 2px; opacity: .62;
+}
+.project-order-item[data-reorder-shifting] { z-index: 2; }
+.project-order-surface .project-order-grip {
+  position: absolute; inset-block-start: .65rem; inset-inline-end: .65rem; z-index: 1;
+  inline-size: 2.35rem; block-size: 2.35rem; display: inline-grid; place-items: center;
+  padding: 0; cursor: grab; touch-action: none; opacity: 0; transition: opacity .14s ease;
+}
+.project-order-item:hover > :is(.project-card,.project-branch-item) > .project-order-grip,
+.project-order-item:focus-within > :is(.project-card,.project-branch-item) > .project-order-grip,
+.project-order-grip:is(:focus-visible,[aria-pressed=true]), .project-category-heading:hover > .project-order-grip { opacity: 1; }
+.project-order-grip:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.project-order-surface :is(a,button)[draggable=true] { cursor: grab; }
+.project-order-surface :is(a,button)[draggable=true]:active { cursor: grabbing; }
+.project-category-heading > .project-order-grip { position: static; margin: 0; flex: none; }
+.project-category-order { margin: 0; display: grid; gap: .65rem; }
+.project-category-order > li > .project-category { margin: 0; }
+.project-order-surface[data-native-reorder] > li { pointer-events: none; }
+.project-card-grid.project-order-surface { margin: .7rem 0; align-items: stretch; }
+.project-root-card { min-height: 100%; display: grid; grid-template-rows: minmax(0, 1fr) auto; }
+.project-root-card > .project-card-link { grid-row: 1 / -1; }
+.project-root-card:has(.project-branch-toggle) > .project-card-link { padding-block-end: 3.7rem; }
+.project-root-card > .project-branch-toggle { position: absolute; inset-inline-start: .8rem; inset-block-end: .75rem; }
+.project-branch-toggle { display: inline-flex; align-items: center; gap: .45rem; font-size: .79rem; }
+.project-branch-drawer { margin-block: .85rem; padding: .8rem; border: 1px solid var(--border); border-radius: .7rem; }
+.project-branch-heading { display: flex; justify-content: space-between; align-items: center; gap: .4rem .8rem; flex-wrap: wrap; }
+.project-branch-heading small { color: var(--muted); }
+.project-branch-list { display: grid; gap: .45rem; margin-block: .6rem 0; }
+.project-branch-item { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; padding-inline-end: 3rem; min-height: 3rem; border: 1px solid var(--border); border-radius: .55rem; }
+.project-branch-item > a { flex: 1 1 12rem; min-width: 0; color: inherit; display: flex; align-items: center; gap: .6rem; padding: .6rem; text-decoration: none; }
+.project-branch-item > a:hover { color: var(--accent); }
+.project-branch-item > a span { overflow-wrap: anywhere; }
+.project-branch-item > .project-order-grip { inset-block-start: .25rem; inset-inline-end: .3rem; }
+.project-reorder-announcement { position: absolute; inline-size: 1px; block-size: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media (hover:none), (pointer:coarse) { .project-order-surface .project-order-grip { opacity: 1; } }
+@media (prefers-reduced-motion:reduce) { .project-order-surface :is(.project-order-item,.project-order-grip) { transition: none; } }
