@@ -38,3 +38,42 @@ test('a real Git server declines a stale expected head and preserves the competi
   assert.throws(() => git(source, ...samePullAdvanceArgs({ branch, prior, candidate, parents:[prior], remote })), /stale info/);
   assert.equal(git(remote, 'rev-parse', ref), competing);
 });
+
+test('refuses mismatched retained tree before invoking authorization or push', async () => {
+  const { advanceReviewedPullHead } = await import('./same-pull-advance.mjs');
+  const prior = 'a'.repeat(40), candidate = 'b'.repeat(40), expectedTree = 'c'.repeat(40);
+  const observed = [];
+  const result = await advanceReviewedPullHead({ branch, prior, candidate, expectedTree, remote:'origin',
+    read: async args => {
+      observed.push(args[0]);
+      return candidate + ' ' + prior + ' ' + 'd'.repeat(40);
+    },
+    authorize: async () => { assert.fail('wrong tree must not reach authorization'); },
+    publish: async () => { assert.fail('wrong tree must not reach publication'); }
+  });
+  assert.deepEqual(result, { status:'failed' });
+  assert.deepEqual(observed, ['show']);
+});
+
+test('lost push response can only settle from exact dedicated ref readback', async () => {
+  const { advanceReviewedPullHead } = await import('./same-pull-advance.mjs');
+  const prior = 'a'.repeat(40), candidate = 'b'.repeat(40), expectedTree = 'c'.repeat(40);
+  for (const remoteHead of [candidate, prior, 'd'.repeat(40)]) {
+    const events = [];
+    const result = await advanceReviewedPullHead({ branch, prior, candidate, expectedTree, remote:'origin',
+      read: async args => {
+        events.push(args[0]);
+        if (args[0] === 'show') return [candidate, prior, expectedTree].join(' ');
+        return remoteHead + '\t' + ref;
+      },
+      authorize: async info => { events.push('authorize'); assert.equal(info.tree, expectedTree); return true; },
+      publish: async args => {
+        events.push('push');
+        assert.ok(args.includes('--force-with-lease=' + ref + ':' + prior));
+        throw Error('response lost');
+      }
+    });
+    assert.deepEqual(events, ['show','authorize','push','ls-remote']);
+    assert.deepEqual(result, remoteHead === candidate ? {status:'submitted',tree_sha:expectedTree} : {status:'unknown'});
+  }
+});

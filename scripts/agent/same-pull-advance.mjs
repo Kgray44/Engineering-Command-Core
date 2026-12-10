@@ -16,3 +16,31 @@ export function samePullAdvanceArgs({ branch, prior, candidate, parents, remote 
   // rewrite history: only a verified single-parent child reaches this path.
   return ['push', '--atomic', '--force-with-lease=' + ref + ':' + prior, '--', remote, candidate + ':' + ref];
 }
+
+// Local read must use the isolated object store with replacement objects off.
+// Remote read and publish must be pinned to the repo by the guarded caller.
+export async function advanceReviewedPullHead({ branch, prior, candidate, expectedTree, remote, read, publish, authorize }) {
+  let args;
+  try {
+    if (typeof expectedTree !== 'string' || !commitId.test(expectedTree)) return {status:'failed'};
+    args = samePullAdvanceArgs({branch, prior, candidate, parents:[prior], remote});
+    const identity = await read(['show','--no-patch','--format=%H %P %T',candidate]);
+    if (identity !== [candidate, prior, expectedTree].join(' ')) return {status:'failed'};
+    if (await authorize({branch, prior, candidate, tree:expectedTree}) !== true) return {status:'failed'};
+  } catch {
+    return {status:'failed'};
+  }
+  try {
+    await publish(args);
+  } catch {
+    // A timed out write may have reached the server. Do not repeat it.
+  }
+  try {
+    const ref = 'refs/heads/' + branch;
+    const observed = await read(['ls-remote','--refs','--exit-code','--',remote,ref]);
+    if (observed === candidate + '\t' + ref) return {status:'submitted',tree_sha:expectedTree};
+  } catch {
+    // Ambiguous until the server can reconcile the exact PR identity.
+  }
+  return {status:'unknown'};
+}
