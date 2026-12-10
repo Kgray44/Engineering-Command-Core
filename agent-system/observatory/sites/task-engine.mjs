@@ -1,3 +1,4 @@
+import { readLandedCIReceipts } from './landed-ci-receipts.mjs';
 import { executionOptions, validateExecutionSettings, allowedThinking } from '../execution-options.mjs';
 import { proposedTask, validateNewTask } from '../intake.mjs';
 import { validCheckoutDiagnostic } from '../checkout-diagnostic.mjs';
@@ -801,6 +802,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
     ...(blockedTasks.has(row.task_id) ? { project_blocked: true } : {}),
     task: record(row), ...(projectAware ? { project_id: row.project_id ?? null } : {}), version: row.version, priority: row.priority, lifecycle: publicLifecycle(row, rows, now, true),
     attempts: details(row).attempts.map(exposeAttempt),
+    landed_ci: (await readLandedCIReceipts({ db, owner, namespace, repository, taskRows:[row] })).get(row.task_id) ?? null,
     events: [...proposalControl(row).history, ...(await receipts(row.task_id)).results
       .map(({ event }) => { const { digest, ...receipt } = JSON.parse(event); return receipt; })],
   });

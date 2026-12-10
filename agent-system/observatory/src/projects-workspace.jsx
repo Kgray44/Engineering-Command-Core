@@ -1,5 +1,6 @@
 import { CategoryIconPicker, WorkspaceIcon, WorkspaceIconPicker } from './category-icon-picker.jsx';
 import { loadedWorkspaceIcons } from './workspace-icon-manifest.mjs';
+import { LandedCIEvidence } from './landed-ci-evidence.jsx';
 import { ScopedProjectOrder, projectOrderWithHidden } from './scoped-project-order.jsx';
 import { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
@@ -385,7 +386,7 @@ export function ProjectsWorkspace({ projectId, headers, Panel, Status, Metric, D
     }
   };
   if (demo) return <p className="notice">Use Live mode to open your Projects.</p>;
-  const { application, projects = [], categories = [], project, tasks = [], milestones = [], telemetry, history = [], dependencies = [], task_milestones = [], artifacts = [], github = [], progress, aggregate_progress, breadcrumbs = [], integrations = [] } = data ?? {};
+  const { application, projects = [], categories = [], project, tasks = [], milestones = [], telemetry, history = [], dependencies = [], task_milestones = [], artifacts = [], github = [], progress, aggregate_progress, breadcrumbs = [], integrations = [], landed_ci_receipts = [] } = data ?? {};
   const children = project ? (taskList?.projects ?? []).filter(item => item.parent_project_id === project.id).sort(byPosition) : [];
   const root = (taskList?.projects ?? []).find(item => item.id === breadcrumbs[0]?.id);
   const category = (taskList?.categories ?? []).find(item => item.id === (project?.category_id ?? root?.category_id));
@@ -536,6 +537,11 @@ export function ProjectsWorkspace({ projectId, headers, Panel, Status, Metric, D
           <a className="text-button" href={taskHref(item.task_id)}>{tasks.find(task => task.id === item.task_id)?.title}</a>
         </li>)}</ul>
         {!github.length && <p>No linked repository evidence.</p>}
+        <h3>Post-merge evidence</h3>
+        {landed_ci_receipts.length ? <ul className="task-links">{landed_ci_receipts.map(receipt =>
+          <li key={receipt.integration_id}><a href={taskHref(receipt.task_id)}>
+            {tasks.find(task => task.id === receipt.task_id)?.title ?? 'Associated Task'}</a>
+            <LandedCIEvidence receipt={receipt}/></li>)}</ul> : <LandedCIEvidence/>}
       </Panel>
       <Panel id="project-evidence" title="Artifacts and reports">
         <ul className="project-list">{artifacts.map((item, index) => <li key={item.task_id + index}>
