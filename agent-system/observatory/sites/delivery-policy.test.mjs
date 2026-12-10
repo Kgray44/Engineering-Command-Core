@@ -1,0 +1,183 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { DatabaseSync } from 'node:sqlite';
+import { readFileSync } from 'node:fs';
+import { integrationOperation } from './integration-runs.mjs';
+import { githubIntegration } from './github-integration.mjs';
+
+const all = { auto_ci:true, auto_pr:true, auto_merge:true };
+const off = { ...all, auto_merge:false };
+function setup() {
+  const sqlite=new DatabaseSync(':memory:');
+  sqlite.exec(readFileSync(new URL('./drizzle/0023_delivery_policy.sql',import.meta.url),'utf8'));
+  const db={prepare:sql=>({bind:(...args)=>({first:async()=>sqlite.prepare(sql).get(...args)})})};
+  return (body, extra={})=>integrationOperation({db,owner:'owner',namespace:'live',
+    repository:'Kgray44/Aetherwake',access:{},body,...extra});
+}
+test('all three owner preferences default on and unavailable GitHub authority is not implied',async()=>{
+  const r=await setup()({op:'delivery_policy'});
+  assert.equal(r.status,200);
+  assert.deepEqual(r.body.settings,all);
+  assert.deepEqual(r.body.capabilities,{ci:false,pr:false,merge:false});
+  assert.equal(r.body.version,0);
+});
+test('whole-policy updates are optimistic and isolated by owner and repository',async()=>{
+  const run=setup();
+  const update=await run({op:'save_delivery_policy',expected_version:0,settings:off});
+  assert.equal(update.status,200);
+  assert.equal(update.body.version,1);
+  assert.deepEqual((await run({op:'delivery_policy'})).body.settings,off);
+  assert.equal((await run({op:'save_delivery_policy',expected_version:0,settings:all})).status,409);
+  assert.deepEqual((await run({op:'delivery_policy'},{owner:'other'})).body.settings,all);
+  assert.deepEqual((await run({op:'delivery_policy'},{repository:'Kgray44/treasurehuntSoT'})).body.settings,all);
+});
+test('the worker cannot change policy and only explicit booleans are accepted',async()=>{
+  const run=setup();
+  assert.equal((await run({op:'save_delivery_policy',expected_version:0,settings:off},{worker:true})).status,403);
+  assert.equal((await run({op:'save_delivery_policy',expected_version:0,settings:{...off,auto_ci:'false'}})).status,400);
+  assert.equal((await run({op:'save_delivery_policy',expected_version:0,settings:{...off,extra:true}})).status,400);
+  assert.equal((await run({op:'save_delivery_policy',expected_version:0,settings:off},{namespace:'verification:scope'})).status,403);
+});
+
+
+import { nextDeliveryAction } from './delivery-policy.mjs';
+test('automatic delivery selects only the next currently authorized step',()=>{
+  const run={id:'run',version:8,head_sha:'a'.repeat(40),state:'awaiting_pr',policy:{approval:'explicit_owner_confirmation'}};
+  const caps={ci:true,pr:true,merge:true};
+  const review={revision:run.head_sha,tree:'d'.repeat(40)};
+  const plan=(item,settings=all,proof=review)=>nextDeliveryAction({run:item,settings,capabilities:caps,review:proof});
+  assert.equal(plan(run),null,'automation cannot take over manually created runs');
+  const auto={...run,policy:{approval:'verified_delivery_defaults'}};
+  assert.equal(plan(auto,all,null),null);
+  assert.equal(plan(auto,{...all,auto_pr:false}),null);
+  assert.equal(plan(auto).op,'publish');
+  assert.equal(plan({...auto,publication:{status:'unknown'}}).op,'publish','publish reconciles the exact existing ref, it does not resubmit unknown results');
+  const candidate={...auto,pr_number:4,state:'checking'};
+  assert.equal(plan(candidate).op,'refresh');
+  assert.equal(plan({...candidate,state:'blocked',evidence:{reason:'missing_checks'}}).op,'refresh');
+  assert.equal(plan(candidate,{...all,auto_ci:false}),null);
+  const ready={...candidate,state:'merge_ready',evidence:{base_sha:'b'.repeat(40),tree_sha:review.tree}};
+  assert.equal(plan(ready,off),null);
+  assert.equal(plan(ready).op,'merge');
+  assert.equal(plan(ready,all,{...review,tree:'e'.repeat(40)}),null);
+  assert.equal(plan({...ready,merge_attempt:{status:'unknown'}}).op,'refresh');
+  assert.equal(plan({...ready,stopped:true}),null);
+});
+
+test('delivery poll versions the same candidate through publication and protected merge, and respects a changed switch',async t=>{
+  const sqlite=new DatabaseSync(':memory:');
+  t.after(()=>sqlite.close());
+  for(const file of ['0000_proposals','0003_proposal_publication','0004_cached_proposal_revision','0007_proposal_controls',
+    '0011_task_engine','0015_integration_runs','0022_verifier','0023_delivery_policy']) {
+    sqlite.exec(readFileSync(new URL('./drizzle/'+file+'.sql',import.meta.url),'utf8'));
+  }
+  const db={prepare:sql=>({bind:(...args)=>({first:async()=>sqlite.prepare(sql).get(...args),
+    all:async()=>({results:sqlite.prepare(sql).all(...args)})})})};
+  const repo='Kgray44/Aetherwake', candidate='a'.repeat(40), base='b'.repeat(40), tree='c'.repeat(40);
+  const task='task_'+crypto.randomUUID(), attempt='attempt_'+crypto.randomUUID(), implementation=crypto.randomUUID();
+  let now=Date.parse('2026-12-10T14:01:00.000Z'), opened=0, merges=0;
+  let state='checking',uploaded=false;
+  const access={automatic_delivery_enabled:true,automatic_delivery_since:'2026-12-10T14:00:00.000Z',
+    publish_enabled:true, merge_enabled:true, ci_enabled:true,transfer_enabled:true};
+  const taskRecord={id:task,repository:repo,owner_acceptance:'accepted'};
+  const engine={state:'completed',event:{operation_id:crypto.randomUUID()},accepted_at:new Date(now).toISOString(),attempts:[{
+    id:attempt,state:'succeeded',revision:base,candidate_revision:candidate,branch:'codex/candidate',session_id:implementation,
+  }]};
+  sqlite.prepare('INSERT INTO proposals(owner_id,namespace,task_id,created_at,record,version,engine) VALUES(?,?,?,?,?,?,?)')
+    .run('owner','live',task,new Date(now).toISOString(),JSON.stringify(taskRecord),5,JSON.stringify(engine));
+  const addReview=(version,revision=candidate)=>sqlite.prepare(`INSERT INTO verifier_reviews
+      (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,state,snapshot,report,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,'passed',?,?,?)`)
+    .run('owner','live',repo,crypto.randomUUID(),task,version,attempt,revision,JSON.stringify({
+      base_revision:base,spec_version:1,revision,implementation_session:implementation,
+    }),JSON.stringify({tree,outcome:'passed',session_id:crypto.randomUUID()}),now);
+  const github={
+    publicationSource:async source=>{assert.equal(source.tree_sha,tree);return uploaded?
+      {available:true,tree_sha:tree,branch_exists:true}:{transfer_required:true};},
+    openCandidatePull:async()=>{opened++;return {status:'opened',pr_number:7};},
+    inspect:async()=>({state,base_sha:base,strict_base:true,queue_required:false,tree_sha:tree,
+      checks:[{context:'verification',app:15368}],...(state==='merged'?{merged_sha:'d'.repeat(40)}:{})}),
+    inspectLanded:async()=>({state:'passed',runs:[42]}),
+    requestMerge:async(number,head,method,queue,b)=>{
+      assert.deepEqual([number,head,method,queue,b],[7,candidate,'squash',false,base]);merges++;state='merged';return {status:'merged'};
+    },
+  };
+  const run=(body,extra={})=>integrationOperation({db,owner:'owner',namespace:'live',repository:repo,access,body,github,now,...extra});
+  const tick=(extra={})=>run({op:'delivery_tick',operation_id:crypto.randomUUID(),...extra},{worker:true});
+  assert.equal((await run({op:'delivery_tick',operation_id:crypto.randomUUID()})).status,403);
+  addReview(3); // review is too old for this Task version
+  assert.equal((await tick()).body.step,null);
+  addReview(4);
+  assert.equal((await tick({task_ids:['task_'+crypto.randomUUID()]})).body.step,null);
+  const registered=await tick();
+  assert.equal(registered.body.step,'start');
+  now+=30_001;
+  const queued=await tick();
+  assert.equal(queued.body.run.transfer.status,'queued');
+  const worker_id=crypto.randomUUID();
+  const claim={op:'integration_claim',operation_id:crypto.randomUUID(),worker_id};
+  assert.equal((await run(claim,{worker:true})).body.job,null,'ordinary Task worker cannot take autonomous custody');
+  const {job}=(await run(claim,{worker:true,deliveryWorker:true})).body;
+  assert.equal(job.task.head_sha,candidate);
+  assert.equal(job.task.tree_sha,tree);
+  const host=(op,expected_version,values)=>run({op,operation_id:crypto.randomUUID(),id:job.integration_id,
+    claim_id:job.claim_id,worker_id,expected_version,...values},{worker:true,deliveryWorker:true});
+  assert.equal((await run({op:'save_delivery_policy',expected_version:0,settings:{...all,auto_pr:false}})).status,200);
+  assert.equal((await host('integration_begin',job.version,{tree_sha:tree})).status,409);
+  assert.equal((await run({op:'save_delivery_policy',expected_version:1,settings:all})).status,200);
+  const sending=await host('integration_begin',job.version,{tree_sha:tree});
+  assert.equal(sending.body.run.transfer.status,'sending');
+  uploaded=true;
+  const verified=await host('integration_report',sending.body.run.version,{status:'submitted'});
+  assert.equal(verified.body.run.transfer.status,'verified');
+  now+=30_001;
+  const published=await tick();
+  assert.equal(published.body.step,'publish');
+  assert.equal(opened,1);
+  assert.equal(published.body.run.id,registered.body.run.id);
+  assert.equal((await run({op:'save_delivery_policy',expected_version:2,settings:off})).status,200);
+  now+=30_001;
+  state='merge_ready';
+  assert.equal((await tick()).body.step,'refresh');
+  now+=30_001;
+  assert.equal((await tick()).body.step,null);
+  assert.equal(merges,0);
+  assert.equal((await run({op:'save_delivery_policy',expected_version:3,settings:all})).status,200);
+  const landed=await tick();
+  assert.equal(landed.body.step,'merge');
+  assert.equal(landed.body.run.state,'merged');
+  assert.equal(merges,1);
+  now+=30_001;
+  const post=await tick();
+  assert.equal(post.body.step,'verify_landed');
+  assert.equal(post.body.run.landed_ci.state,'passed');
+  assert.equal((await tick()).body.step,null);
+});
+
+
+test('landed CI requires matching tree and a native push job on the exact main revision',async()=>{
+  const head='f'.repeat(40), tree='e'.repeat(40), repository='Kgray44/Aetherwake';
+  let event='push',branch='main',returnedTree=tree,result='success';
+  const fetcher=async input=>{
+    const url=new URL(input);
+    if(url.pathname.endsWith('/check-runs'))return Response.json({total_count:1,check_runs:[{
+      name:'verification',app:{id:15368},details_url:'https://github.com/'+repository+'/actions/runs/42/job/17',
+      head_sha:head,status:'completed',conclusion:result,
+    }]});
+    if(url.pathname.endsWith('/actions/runs'))return Response.json({total_count:1,workflow_runs:[{
+      id:42,head_sha:head,head_branch:branch,event,repository:{full_name:repository},head_repository:{full_name:repository},
+    }]});
+    return Response.json({sha:head,commit:{tree:{sha:returnedTree}}});
+  };
+  const github=githubIntegration(fetcher,'private-read',null,null,repository);
+  const verify=()=>github.inspectLanded(head,tree,[{context:'verification',app:15368}]);
+  assert.equal((await verify()).state,'passed');
+  event='pull_request';
+  assert.equal((await verify()).state,'pending');
+  event='push';branch='candidate';
+  assert.equal((await verify()).state,'pending');
+  branch='main';returnedTree='d'.repeat(40);
+  assert.equal((await verify()).reason,'landed_tree_differs');
+  returnedTree=tree;result='failure';
+  assert.equal((await verify()).state,'failed');
+});

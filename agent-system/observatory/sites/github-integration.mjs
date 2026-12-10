@@ -444,6 +444,32 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
     catch { return false; }
   }
 
-  return { inspect, preview: candidate => inspect(candidate, true), requestMerge, rerunTarget,
+  async function inspectLanded(head, tree, required) {
+    if (!token||!isRevision(head)||!isRevision(tree)||!Array.isArray(required)||!required.length) return {state:'blocked',reason:'identity'};
+    const reader=githubReader(read,AbortSignal.timeout(8000),token,Date.now,null,0,repository);
+    try {
+      const [{data:commit},checks,runs]=await Promise.all([
+        reader.get('/commits/'+head),reader.get('/commits/'+head+'/check-runs?per_page=100'),
+        reader.get('/actions/runs?head_sha='+head+'&event=push&branch=main&per_page=100'),
+      ]);
+      if (commit?.sha!==head||commit.commit?.tree?.sha!==tree) return {state:'blocked',reason:'landed_tree_differs',head};
+      const checkRows=checks.data?.check_runs, runRows=runs.data?.workflow_runs;
+      if (checks.hasNext||runs.hasNext||!Array.isArray(checkRows)||!Array.isArray(runRows)||
+          checks.data.total_count!==checkRows.length||runs.data.total_count!==runRows.length) return {state:'pending',reason:'incomplete_evidence',head};
+      const eligible=runRows.filter(run=>run.head_sha===head&&run.event==='push'&&run.head_branch==='main'&&
+        run.repository?.full_name===repository&&run.head_repository?.full_name===repository&&positive(run.id));
+      const outputs=required.map(({context,app})=>{
+        const observed=checkRows.filter(check=>check.head_sha===head&&check.name===context&&(!app||check.app?.id===app)&&
+          typeof check.details_url==='string'&&eligible.some(run=>check.details_url.startsWith(runLink(run.id)+'/job/')));
+        return observed.some(check=>check.status==='completed'&&!passing.has(check.conclusion))?'failed':
+          observed.length&&observed.every(check=>check.status==='completed'&&passing.has(check.conclusion))?'passed':'pending';
+      });
+      return {state:outputs.includes('failed')?'failed':outputs.every(value=>value==='passed')?'passed':'pending',
+        head,tree,runs:eligible.map(run=>run.id)};
+    } catch(error) {
+      return {state:'pending',reason:classify(error).reason,head};
+    }
+  }
+  return { inspect, inspectLanded, preview: candidate => inspect(candidate, true), requestMerge, rerunTarget,
     mergeStatus, publicationSource, openCandidatePull, repairSource, transferAnchor };
 }

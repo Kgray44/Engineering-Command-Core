@@ -111,7 +111,8 @@ export function createWorker({ assets, validate, sourceRevision, validateEvent, 
       let body;
       try {
         body = readOnly
-          ? url.searchParams.has('id') ? { op: 'get', id: url.searchParams.get('id') } :
+          ? url.searchParams.has('delivery_policy') ? {op:'delivery_policy'} :
+            url.searchParams.has('id') ? { op: 'get', id: url.searchParams.get('id') } :
             { op: 'list', task_id: url.searchParams.get('task_id') ?? undefined }
           : JSON.parse(await readBounded(request.body, 4096));
       } catch (cause) { return error('Invalid integration request', cause instanceof RangeError ? 413 : 400); }

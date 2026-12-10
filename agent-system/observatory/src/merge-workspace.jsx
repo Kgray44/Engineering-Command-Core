@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from 'react';
+import { DeliverySettings } from './delivery-settings.jsx';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { GitMerge, GitPullRequest, RefreshCw } from 'lucide-react';
 import { motion, useReducedMotion } from 'motion/react';
 import { taskHref } from './task-workspace.mjs';
@@ -46,6 +47,7 @@ export function IntegrationTaskStatus({ runs, loading, error, attemptId, taskId 
     <GitMerge size={16} aria-hidden="true"/>
     <strong>{loading ? 'Loading merge status' : error ? 'Merge status unavailable' : labels[run?.state] ?? 'Merge not requested'}</strong>
     {run?.evidence?.merged_sha && <code className="integration-sha">{run.evidence.merged_sha}</code>}
+    {run?.landed_ci && <span>Post-merge CI: {run.landed_ci.state}</span>}
     <a href={'#merge?task=' + encodeURIComponent(taskId)}>Open Merge Workspace</a>
   </div>;
 }
@@ -73,6 +75,7 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
   const reduce = useReducedMotion();
   const { runs, access, loading, error, reload } = useIntegrationRuns(headers, !demo);
   const verification = headers?.['x-observatory-verification'];
+  const policyRequest = useCallback((query, body) => integrationRequest({}, query, body), []);
   useEffect(() => {
     if (!selected) return;
     let active = true;
@@ -132,6 +135,7 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
   if (demo) return <p className="notice">Switch to Live to view integration evidence.</p>;
   if (error) return <p className="notice" role="alert">{error}</p>;
   return <div className="integration-workspace">
+    {!verification && <DeliverySettings request={policyRequest}/>}
     <section className="panel integration-intake" aria-labelledby="integration-start-title">
       <h2 id="integration-start-title">Start integration</h2>
       <div className="integration-actions" role="group" aria-label="Integration source">
