@@ -62,3 +62,24 @@ test('Windows selects explicit MXC and the narrow named profile, never generic f
   assert.equal(env.ECC_VERIFIER_WORKER_KEY,undefined);
   assert.throws(()=>verifierCommand({cwd:'D:/isolated',schema:'D:/answer.json',windowsIsolation:{gitRoot:GIT,nodeRoot:NODE},parentEnv:{}}),/tool roots/);
 });
+
+test('expired admitted review releases its supervisor slot',async()=>{
+  const {runVerifierCycle}=await import('./ecc-verifier-worker.mjs');
+  const reviewId='expired-review';
+  let record={
+    phase:'admitted',
+    receipt:'prior-receipt',
+    claim:{id:reviewId,lease_until:'2000-01-01T00:00:00.000Z'},
+  };
+  let workspaceResolutions=0;
+  const result=await runVerifierCycle({
+    store:{load:async()=>structuredClone(record),save:async value=>{record=structuredClone(value);}},
+    transport:async()=>assert.fail('unexpected dispatch'),
+    resolveWorkspace:async()=>{workspaceResolutions++;return null;},
+    execute:async()=>assert.fail('unexpected review launch'),
+  });
+  assert.equal(result.status,'claim_expired');
+  assert.equal(record.phase,'idle');
+  assert.equal(workspaceResolutions,0);
+  assert.equal(result.claim_id,reviewId);
+});
