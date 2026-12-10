@@ -120,11 +120,13 @@ export async function runVerifierCycle({store,transport,resolveWorkspace,execute
     await save({...record,phase:'admitted',claim});
   }
   if(record.phase==='admitted') {
+    if (record.claim.lease_until && Date.parse(record.claim.lease_until)<=Date.now()) {
+      const oldClaimId=record.claim.id;
+      await save({...record,phase:'idle'});
+      return {status:'claim_expired',claim_id:oldClaimId};
+    }
     const options=await resolveWorkspace(record.claim);
     if(!options) return {status:'workspace_unavailable',claim_id:record.claim.id};
-    if (record.claim.lease_until && Date.parse(record.claim.lease_until)<=Date.now()) {
-      return {status:'claim_expired',claim_id:record.claim.id};
-    }
     await save({...record,phase:'starting'});
     const policy=record.claim.policy??{};
     const report=await execute({...options,claim:record.claim,
