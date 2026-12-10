@@ -537,6 +537,51 @@ test('the native transfer passes the immutable SHA to Git without credentials in
   assert.equal(repairDiffPaths(':100644 120000 ab cd M\0src/service.mjs\0',['src/service.mjs']),null);
 });
 
+
+test('the repair worker will update only the same claimed PR ref after the reviewed immutable proof is present', async () => {
+  const id=uuid(), taskId='task_'+uuid(), branch='codex/aads-task-'+taskId.slice(5);
+  const frozen='aads/integration/'+id, repairRef='aads/repair-pr/'+id, tree=sha('f');
+  const workspace=resolve('fixture-workspace'), scratchRoot=resolve('scratch-advance'), scratch=join(scratchRoot,'.aads-transfer-fixture');
+  const token='github_pat_'+'a'.repeat(30);
+  for (const proof of [head, base]) {
+    const calls=[];
+    const result=await transferReviewedCandidate({
+      job:{integration_id:id,branch:frozen,task:{id:taskId,head_sha:head,parent_sha:base,branch},
+        advance:{branch:repairRef,previous_head:base,tree_sha:tree,pr_number:345}},
+      workspace,scratchRoot,token,gitBin:resolve('trusted-git'),
+      filesystem:{realpath:async p=>p,lstat:async()=>{throw Object.assign(Error('not found'),{code:'ENOENT'});},
+        mkdtemp:async()=>scratch,rm:async()=>{}},
+      authorizeAdvance:async (t,_shallow,advance)=> {
+        assert.equal(proof,head);
+        assert.equal(t,tree);
+        assert.equal(advance.pr_number,345);
+        return true;
+      },
+      async run(_executable,args,opts) {
+        calls.push({args,opts});
+        if(args.includes('--get-all')) return {stdout:'https://github.com/Kgray44/Aetherwake.git'};
+        if(args.includes('--show-toplevel')) return {stdout:[workspace,join(workspace,'.git'),head].join('\n')};
+        if(args.includes('symbolic-ref')) return {stdout:branch};
+        if(args.includes('show')) return {stdout:[head,base,tree].join(' ')};
+        if(args.includes('cat-file')) return {stdout:'tree'};
+        if(args.includes('ls-remote')) {
+          const ref=args.at(-1);
+          return {stdout:(ref.endsWith(frozen)?proof:head)+'\t'+ref};
+        }
+        return {stdout:''};
+      },
+    });
+    const pushes=calls.filter(c=>c.args.includes('push'));
+    assert.equal(pushes.length,proof===head?1:0);
+    assert.equal(result.status,proof===head?'submitted':'failed');
+    if(proof===head) {
+      assert.equal(pushes[0].args.at(-1),head+':refs/heads/'+repairRef);
+      assert.ok(pushes[0].args.includes('--force-with-lease=refs/heads/'+repairRef+':'+base));
+      assert.ok(pushes[0].args.every(arg=>!arg.includes(token)));
+    }
+  }
+});
+
 test('a repair worker cannot start a model turn with an external MCP tool enabled', async () => {
   const child = Object.assign(new EventEmitter(), { stdin:new PassThrough(), stdout:new PassThrough(), kill() {} });
   const workspace = resolve('repair-fixture');
