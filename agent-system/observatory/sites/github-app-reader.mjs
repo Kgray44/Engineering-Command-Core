@@ -30,7 +30,7 @@ export function githubAppRepositoryReader({issuer,installation,secret,repository
       stage='github_response';
       const data=JSON.parse(await readBounded(response.body,12000));
       const expires=Date.parse(data.expires_at);
-      if (!/^ghs_[A-Za-z0-9_]{20,}$/.test(data.token??'')||!Array.isArray(data.repositories)||data.repositories.length!==1||
+      if (!/^ghs_[A-Za-z0-9_.-]{20,2000}$/.test(data.token??'')||!Array.isArray(data.repositories)||data.repositories.length!==1||
           data.repositories[0]?.full_name?.toLowerCase()!==repository.toLowerCase()||data.permissions?.checks!=='read'||
           Object.entries(data.permissions).some(([key,val])=>val!=='read'||(!Object.hasOwn(readPermissions,key)&&key!=='metadata'))||
           !(expires>now()+120_000&&expires<=now()+3700_000)) {diagnostic('scope_or_expiry_invalid');return null;}

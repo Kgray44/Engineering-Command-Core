@@ -21,11 +21,11 @@ test('mint signs a bounded GitHub App JWT and requests only the current reposito
       assert.deepEqual(JSON.parse(init.body),{repositories:['treasurehuntSoT'],
         permissions:{actions:'read',administration:'read',checks:'read',contents:'read',pull_requests:'read',statuses:'read'}});
       count++;
-      return Response.json({token:'ghs_'+'7'.repeat(40),expires_at:new Date(now+3600000).toISOString(),
+      return Response.json({token:'ghs_'+'aBc-_.XyZ12345'.repeat(27),expires_at:new Date(now+3600000).toISOString(),
         permissions:{actions:'read',checks:'read',metadata:'read'},repositories:[{full_name:'Kgray44/treasurehuntSoT'}]},{status:201});
     }});
   assert.match(await call(),/^ghs_/);
-  assert.equal(await call(),'ghs_'+'7'.repeat(40));
+  assert.equal(await call(),'ghs_'+'aBc-_.XyZ12345'.repeat(27));
   assert.equal(count,1);
 });
 test('mint rejects broader, write-capable, or mismatched responses',async()=>{
