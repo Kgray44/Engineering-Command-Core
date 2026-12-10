@@ -375,7 +375,7 @@ function commandChange(task, lifecycle, { action, now, rows, access, nextVersion
     last.state = 'checkpointed';
     return { lifecycle:{
       ...lifecycle, state:'queued', start_at:now, cycle_start:lifecycle.attempts.length,
-      feedback:action.feedback.trim(), changed_assumption:undefined, followup_revision:last.candidate_revision,
+      feedback:action.feedback.trim(), feedback_origin:access==='verifier'?'verifier':undefined, changed_assumption:undefined, followup_revision:last.candidate_revision,
       resume_attempt_id:last.id,
     } };
   }
@@ -677,7 +677,7 @@ export async function readTaskRows({ db, owner, namespace, now = Date.now(), rec
 function claimPayload(task,lifecycle,attempt,separateNotes) {
   const interrupted = lifecycle.attempts.find(item=>item.id===attempt.resume_interrupted_attempt_id);
   const feedback = [
-    lifecycle.feedback && 'Owner feedback for this follow-up attempt\n' + lifecycle.feedback,
+    lifecycle.feedback && (lifecycle.feedback_origin==='verifier'?'Independent Verifier findings for this follow-up attempt\n':'Owner feedback for this follow-up attempt\n') + lifecycle.feedback,
     attempt.changed_assumption && 'Owner retry diagnosis and changed assumption\n' + attempt.changed_assumption,
   ].filter(Boolean);
   return {
@@ -696,12 +696,14 @@ const workerFreshnessMs = 60_000;
 export const workerLivenessMaxAgeMs = 86_400_000;
 
 export async function taskOperation({ db, owner, namespace, body, access, validate, revision, repository, projectId, projectAware = false, cloudEnabled = false, selectorsEnabled = false, now = Date.now() }) {
+  const verifierFollowup = access==='verifier' && body?.op==='command' && body.action?.type==='continue_candidate';
+  if (access==='verifier' && !verifierFollowup) return failure(403,'Verifier may only continue its exact authorized candidate');
   if (!body || !['list', 'get', 'register', 'command', ...workerOperations].includes(body.op)) return failure(400, 'Invalid Task operation');
   if (projectAware && [body.repository, body.fields?.repository, body.action?.fields?.repository].some(value => value !== undefined && value !== repository)) {
     return failure(400, 'Repository differs from the configured application');
   }
   if (workerOperations.has(body.op) && access !== 'worker') return failure(403, 'Executor authorization required');
-  if (body.op === 'command' && access !== 'owner' && !agentCommands.has(body.action?.type)) return failure(403, 'Owner action required');
+  if (body.op === 'command' && access !== 'owner' && !verifierFollowup && !agentCommands.has(body.action?.type)) return failure(403, 'Owner action required');
   if (access === 'worker' && !workerOperations.has(body.op)) return failure(403, 'Executor scope does not allow this operation');
   if (!['list', 'get', 'worker_pulse'].includes(body.op) && !operationId.test(body.operation_id)) return failure(400, 'Operation UUID required');
   if (['get', 'command', 'report','recover_worker_candidate'].includes(body.op) && !taskId(body.task_id)) return failure(400, 'Invalid Task ID');
@@ -886,9 +888,16 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
     const next = { ...lifecycle, event: { ...event(id, kind, version, lifecycle.state, attemptId, eventDigest), ...receipt } };
     const guard = (fenceGraph ? unchangedGraph : 'version = ?') + (projectAware && kind === 'claim' ? ' AND ' + projectGate : '');
     const args = fenceGraph ? snapshotArgs() : [row.version];
+    const repairFence=verifierFollowup ? ` AND EXISTS (
+      SELECT 1 FROM verifier_reviews v JOIN verifier_policies k ON k.owner_id=v.owner_id AND k.namespace=v.namespace
+        AND k.repository=v.repository AND k.task_id=v.task_id AND k.id=v.policy_id
+      WHERE v.owner_id=proposals.owner_id AND v.namespace=proposals.namespace AND v.task_id=proposals.task_id
+        AND v.repository=? AND v.id=? AND v.task_version=proposals.version AND v.state='repair-required'
+        AND v.report_digest=? AND k.expires_at>?)` : '';
+    if(verifierFollowup) args.push(repository,body.operation_id,receipt.report_digest,now);
     const result = await query(`
       UPDATE proposals SET record = ?, engine = ?, version = ?, priority = ?
-      WHERE owner_id = ? AND namespace = ? AND task_id = ? AND github_state IS ? AND ${guard}
+      WHERE owner_id = ? AND namespace = ? AND task_id = ? AND github_state IS ? AND ${guard}${repairFence}
       RETURNING *
     `, JSON.stringify(task), JSON.stringify(next), version, priority, owner, namespace, row.task_id, row.github_state, ...args).first();
     if (result) rows.set(row.task_id, result);
@@ -1003,11 +1012,33 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
   const task = record(currentRow);
   const lifecycle = details(currentRow);
   if(body.op==='recover_worker_candidate' && lifecycle.executor==='codex_cloud') return failure(409,'Cloud reviews cannot be recovered as native candidates');
+  let verifierReceipt;
+  if (verifierFollowup) {
+    if (!repository || task.repository!==repository || lifecycle.executor!=='codex' || lifecycle.pending_spec || blockedTasks.has(body.task_id))
+      return failure(409,'Verifier repair is unavailable for the current Task state');
+    const review=await query(`SELECT v.report,v.report_digest,k.configuration FROM verifier_reviews v JOIN verifier_policies k
+        ON k.owner_id=v.owner_id AND k.namespace=v.namespace AND k.repository=v.repository AND k.task_id=v.task_id AND k.id=v.policy_id
+      WHERE v.owner_id=? AND v.namespace=? AND v.repository=? AND v.task_id=? AND v.task_version=?
+        AND v.id=? AND v.attempt_id=? AND v.revision=? AND v.state='repair-required' AND k.expires_at>?`,
+      owner,namespace,repository,body.task_id,currentRow.version,body.operation_id,body.action.attempt_id,body.action.revision,now).first();
+    if(!review) return failure(409,'Exact current Verifier repair authority required');
+    const {max_repairs=0}=JSON.parse(review.configuration), report=JSON.parse(review.report);
+    const history=lifecycle.verifier_repairs??[];
+    const failed=report.criteria.filter(c=>c.status==='failed');
+    if(!Number.isSafeInteger(max_repairs)||max_repairs<1||max_repairs>3||history.length>=max_repairs||
+        report.criteria.some(c=>c.status==='blocked')||!failed.length||failed.some(c=>!c.repair))
+      return failure(409,'Repair budget or eligibility unavailable');
+    const fingerprint=await sha256(JSON.stringify(failed.map(c=>c.id).sort()));
+    if(history.some(r=>r.fingerprint===fingerprint)) return failure(409,'Repeated Verifier finding requires review');
+    body={...body,action:{...body.action,feedback:failed.map(c=>c.id+': '+c.repair).join('\n').slice(0,2000)}};
+    verifierReceipt={review_id:body.operation_id,report_digest:review.report_digest,fingerprint,revision:body.action.revision};
+  }
   const change = body.op === 'command'
     ? commandChange(task, lifecycle, { action: body.action, now, rows, access, nextVersion: currentRow.version + 1,
       priority: currentRow.priority, operationId: body.operation_id })
     : body.op === 'recover_worker_candidate' ? await recoverWorkerCandidate(lifecycle,body,now) : workerChange(lifecycle, body, now);
   if (change.status) return change;
+  if(verifierReceipt) change.lifecycle.verifier_repairs=[...(lifecycle.verifier_repairs??[]),verifierReceipt];
   const nextTask = change.task ?? task;
   if (change.specification && !validate({ ...nextTask, ...change.specification.after })) {
     return failure(400, 'Invalid Task specification');
@@ -1019,6 +1050,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
   const action = body.action;
   const latest = lifecycle.attempts.at(-1);
   const receipt = {
+    ...verifierReceipt,
     ...(change.addendum ? { addendum: change.addendum } : {}),
     ...(change.addenda?.length ? { addenda: change.addenda.map(addendumReceipt) } : {}),
     ...(['admit','configure_execution'].includes(action?.type) ? { max_attempt_minutes:attemptLimit(change.lifecycle),

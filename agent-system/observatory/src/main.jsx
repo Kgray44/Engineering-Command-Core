@@ -34,6 +34,7 @@ const TaskDeliveryEvidence=lazy(()=>import('./task-engine-controls.jsx').then(mo
 const loadTaskTelemetry=()=>import('./task-telemetry.jsx');
 const TaskTelemetry=lazy(()=>loadTaskTelemetry().then(module=>({default:module.TaskTelemetry})));
 
+const VerifierWorkspace=lazy(()=>import('./verifier-workspace.jsx').then(m=>({default:m.VerifierWorkspace})));
 const ProjectsWorkspace=lazy(()=>import('./projects-workspace.jsx').then(m=>({default:m.ProjectsWorkspace})));
 const EngineeringAnalyticsPage=lazy(()=>import('./engineering-analytics-page.jsx').then(m=>({default:m.EngineeringAnalyticsPage})));
 const TaskFailureInvestigation=lazy(()=>import('./failure-investigation.jsx').then(m=>({default:m.TaskFailureInvestigation})));
@@ -41,7 +42,7 @@ const GitHubActivityDetails=lazy(()=>import('./github-activity-pages.jsx').then(
 const GitHubActivityList=lazy(()=>import('./github-activity-pages.jsx').then(m=>({default:m.GitHubActivityList})));
 
 const types=['visual','bug','backend','performance','security','research','documentation','feature','maintenance','integration'];
-const nav=[['overview','Overview',Activity],['projects','Projects',Boxes],['tasks','Task Control Center',ListTodo],['merge','Merge Workspace',GitPullRequest],['analytics','Engineering analytics',BarChart3],['pulls','Pull requests',GitPullRequest],['runs','CI runs',Workflow],['create','New task',Plus]];
+const nav=[['overview','Overview',Activity],['projects','Projects',Boxes],['tasks','Task Control Center',ListTodo],['verifier','The Verifier',ShieldCheck],['merge','Merge Workspace',GitPullRequest],['analytics','Engineering analytics',BarChart3],['pulls','Pull requests',GitPullRequest],['runs','CI runs',Workflow],['create','New task',Plus]];
 const fmt=v=>v&&!Number.isNaN(Date.parse(v))?new Date(v).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):'Unavailable';
 const date=v=>v&&!Number.isNaN(Date.parse(v))?new Date(v).toLocaleDateString(undefined,{month:'short',day:'numeric'}):'Unavailable';
 const short=v=>v?String(v).slice(0,10):'Unavailable';
@@ -105,6 +106,9 @@ const [execution,setExecution]=useState(null);
 const [telemetryScope,setTelemetryScope]=useState(null);
 const [hasLiveFeed,setHasLiveFeed]=useState(false);
 const [routeHash,setRouteHash]=useState(()=>window.location.hash);
+const verifierRoute=/^#verifier(?:\/([A-Za-z0-9_.:%-]{1,600}))?$/.exec(routeHash);
+let verifierTask=null;
+if(verifierRoute?.[1]){try{verifierTask=decodeURIComponent(verifierRoute[1]);}catch{ /* Invalid task URL */ }}
 const githubView=parseActivityHref(routeHash);
 const taskRoute=parseTaskHref(routeHash);
 const projectRoute=/^#projects(?:\/([a-f0-9-]+))?$/.exec(routeHash);
@@ -114,7 +118,7 @@ const [githubFilters,setGitHubFilters]=useState({
   pulls:{query:'',state:'',group:'',oldest:false},
   runs:{query:'',state:'',group:'',oldest:false}
 });
-const page=projectRoute ? 'projects' : mergeRoute ? 'merge' : githubView ? (githubView.id ? 'github-detail' : githubView.kind) : taskRoute ? (taskRoute.id ? 'detail' : 'tasks') : localPage;
+const page=verifierRoute ? 'verifier' : projectRoute ? 'projects' : mergeRoute ? 'merge' : githubView ? (githubView.id ? 'github-detail' : githubView.kind) : taskRoute ? (taskRoute.id ? 'detail' : 'tasks') : localPage;
 const onTaskDetail=page==='detail';
 const activeNavigation=githubView?.kind ?? (onTaskDetail?'tasks':page);
 useEffect(()=>{
@@ -127,8 +131,8 @@ useEffect(()=>{
   };
 },[]);
 useEffect(()=>{
-  if(githubView||taskRoute||projectRoute) window.scrollTo(0,0);
-  if(taskRoute||projectRoute) heading.current?.focus({preventScroll:true});
+  if(githubView||taskRoute||projectRoute||verifierRoute) window.scrollTo(0,0);
+  if(taskRoute||projectRoute||verifierRoute) heading.current?.focus({preventScroll:true});
 },[routeHash]);
 const [engine,setEngine]=useState({status:'checking',tasks:[]});
 const [github,setGitHub]=useState(null),[proposals,setProposals]=useState(null);
@@ -285,6 +289,16 @@ const conversation = canonical?.attempts.findLast(attempt=>codexThreadHref(attem
 const taskAttempts=current?mergeTaskAttempts(current.id,related(current.id,'attempt'),canonical?.attempts??[]):[];
 const {pricing,loadingPrice}=useOpenAIPricing([...taskAttempts,...integrationRuns.runs.flatMap(run=>run.source_repairs ?? [])],
   page==='detail'&&!demo,verificationHeaders);
+const requestedAttempt=taskAttempts.some(attempt=>attempt.id===taskRoute?.attemptId)?taskRoute.attemptId:null;
+useEffect(()=>{
+  if(!requestedAttempt)return;
+  const frame=requestAnimationFrame(()=>{
+    const attempt=document.getElementById('task-attempt-'+requestedAttempt);
+    attempt?.querySelector('h3')?.focus({preventScroll:true});
+    attempt?.scrollIntoView({block:'start',behavior:reduce?'instant':'smooth'});
+  });
+  return ()=>cancelAnimationFrame(frame);
+},[requestedAttempt,reduce]);
 const developmentNotes=current?taskDevelopmentNotes(current.id,taskEvents,taskAttempts):[];
 const dispatchStatus=workerDispatchStatus(engine.workerDispatch,workerAccess);
 const nextAction=taskNextAction(canonical,workerAccess,engine.workerDispatch);
@@ -301,6 +315,10 @@ const select=id=>{
 const proposalControls=current&&!demo&&Object.hasOwn(proposals?.controls??{},current.id)?proposals.controls[current.id]:null;
 const navigate=id=>{
   setNewTaskProject(null);
+  if(id==='verifier'){
+    window.location.hash='#verifier';
+    return;
+  }
   if(id==='projects'){
     window.location.hash='#projects';
     return;
@@ -379,7 +397,8 @@ const retryPublication=async()=>{
   }catch(err){setPublishError(err.message)}finally{setSaving(false)}
 };
 const [projectRefresh,setProjectRefresh]=useState(0);
-const title=({overview:'Engineering overview',projects:'Project Control Center',tasks:'Task Control Center',detail:current?.title??'Task inspection',merge:'Merge Workspace',analytics:'Engineering analytics',create:'Create task',pulls:'Pull requests',runs:'CI runs','github-detail':githubView?.kind==='pulls'?'Pull request':'CI run'})[page],desc=({overview:'Systems intelligence / Engineering operations',projects:'Manage milestones and engineering work by project',tasks:'Create and manage private proposals. Inspect Tasks and their execution records.',detail:'Complete execution trace and acceptance evidence',merge:'Inspect pull requests, required checks, and verified merges into main',analytics:'Delivery, verification, and execution observations',create:'Structured engineering task intake',pulls:'Find changes and inspect their GitHub details',runs:'Inspect workflow outcomes, jobs, and steps','github-detail':'Kgray44 / Aetherwake'})[page];
+const [verifierRefresh,setVerifierRefresh]=useState(0);
+const title=({overview:'Engineering overview',projects:'Project Control Center',tasks:'Task Control Center',verifier:'The Verifier',detail:current?.title??'Task inspection',merge:'Merge Workspace',analytics:'Engineering analytics',create:'Create task',pulls:'Pull requests',runs:'CI runs','github-detail':githubView?.kind==='pulls'?'Pull request':'CI run'})[page],desc=({overview:'Systems intelligence / Engineering operations',projects:'Manage milestones and engineering work by project',tasks:'Create and manage private proposals. Inspect Tasks and their execution records.',verifier:'Independent review queue, findings, and candidate evidence',detail:'Complete execution trace and acceptance evidence',merge:'Inspect pull requests, required checks, and verified merges into main',analytics:'Delivery, verification, and execution observations',create:'Structured engineering task intake',pulls:'Find changes and inspect their GitHub details',runs:'Inspect workflow outcomes, jobs, and steps','github-detail':'Kgray44 / Aetherwake'})[page];
 useEffect(()=>{document.title=title+' · Aetherwake Observatory'},[title]);
 const githubUi={Metric,Panel,Rise,Status};
 const jumpToSection=id=>{
@@ -392,7 +411,7 @@ const dispatchObservation=!demo&&watchingTasks&&engine.status==='available'&&
   <div className="notice"><Radio size={16}/><span>{dispatchStatus.label}{Number.isInteger(engine.workerDispatch?.total_slots)&&
     <> · {engine.workerDispatch.active_slots} of {engine.workerDispatch.total_slots} execution slots in use</>}{dispatchStatus.at&&
     <> · Last verified worker heartbeat <time dateTime={dispatchStatus.at}>{new Date(dispatchStatus.at).toLocaleString()}</time></>}</span></div>;
-return <div className="app-shell"><Ambient/><aside className="sidebar"><div className="brand"><span className="brand-logo"><Layers3 size={21} strokeWidth={1.6}/></span><div><b>AETHERWAKE</b><small>ENGINEERING SYSTEMS</small></div></div><div className="rail-caption">OPERATIONS</div><nav>{nav.map(([id,label,Icon])=><motion.button key={id} className={'nav-link '+((activeNavigation===id)?'selected':'')} onClick={()=>navigate(id)} whileHover={{x:3}} whileTap={{scale:.98}}><Icon size={17} strokeWidth={1.7}/>{label}{(activeNavigation===id)&&<motion.span className="nav-indicator" layoutId="nav-indicator" transition={{type:'spring',stiffness:350,damping:30}}/>}</motion.button>)}</nav><div className="sidebar-bottom"><div className="connect-label"><span className="live-dot"/> {proposals?'PRIVATE SITES HOST':'LOCAL CONTROL PLANE'}</div><div className="mono">{short(revision)}</div><div>CONTRACT v1.0 · PHASE E</div></div></aside><main className="main"><header className="topbar"><div><div className="overline"><span className="overline-line"/>AETHERWAKE / ENGINEERING OBSERVATORY</div><h1 ref={heading} tabIndex={-1}>{title}</h1><p>{desc}</p></div><div className="header-actions">{demo&&<span className="demo-flag">SIMULATED DATA</span>}{page==='analytics'?<span className="connect-label"><span className="live-dot"/> Live sources</span>:<div className="mode-toggle">{['Live','Demo'].map(m=><button key={m} className={(demo===(m==='Demo'))?'on':''} onClick={()=>{const v=m==='Demo';setDemo(v);refresh(v)}}>{m}</button>)}</div>}<motion.button className="icon-button" aria-label="Refresh records" title="Refresh" whileTap={reduce?undefined:{rotate:160}} onClick={()=>{if(page==='projects')setProjectRefresh(version=>version+1);else refresh()}}><RefreshCw size={17}/></motion.button>{page==='overview'&&<button className="quiet-button" onClick={()=>navigate('tasks')}>Browse Tasks <ArrowRight size={13}/></button>}<motion.button className="primary-button" whileHover={{y:-2}} whileTap={{scale:.97}} onClick={()=>navigate('create')}><Plus size={16}/> New task</motion.button></div></header>{!demo&&proposals?.verification&&<div className="notice"><ShieldCheck size={16}/>Isolated verification proposals</div>}{error&&<div className="notice error" role="status"><CircleAlert size={17}/>{error}</div>}{loading&&<div className="notice"><Radio size={16}/>Synchronizing engineering record feed…</div>}{watchingTasks&&engine.status==='error'&&engine.tasks.length>0&&<div className="notice" role="status"><Radio size={16}/>Task registry refresh failed. Showing the last known execution state.</div>}<motion.div key={page+(taskRoute?.id?'-'+taskRoute.id:'')+(projectRoute?.[1]?'-'+projectRoute[1]:'')+(githubView?.id?'-'+githubView.kind+'-'+githubView.id:'')+(demo?'-demo':'-live')} initial={reduce?false:{opacity:0,y:14}} animate={{opacity:1,y:0}} transition={{duration:reduce?.01:.3,ease}} className="view">
+return <div className="app-shell"><Ambient/><aside className="sidebar"><div className="brand"><span className="brand-logo"><Layers3 size={21} strokeWidth={1.6}/></span><div><b>AETHERWAKE</b><small>ENGINEERING SYSTEMS</small></div></div><div className="rail-caption">OPERATIONS</div><nav>{nav.map(([id,label,Icon])=><motion.button key={id} className={'nav-link '+((activeNavigation===id)?'selected':'')} onClick={()=>navigate(id)} whileHover={{x:3}} whileTap={{scale:.98}}><Icon size={17} strokeWidth={1.7}/>{label}{(activeNavigation===id)&&<motion.span className="nav-indicator" layoutId="nav-indicator" transition={{type:'spring',stiffness:350,damping:30}}/>}</motion.button>)}</nav><div className="sidebar-bottom"><div className="connect-label"><span className="live-dot"/> {proposals?'PRIVATE SITES HOST':'LOCAL CONTROL PLANE'}</div><div className="mono">{short(revision)}</div><div>CONTRACT v1.0 · PHASE E</div></div></aside><main className="main"><header className="topbar"><div><div className="overline"><span className="overline-line"/>AETHERWAKE / ENGINEERING OBSERVATORY</div><h1 ref={heading} tabIndex={-1}>{title}</h1><p>{desc}</p></div><div className="header-actions">{demo&&<span className="demo-flag">SIMULATED DATA</span>}{page==='analytics'?<span className="connect-label"><span className="live-dot"/> Live sources</span>:<div className="mode-toggle">{['Live','Demo'].map(m=><button key={m} className={(demo===(m==='Demo'))?'on':''} onClick={()=>{const v=m==='Demo';setDemo(v);refresh(v)}}>{m}</button>)}</div>}<motion.button className="icon-button" aria-label="Refresh records" title="Refresh" whileTap={reduce?undefined:{rotate:160}} onClick={()=>{if(page==='projects')setProjectRefresh(version=>version+1);else if(page==='verifier')setVerifierRefresh(version=>version+1);else refresh()}}><RefreshCw size={17}/></motion.button>{page==='overview'&&<button className="quiet-button" onClick={()=>navigate('tasks')}>Browse Tasks <ArrowRight size={13}/></button>}<motion.button className="primary-button" whileHover={{y:-2}} whileTap={{scale:.97}} onClick={()=>navigate('create')}><Plus size={16}/> New task</motion.button></div></header>{!demo&&proposals?.verification&&<div className="notice"><ShieldCheck size={16}/>Isolated verification proposals</div>}{error&&<div className="notice error" role="status"><CircleAlert size={17}/>{error}</div>}{loading&&<div className="notice"><Radio size={16}/>Synchronizing engineering record feed…</div>}{watchingTasks&&engine.status==='error'&&engine.tasks.length>0&&<div className="notice" role="status"><Radio size={16}/>Task registry refresh failed. Showing the last known execution state.</div>}<motion.div key={page+(taskRoute?.id?'-'+taskRoute.id:'')+(projectRoute?.[1]?'-'+projectRoute[1]:'')+(githubView?.id?'-'+githubView.kind+'-'+githubView.id:'')+(demo?'-demo':'-live')} initial={reduce?false:{opacity:0,y:14}} animate={{opacity:1,y:0}} transition={{duration:reduce?.01:.3,ease}} className="view">
 {dispatchObservation}
 {page==='overview'&&<><div className="metrics"><Metric name="Registered tasks" value={tasks.length} meta={usingEngineRegistry?'Engine registry · partial view':'Canonical v1 records'} Icon={Boxes} index={0}/><Metric name="Accepted" href={taskHref(undefined,'accepted')} onClick={resetMetricFilters} value={work.accepted} meta="Explicit task outcomes" Icon={CheckCircle2} index={1}/><Metric name="Executing" href={taskHref(undefined,'active')} onClick={resetMetricFilters} value={engine.status==='available'?work.active:'Unavailable'} meta={work.reportedRunning?work.reportedRunning+' last reported running':workerAccess==='not_configured'&&!work.active?'Codex worker access unavailable':'Engine-confirmed activity'} Icon={Activity} index={2}/><Metric name="At risk" href={taskHref(undefined,'issues')} onClick={resetMetricFilters} value={work.issues} meta="Blocked + failed" Icon={CircleAlert} index={3}/><Metric name="Reported success" href={taskHref(undefined,'succeeded')} onClick={resetMetricFilters} value={work.succeeded} meta="Tasks with a reported successful attempt" Icon={Clock3} index={4}/></div><div className="wide-grid"><Rise delay={.12}><Panel title="Engineering throughput" kicker="01 / ACTIVITY SIGNAL" right={<span className="panel-meta">TASK ARRIVAL · 14D</span>}><Timeline values={chart}/><div className="chart-footer">TASKS CREATED <span>Only observed records shown</span></div></Panel></Rise><StickySectionAside><Rise delay={.19}><Panel title="Delivery integrity" kicker="02 / ACCEPTANCE" right={<ShieldCheck size={18} className="muted-icon"/>}><div className="accept-head"><strong>{tasks.length?Math.round(100*work.accepted/tasks.length)+'%':'—'}</strong><small>ACCEPTED TASKS</small></div><div className="track"><motion.span initial={{width:0}} animate={{width:(tasks.length?100*work.accepted/tasks.length:0)+'%'}} transition={{duration:.9,ease}}/></div><DetailLine name="Execution attempts" value={attempts.length}/><DetailLine name="Awaiting owner review" value={<a className="text-button" aria-label={work.review+' Tasks awaiting owner review'} href={taskHref(undefined,'review')} onClick={resetMetricFilters}>{work.review}</a>}/><DetailLine name="Queued, scheduled, or paused" value={<a className="text-button" aria-label={work.waiting+' queued, scheduled, or paused Tasks'} href={taskHref(undefined,'waiting')} onClick={resetMetricFilters}>{work.waiting}</a>}/><DetailLine name="Tasks with no linked execution" value={work.unlinked}/><DetailLine name="Observed trace time" value={observedTime}/>
 {traceCoverage?.spans>0&&<DetailLine name="Trace timing coverage"
@@ -404,6 +423,7 @@ return <div className="app-shell"><Ambient/><aside className="sidebar"><div clas
 </Suspense>}
 {page==='tasks'&&<Rise><TaskExplorer tasks={displayTasks} work={taskRoute?.work??'all'} workActivity={activity} controls={privateControls} related={related} activityFor={activityFor}
   Status={Status} Panel={Panel} loading={loading} filters={filters} setFilters={setFilters} onCreate={()=>navigate('create')}/></Rise>}
+{page==='verifier'&&<Suspense fallback={<p role="status">Loading verifier workspace…</p>}><VerifierWorkspace key={verifierTask??'all'} taskId={verifierTask} tasks={tasks} headers={verificationHeaders} demo={demo} refreshVersion={verifierRefresh}/></Suspense>}
 {(page==='pulls'||page==='runs')&&<Suspense fallback={<p role="status">Loading repository activity…</p>}><GitHubActivityList kind={page} group={activityGroup(page)} ui={githubUi}
   ci={{ headers:verificationHeaders, live:!demo&&Boolean(proposals), mainRevision:github?.main?.status==='available'?revision:null }}
   filters={githubFilters[page]} setFilters={next=>setGitHubFilters(previous=>({...previous,[page]:next}))}/></Suspense>}
@@ -419,6 +439,7 @@ return <div className="app-shell"><Ambient/><aside className="sidebar"><div clas
   records={records} events={execution?.events} github={demo?null:github} execution={demo?null:execution}
   ready={!demo&&hasLiveFeed} ui={githubUi} headers={verificationHeaders}/></Suspense>}
 {page==='detail'&&(current?<><div className="task-detail-toolbar"><button className="back" onClick={()=>navigate('tasks')}><ArrowLeft size={15}/> Back to Task Control Center</button>
+{!demo&&canonical&&<a className="quiet-button" href={'#verifier/'+encodeURIComponent(current.id)}>Verifier reviews</a>}
 {conversation&&<a className="primary-button" href={codexThreadHref(conversation)}>Open in Codex</a>}
 <TaskReportExport key={current.id} disabled={!demo&&(loadingPrice||!hasLiveFeed||Boolean(engineSummary&&!canonical)||Boolean(proposalControls&&legacyHistory?.taskId!==current.id))}
   snapshot={{task:canonical?.task??current,canonical,attempts:taskAttempts,pricing,workerAccess,records,events:taskEvents,audits:taskAudits,github:demo?null:github,telemetrySource:taskTelemetrySource,integrationRuns:integrationRuns.runs,
