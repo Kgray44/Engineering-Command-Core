@@ -1,4 +1,5 @@
 import { isTaskWorkerKey, readTaskRows, taskAttemptRecord, taskEnginePath, taskOperation } from './task-engine.mjs';
+import { verifierOperation, verifierPath } from './verifier.mjs';
 import { mcp } from './mcp.mjs';
 import { MAX_SYNC_BYTES, validateProjection, storeProjection } from './sync.mjs';
 import { proposedTask, TASK_REQUEST_MAX_BYTES } from '../intake.mjs';
@@ -57,10 +58,11 @@ export function createWorker({ assets, validate, sourceRevision, validateEvent, 
     const detailsRoute = url.pathname.match(/^\/api\/github\/(pulls|runs|histories)\/([1-9][0-9]*)$/);
     const detailId = detailsRoute ? Number(detailsRoute[2]) : null;
     const ciActions = url.pathname === '/api/github/actions';
+    const verifier = url.pathname === verifierPath;
     const integrations = url.pathname === integrationPath;
     if (detailsRoute && !Number.isSafeInteger(detailId)) return error('Invalid GitHub detail ID', 400);
-    if (!overview && !taskEngine && !intake && !sync && !automaticSync && !publish && !detailsRoute && !control && !ciActions && !integrations) return error('Not found', 404);
-    const readOnly = overview || detailsRoute || ((control || automaticSync || ciActions || integrations) && request.method === 'GET');
+    if (!overview && !taskEngine && !intake && !sync && !automaticSync && !publish && !detailsRoute && !control && !ciActions && !integrations && !verifier) return error('Not found', 404);
+    const readOnly = overview || detailsRoute || ((control || automaticSync || ciActions || integrations || verifier) && request.method === 'GET');
     if (readOnly ? request.method !== 'GET' : request.method !== 'POST') {
       return error('Method not allowed', 405);
     }
@@ -72,6 +74,19 @@ export function createWorker({ assets, validate, sourceRevision, validateEvent, 
       return error('Expected application/json', 415);
     }
     if (!env.DB) return error('Proposal storage unavailable', 503);
+
+    if (verifier) {
+      if (!application || owner !== env.OBSERVATORY_TASK_ENGINE_OWNER_ID) return error('Verifier owner access required',403);
+      let body;
+      try { body = readOnly ? {op:'list'} : JSON.parse(await readBounded(request.body,4096)); }
+      catch (cause) { return error('Invalid Verifier request',cause instanceof RangeError?413:400); }
+      if (!readOnly && !['enroll','policy'].includes(body?.op)) return error('Unsupported owner operation',400);
+      if (!isTaskWorkerKey(env.OBSERVATORY_VERIFIER_WORKER_KEY) || env.OBSERVATORY_VERIFIER_WORKER_KEY===env.OBSERVATORY_TASK_WORKER_KEY) {
+        return readOnly ? json({access:{enabled:false},reviews:[]}) : error('Independent verifier worker not configured',503);
+      }
+      const result = await verifierOperation({db:env.DB,owner,namespace,repository,body,access:'owner'});
+      return json(result.body,result.status);
+    }
 
     if (integrations) {
       if (owner !== env.OBSERVATORY_TASK_ENGINE_OWNER_ID) return error('Integration owner access required', 403);

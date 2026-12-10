@@ -9,6 +9,7 @@ import { createWorker } from './worker.mjs';
 const identityHeader = 'oai-authenticated-user-id';
 const stagingWorkerOps = new Set(['claim', 'report', 'worker_pulse', 'recover_worker_candidate']);
 const environmentKeys = [
+  'OBSERVATORY_VERIFIER_WORKER_KEY',
   'DB', 'OBSERVATORY_TASK_ENGINE_OWNER_ID', 'OBSERVATORY_TASK_WORKER_KEY', 'OBSERVATORY_CI_OWNER_ID', 'OBSERVATORY_CODEX_CLOUD','OBSERVATORY_CODEX_SELECTORS',
   'OBSERVATORY_INTEGRATION_MERGE_OWNER_ID', 'OBSERVATORY_INTEGRATION_PUBLISH_OWNER_ID',
   'OBSERVATORY_INTEGRATION_SOURCE_REPAIR_OWNER_ID', 'OBSERVATORY_INTEGRATION_TRANSFER_ENABLED', 'GITHUB_READ_TOKEN', 'GITHUB_PROPOSAL_TOKEN',
@@ -117,10 +118,13 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
     const owner = scopedEnvironment(env, runtime.binding).OBSERVATORY_TASK_ENGINE_OWNER_ID;
     const scoped = owner && resolve(env, owner, runtime);
     const workerKey = request.headers.get('authorization')?.match(/^Bearer (.+)$/)?.[1];
-    if (!scoped || !isTaskWorkerKey(workerKey) || !isTaskWorkerKey(scoped.OBSERVATORY_TASK_WORKER_KEY) ||
-        await sha256(workerKey) !== await sha256(scoped.OBSERVATORY_TASK_WORKER_KEY)) {
-      return error('Executor authorization required', 403);
-    }
+    if (!scoped || !isTaskWorkerKey(workerKey)) return error('Executor authorization required',403);
+    const digest=await sha256(workerKey);
+    const isExecutor=isTaskWorkerKey(scoped.OBSERVATORY_TASK_WORKER_KEY) &&
+      digest===await sha256(scoped.OBSERVATORY_TASK_WORKER_KEY);
+    const isVerifier=!isExecutor && isTaskWorkerKey(scoped.OBSERVATORY_VERIFIER_WORKER_KEY) &&
+      digest===await sha256(scoped.OBSERVATORY_VERIFIER_WORKER_KEY);
+    if (!isExecutor && !isVerifier) return error('Executor authorization required',403);
     if (request.method !== 'POST') return error('Method not allowed', 405);
     if (request.headers.has('origin') || request.headers.has('sec-fetch-site')) return error('Worker client required', 403);
     if (request.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
@@ -139,9 +143,11 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
       return error('Worker application scope required', 403);
     }
     const { application_id: _applicationId, ...params } = args;
-    if (name === 'task_engine_v1' && stagingWorkerOps.has(params.request?.op)) {
+    if (isVerifier && name === 'verifier_v1' && ['claim','report'].includes(params.request?.op)) {
+      params.verifier_key=workerKey;
+    } else if (isExecutor && name === 'task_engine_v1' && stagingWorkerOps.has(params.request?.op)) {
       params.worker_key = workerKey;
-    } else if (name === 'sync_task_telemetry') {
+    } else if (isExecutor && name === 'sync_task_telemetry') {
       if (typeof params.task_id !== 'string' || params.verification !== undefined &&
           (typeof params.verification !== 'string' || !uuid.test(params.verification))) return error('Invalid Task telemetry scope', 400);
       const namespace = params.verification ? 'verification:' + params.verification : 'live';

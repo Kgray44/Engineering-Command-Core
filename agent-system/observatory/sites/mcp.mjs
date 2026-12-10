@@ -7,8 +7,14 @@ import { mcpOwnerCommands,taskEngineToolSchema } from './task-engine-tool-schema
 import { integrationAccess, integrationOperation, integrationWorkerOps } from './integration-runs.mjs';
 import { githubIntegration } from './github-integration.mjs';
 import { integrationCIRerunner } from './ci-controls.mjs';
+import { verifierOperation } from './verifier.mjs';
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const tools=[
+ {name:'verifier_v1',description:'Private scoped candidate assessment. Reports cannot authorize publication, acceptance, or merge.',
+   inputSchema:{type:'object',additionalProperties:false,required:['request'],properties:{
+     request:{type:'object',required:['op'],properties:{op:{enum:['list','enroll','policy','claim','report']}}},
+     verifier_key:{type:'string'},verification:{type:'string',format:'uuid'}
+   }}},
  {name:'task_engine_v1',description:'List, inspect, register and edit canonical engineering Tasks. The authenticated owner can amend admitted Tasks, append exact-attempt addenda, schedule, dispatch, pause, resume, retry and cancel. Executor claim and reporting require a worker credential.',
   inputSchema:taskEngineToolSchema},
  {name:'project_execution_snapshot',description:'Store a bounded sanitized private execution projection. Does not execute, approve or verify work.',inputSchema:{type:'object',additionalProperties:false,required:['projection'],properties:{projection:{type:'object'},verification:{type:'string',format:'uuid'}}}},
@@ -42,18 +48,31 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
  const rpc=result=>reply({jsonrpc:'2.0',id,result});
  const fail=(code,text)=>reply({jsonrpc:'2.0',id,error:{code,message:text}});
  if(message.method==='server/discover')return rpc({supportedVersions:['2026-07-28'],capabilities:{tools:{}}});
- if(message.method==='tools/list')return rpc({tools});
+ const activeTools=tools.filter(t=>t.name!=='verifier_v1'||(application&&isTaskWorkerKey(env.OBSERVATORY_VERIFIER_WORKER_KEY)&&env.OBSERVATORY_VERIFIER_WORKER_KEY!==env.OBSERVATORY_TASK_WORKER_KEY));
+ if(message.method==='tools/list')return rpc({tools:activeTools});
  if(message.method!=='tools/call')return fail(-32601,'Method not found');
  const name=message.params?.name,args=message.params?.arguments??{};
- if(!tools.some(t=>t.name===name))return fail(-32601,'Tool not found');
- const fields = name==='task_engine_v1' ? ['request','worker_key'] : name==='project_execution_snapshot' ? ['projection'] : name==='sync_task_telemetry' ? ['task_id','change'] : [];
+ if(!activeTools.some(t=>t.name===name))return fail(-32601,'Tool not found');
+ const fields = name==='verifier_v1' ? ['request','verifier_key'] : name==='task_engine_v1' ? ['request','worker_key'] : name==='project_execution_snapshot' ? ['projection'] : name==='sync_task_telemetry' ? ['task_id','change'] : [];
  if(!args||Array.isArray(args)||typeof args!=='object'||Object.keys(args).some(k=>!['verification',...fields].includes(k)))return fail(-32602,'Invalid arguments');
  if(args.verification!==undefined&&!UUID.test(args.verification))return fail(-32602,'Invalid verification namespace');
  const namespace=args.verification?'verification:'+args.verification:'live';
  const result=(data,isError=false)=>rpc({content:[{type:'text',text:JSON.stringify(data)}],isError,
-  ...(name==='task_engine_v1'?{structuredContent:data}:{})});
+  ...(['task_engine_v1','verifier_v1'].includes(name)?{structuredContent:data}:{})});
  if(!env.DB)return result({error:'Storage unavailable'},true);
  try{
+  if(name==='verifier_v1'){
+   if(!application || owner!==env.OBSERVATORY_TASK_ENGINE_OWNER_ID ||
+       !isTaskWorkerKey(env.OBSERVATORY_VERIFIER_WORKER_KEY) ||
+       env.OBSERVATORY_VERIFIER_WORKER_KEY===env.OBSERVATORY_TASK_WORKER_KEY)
+     return result({status:403,error:'Independent verifier access unavailable'},true);
+   const worker=args.verifier_key!==undefined;
+   if(worker && (!isTaskWorkerKey(args.verifier_key) ||
+      await sha256(args.verifier_key)!==await sha256(env.OBSERVATORY_VERIFIER_WORKER_KEY)))
+     return result({status:403,error:'Verifier credential required'},true);
+   const response=await verifierOperation({db:env.DB,owner,namespace,repository,body:args.request,access:worker?'worker':'owner'});
+   return result({status:response.status,...response.body},response.status>=400);
+  }
   if(name==='task_engine_v1'){
    const isOwnerOperation = ['get','list'].includes(args.request?.op) ||
     args.request?.op==='command'&&mcpOwnerCommands.has(args.request.action?.type);

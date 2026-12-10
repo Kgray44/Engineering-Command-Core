@@ -36,12 +36,20 @@ export function taskHref(id,work) {
   return work&&Object.hasOwn(workLabels,work)?'#tasks?work='+work:'#tasks';
 }
 
+export function taskAttemptHref(id, attemptId) {
+  return taskHref(id) + '?attempt=' + encodeURIComponent(attemptId).replaceAll('%3A', ':');
+}
+
 export function parseTaskHref(hash) {
   if (hash === '#tasks') return { id: null };
   const work=/^#tasks\?work=([a-zA-Z]+)$/.exec(hash)?.[1];
   if(work&&Object.hasOwn(workLabels,work))return {id:null,work};
-  const id = hash.startsWith('#tasks/') && hash.slice(7);
-  return id && idPattern.test(id) ? { id } : null;
+  const [path,query] = hash.split('?',2);
+  const id = path.startsWith('#tasks/') && path.slice(7);
+  if(!id || !idPattern.test(id)) return null;
+  if(!hash.includes('?')) return {id};
+  const attemptId = query?.startsWith('attempt=') && query.slice(8);
+  return attemptId && idPattern.test(attemptId) && hash === path+'?attempt='+attemptId ? {id,attemptId} : null;
 }
 
 export function organizeTasks(tasks, filters, controls = {}, workByTask) {

@@ -1,0 +1,22 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["outcome", "criteria"],
+  "properties": {
+    "outcome": {"type":"string","enum":["passed","repair-required","externally-blocked","rejected"]},
+    "criteria": {"type":"array","items":{
+      "type":"object","additionalProperties":false,
+      "required":["id","status","finding","evidence","repair"],
+      "properties":{
+        "id":{"type":"string"},
+        "status":{"type":"string","enum":["passed","failed","blocked"]},
+        "finding":{"type":"string"},
+        "repair":{"type":["string","null"]},
+        "evidence":{"type":"array","items":{
+          "type":"object","additionalProperties":false,"required":["type","detail","path"],
+          "properties":{"type":{"type":"string","enum":["source","test","native","artifact"]},"detail":{"type":"string"},"path":{"type":"string"}}
+        }}
+      }
+    }}
+  }
+}
