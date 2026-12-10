@@ -1,6 +1,8 @@
+import { CategoryIconPicker } from './category-icon-picker.jsx';
+import { ScopedProjectOrder, projectOrderWithHidden } from './scoped-project-order.jsx';
 import { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
-import { Activity, ArrowDown, ArrowLeft, ArrowUp, Boxes, ChevronDown, ChevronRight, Filter, GitBranch, Pencil, Plus, Search, ShieldCheck } from 'lucide-react';
+import { Activity, ArrowLeft, Boxes, ChevronDown, ChevronRight, Filter, GitBranch, Pencil, Plus, Search, ShieldCheck } from 'lucide-react';
 import { useCardMotion } from './card-motion.jsx';
 import { StickySectionAside } from './sticky-section-aside.jsx';
 import { taskHref } from './task-workspace.mjs';
@@ -115,7 +117,7 @@ function CategoryForm({ category, onSave, busy }) {
   }}>
     <div className="form-grid">
       <label>Category name <input name="name" required maxLength={100} defaultValue={category?.name}/></label>
-      <label>Category icon <input name="icon" maxLength={16} defaultValue={category?.icon} placeholder="e.g. 🧭"/></label>
+      <CategoryIconPicker key={category?.id ?? 'new-category'} defaultValue={category?.icon}/>
       <label>Category color <input type="color" name="color" defaultValue={category?.color || '#83d6dc'}/></label>
     </div>
     <label>Category description <textarea name="description" maxLength={2000} defaultValue={category?.description}/></label>
@@ -123,23 +125,11 @@ function CategoryForm({ category, onSave, busy }) {
   </form>;
 }
 
-function OrderButtons({ name, ordered, id, disabled, onOrder }) {
-  const index = ordered.findIndex(item => item.id === id);
-  return <span className="project-order-controls">
-    {[[ArrowUp, -1, 'up'], [ArrowDown, 1, 'down']].map(([Icon, step, dir]) =>
-      <button type="button" key={dir} className="icon-button" aria-label={'Move ' + name + ' ' + dir} title={'Move ' + name + ' ' + dir}
-        disabled={disabled || index + step < 0 || index + step >= ordered.length} onClick={() => {
-          const ids = ordered.map(item => item.id);
-          [ids[index], ids[index + step]] = [ids[index + step], ids[index]];
-          onOrder(ids);
-        }}><Icon size={14} aria-hidden="true"/></button>)}
-  </span>;
-}
-
 function ProjectExplorer({ application, projects, categories, unassigned, filters, setFilters, Panel, Status, Metric, editing, onEdit, children, busy, submit }) {
   const interaction = useCardMotion(true);
   const [categoryEdit, setCategoryEdit] = useState(null);
   const [collapsed, setCollapsed] = useState(new Set());
+  const [openBranches, setOpenBranches] = useState({});
   const [dragging, setDragging] = useState(null);
   const [dropTarget, setDropTarget] = useState(null);
   const orderedCategories = [...categories].sort(byPosition);
@@ -204,32 +194,43 @@ function ProjectExplorer({ application, projects, categories, unassigned, filter
     const ordered = [...siblings].sort(byPosition);
     const shown = ordered.filter(item => visible.has(item.id)).sort(sorters[filters.sort]);
     if (!shown.length) return null;
-    return <ul className="task-rows project-tree">{shown.map(item => {
-      const descendants = branches.get(item.id) ?? [];
-      return <li key={item.id}>
-        <div className={'project-tree-row' + (matched.has(item.id) ? '' : ' project-tree-context')}>
-          <motion.a className="task-row" href={projectHref(item.id)} {...interaction}
-            draggable={!parent && !busy} onDragStart={event => {
-              if (parent || busy) { event.preventDefault(); return; }
-              event.dataTransfer.setData('text/plain', item.name);
-              event.dataTransfer.effectAllowed = 'move';
-              setDragging(item.id);
-            }} onDragEnd={clearDrag}>
-            <span className="task-row-title"><strong>{item.name}</strong><small>{shortDate(item.created_at)}{parent ? ' · Subproject' : ''}</small></span>
-            <span className="task-row-state"><small>Project state</small><Status value={item.status}/></span>
-            <span className="task-priority">{item.priority} priority</span>
-            <span className="task-counts">{item.progress && <small>
-              {item.progress.tasks.completed}/{item.progress.tasks.total} Tasks complete · {item.progress.tasks.active} running · {item.progress.tasks.blocked} blocked · {item.progress.milestones.accepted}/{item.progress.milestones.total} milestones accepted
-            </small>}{descendants.length > 0 && item.aggregate_progress && <small>{progressTitle(item.aggregate_progress)} including subprojects</small>}
-            {item.owner_review === 'pending' && <small>Owner review pending</small>}</span>
-            <span className="task-row-action">Manage<ChevronRight size={15} aria-hidden="true"/></span>
-          </motion.a>
-          {filters.sort === 'manual' && ordered.length > 1 && <OrderButtons name={item.name} id={item.id} ordered={ordered}
-            disabled={busy} onOrder={project_ids => submit({ op: 'project_reorder', parent_project_id: parent, category_id: parent ? null : category, project_ids })}/>}
-        </div>
-        {descendants.length > 0 && renderRows(descendants, item.id)}
-      </li>;
-    })}</ul>;
+    const groupKey = JSON.stringify([parent, category]);
+    const childrenOf = id => (branches.get(id) ?? []).filter(item => visible.has(item.id));
+    const selected = shown.find(item => item.id === openBranches[groupKey]) ??
+      (query && !Object.hasOwn(openBranches, groupKey) ? shown.find(item => childrenOf(item.id).length) : null);
+    const canReorder = filters.sort === 'manual' && filters.view === 'all' && !query && !filters.state;
+    return <>
+      <ScopedProjectOrder rows={shown} locked={busy} layout={parent ? 'list' : 'grid'} vertical={Boolean(parent)}
+        className={parent ? 'project-branch-list' : 'project-card-grid'}
+        onOrder={canReorder ? ids => submit({ op: 'project_reorder', parent_project_id: parent, category_id: parent ? null : category, project_ids: projectOrderWithHidden(ordered, ids) }) : undefined}
+        render={(item, controls) => {
+          const descendants = childrenOf(item.id);
+          return <div className={parent ? 'project-branch-item' : 'project-card project-root-card'}>
+            {parent
+              ? <a href={projectHref(item.id)} aria-label={item.name} {...controls.draggable()}><Boxes size={16} aria-hidden="true"/><span>{item.name}</span><Status value={item.status}/></a>
+              : <motion.a className="project-card-link" href={projectHref(item.id)} {...interaction}
+                {...controls.draggable(() => setDragging(item.id), clearDrag)}>
+                <Boxes size={21} aria-hidden="true"/><strong className="project-card-name">{item.name}</strong>
+                {item.description && <small className="project-card-description">{item.description}</small>}
+                <span className="project-card-status"><Status value={item.status}/> <small>{item.priority} priority</small></span>
+                {item.progress && <small>{progressTitle(item.progress)} · {item.progress.tasks.active} running · {item.progress.tasks.blocked} blocked · {item.progress.milestones.accepted}/{item.progress.milestones.total} milestones accepted</small>}
+                {item.owner_review === 'pending' && <small>Owner review pending</small>}
+                <span className="project-card-action">Open project <ChevronRight size={15} aria-hidden="true"/></span>
+              </motion.a>}
+            {controls.grip}
+            {descendants.length > 0 && <button type="button" className="quiet-button project-branch-toggle"
+              aria-label={'Subprojects of ' + item.name} aria-expanded={selected?.id === item.id}
+              onClick={() => setOpenBranches(previous => ({ ...previous, [groupKey]: selected?.id === item.id ? null : item.id }))}>
+              <GitBranch size={15} aria-hidden="true"/>{descendants.length} {descendants.length === 1 ? 'subproject' : 'subprojects'}
+            </button>}
+          </div>;
+        }}/>
+      {selected && <section className="project-branch-drawer" aria-label={'Subprojects of ' + selected.name}>
+        <div className="project-branch-heading"><strong>{selected.name} subprojects</strong>
+          <small>{progressTitle(selected.aggregate_progress)} including subprojects</small></div>
+        {renderRows(branches.get(selected.id) ?? [], selected.id)}
+      </section>}
+    </>;
   };
   return <>
     <div className="metrics project-portfolio" aria-label={application.name + ' portfolio'}>
@@ -276,21 +277,25 @@ function ProjectExplorer({ application, projects, categories, unassigned, filter
         {filters !== defaultFilters && <button type="button" className="text-button" onClick={() => setFilters(defaultFilters)}>Reset filters</button>}
       </div>
       {!items.length && <p>{projects.length ? 'No Projects match these filters.' : 'No Projects in the current feed.'}</p>}
-      {[...orderedCategories, { id: uncategorized, name: 'Uncategorized' }].filter(item =>
-        !filters.category || filters.category === item.id).map(category => {
+      <ScopedProjectOrder rows={[...orderedCategories, { id: uncategorized, name: 'Uncategorized', reorderable: false }].filter(item =>
+        (!filters.category || filters.category === item.id) &&
+        (!(filters.view !== 'all' || filters.state || query) || dragging || (branches.get(null) ?? []).some(project =>
+          rootCategory(project) === item.id && visible.has(project.id))))}
+        className="project-category-order" layout="list" vertical locked={busy}
+        onOrder={!filters.category && !filters.state && !query && filters.view === 'all' && orderedCategories.length > 1
+          ? category_ids => submit({ op: 'category_reorder', category_ids: category_ids.filter(id => id !== uncategorized) }) : undefined}
+        render={(category, controls) => {
         const { id, name } = category;
         const synthetic = id === uncategorized;
         const siblings = (branches.get(null) ?? []).filter(project => rootCategory(project) === id);
         const closed = collapsed.has(id);
-        const inFilter = filters.view !== 'all' || Boolean(filters.state || query);
-        if (inFilter && !siblings.some(item => visible.has(item.id)) && !dragging) return null;
         return <section key={id} className={'task-group project-category' + (dropTarget === id ? ' project-drop-target' : '')}
           aria-label={name} style={category.color ? { '--category-color': category.color } : undefined}
           onDragOver={event => { if (canDrop(id)) { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; setDropTarget(id); } }}
           onDragLeave={event => { if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget)) setDropTarget(null); }}
           onDrop={event => drop(event, id)}>
           <div className="project-category-heading">
-            <button type="button" className="quiet-button project-category-toggle" aria-expanded={!closed} onClick={() => toggle(id)}>
+            <button type="button" className="quiet-button project-category-toggle" {...(!synthetic ? controls.draggable() : {})} aria-expanded={!closed} onClick={() => toggle(id)}>
               {closed ? <ChevronRight size={15} aria-hidden="true"/> : <ChevronDown size={15} aria-hidden="true"/>}
               {category.icon && <span aria-hidden="true">{category.icon}</span>}<strong>{name}</strong>
             </button>
@@ -300,9 +305,8 @@ function ProjectExplorer({ application, projects, categories, unassigned, filter
                 aria-expanded={categoryEdit === id} onClick={() => setCategoryEdit(categoryEdit === id ? null : id)}>
                 <Pencil size={14} aria-hidden="true"/>
               </button>
-              {orderedCategories.length > 1 && <OrderButtons name={name} id={id} ordered={orderedCategories} disabled={busy}
-                onOrder={category_ids => submit({ op: 'category_reorder', category_ids })}/>}
             </div>}
+            {!synthetic && controls.grip}
           </div>
           {categoryEdit === id && <CategoryForm key={id + ':' + category.version} category={category} busy={busy} onSave={request => submit(request, () => setCategoryEdit(null))}/>}
           {!closed && <>
@@ -310,7 +314,7 @@ function ProjectExplorer({ application, projects, categories, unassigned, filter
             {renderRows(siblings, null, synthetic ? null : id) ?? <p className="project-category-description">No Projects here yet.</p>}
           </>}
         </section>;
-      })}
+      }}/>
     </Panel>
   </>;
 }
