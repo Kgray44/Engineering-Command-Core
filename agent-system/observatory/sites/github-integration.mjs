@@ -1,3 +1,4 @@
+import { requiredRepairJobs } from './same-pull-ci.mjs';
 import { AUTH_REASON, githubReader, isRevision, RATE_REASON, readBounded, REPO } from './github.mjs';
 import { repairablePath, safeDiagnostic } from './source-repair.mjs';
 import { githubStepLog } from './github-step-logs.mjs';
@@ -401,10 +402,14 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
     return { status: 'unknown' };
   }
 
-  async function repairSource(run, { includeLogs = false, evidence: observed, allowedPaths } = {}) {
-    const evidence = observed ?? await inspect({ ...run, expected_base: run.evidence?.base_sha });
+  async function repairSource(run, { includeLogs = false, evidence: observed, allowedPaths, requireExactNativeFailure = false } = {}) {
+    const evidence = (!requireExactNativeFailure && observed) || await inspect({ ...run, expected_base: run.evidence?.base_sha });
     if (evidence.reason !== 'ci_failure') return null;
-    const jobs = (evidence.jobs ?? []).filter(job => !job.infrastructure && job.failed_steps?.length && job.head_sha === run.head_sha);
+    const jobs = requireExactNativeFailure
+      ? requiredRepairJobs({pr_number:run.pr_number, head_sha:run.head_sha, base_sha:run.evidence?.base_sha},
+          // The non-preview inspect above always uses the authenticated GitHub reader.
+          {...evidence,check_source:'github_authenticated_check_runs'})
+      : (evidence.jobs ?? []).filter(job => !job.infrastructure && job.failed_steps?.length && job.head_sha === run.head_sha);
     if (!jobs.length || !token) return null;
     const reader = githubReader(read, AbortSignal.timeout(8000), token, Date.now, null, 0, repository);
     try {
