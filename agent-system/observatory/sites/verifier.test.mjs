@@ -103,3 +103,15 @@ test('bounded repairs reuse the same Task and prior conversation, with distinct 
   await transport({op:'claim',receipt:crypto.randomUUID()},'worker');
   assert.equal(JSON.parse(sqlite.prepare('SELECT engine FROM proposals').get().engine).verifier_repairs.length,1);
 });
+
+test('retains actual native reviewer root-tree evidence without reopening execution',async t=>{
+  const {run}=fixture(t);
+  const key=await claim(run);
+  const report=successful();
+  report.criteria[0].evidence.push({type:'source',path:'.',detail:'Git head and tree match the exact Task candidate.'});
+  const saved=await run({op:'report',...key,report},'worker');
+  assert.equal(saved.status,200);
+  assert.equal(saved.body.review.criteria[0].evidence.at(-1).path,'.');
+  assert.equal((await run({op:'report',...key,report},'worker')).status,200);
+});
+
