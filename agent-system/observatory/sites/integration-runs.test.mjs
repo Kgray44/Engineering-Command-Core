@@ -1009,3 +1009,34 @@ test('same-PR readback requires the protected repair ref and independently froze
   proofHead=old;
   assert.equal(await github.samePullSource(input),null);
 });
+
+test('refresh reconciles a reserved repair on the same PR without invoking a merge or second write', async t => {
+  const repairId=uuid(), candidate=sha('e'), tree=sha('f'), proof='aads/integration/'+repairId;
+  let exact=false, observations=0;
+  const {db,call}=setup(t,{
+    inspect:async()=>({state:'blocked',reason:'ci_failure',base_sha:base,observed_head:head}),
+    samePullSource:async request=>{
+      observations++;
+      assert.equal(request.pr_number,5);
+      assert.equal(request.lane_ruleset_id,77);
+      return exact ? {repository:repo.full_name,pr_number:5,branch:request.branch,head_sha:candidate,tree_sha:tree,
+        base_sha:base,proof_branch:proof,proof_head:candidate,proof_tree:tree} : null;
+    },
+    requestMerge:async()=>assert.fail('must not merge while advance is unresolved'),
+  });
+  const created=(await call(start())).body.run;
+  const branch='aads/repair-pr/'+created.id, operation_id=uuid();
+  const seeded={...created,version:created.version+1,published_branch:branch,same_pull_advance:{status:'reserved',operation_id,pr_number:5,
+    prior:head,base,candidate,tree,repair_id:repairId,review_id:uuid(),branch,proof_branch:proof,lane_ruleset_id:77}};
+  db.prepare('UPDATE integration_runs SET record=?,version=?,event=? WHERE id=?').run(JSON.stringify(seeded),seeded.version,JSON.stringify({operation_id}),created.id);
+  assert.equal((await call(change(seeded,'stop'))).status,409);
+  assert.equal((await call(change(seeded,'refresh'))).status,409);
+  exact=true;
+  const refreshed=await call(change(seeded,'refresh'));
+  assert.equal(refreshed.status,200);
+  assert.equal(refreshed.body.run.pr_number,5);
+  assert.equal(refreshed.body.run.head_sha,candidate);
+  assert.equal(refreshed.body.run.evidence,undefined);
+  assert.equal(refreshed.body.run.same_pull_advance.status,'observed');
+  assert.equal(observations,2);
+});

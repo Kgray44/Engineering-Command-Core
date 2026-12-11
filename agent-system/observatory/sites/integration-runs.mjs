@@ -1,3 +1,4 @@
+import { settleSamePullAdvance } from './same-pull-ledger.mjs';
 import { deliveryPolicy, nextDeliveryAction } from './delivery-policy.mjs';
 import { isRevision, REPO } from './github.mjs';
 import { operationId } from './proposal-controls.mjs';
@@ -481,6 +482,21 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
   };
   if (!await sameCandidate() && !['stop', 'refresh','repair_tick','ci_tick','disarm_ci_reruns','repair_claim','integration_claim'].includes(action.op)) {
     return errors(409, 'Task acceptance changed. A new review and integration run are required');
+  }
+  // Once an exact repair advance is on record, no merge, retry, or
+  // stop can obscure a possibly successful remote write. Refresh only reads
+  // the pinned repository; the existing CAS persists the observed state.
+  const advancing=current.same_pull_advance;
+  if(advancing?.status==='reserved') {
+    if(action.op!=='refresh'||!github.samePullSource)return errors(409,'Reconcile the reserved same-PR update first');
+    const observation=await github.samePullSource({integration_id:current.id,pr_number:advancing.pr_number,
+      branch:advancing.branch,prior:advancing.prior,candidate:advancing.candidate,tree:advancing.tree,base:advancing.base,
+      proof_branch:advancing.proof_branch,repair_id:advancing.repair_id,lane_ruleset_id:advancing.lane_ruleset_id});
+    const reconciled=settleSamePullAdvance({run:current,operation_id:advancing.operation_id,observation});
+    if(!reconciled)return errors(409,'GitHub has not confirmed the exact repaired head on this PR');
+    const advanced={...reconciled,version:current.version+1};
+    return await update(advanced,current.version,action.operation_id,'same_pull_advance_observed','github-readback')
+      ? success({access,run:advanced}) : conflict();
   }
   const next = { ...current, version: current.version + 1 };
   const repair = activeRepair(current);

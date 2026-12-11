@@ -15,6 +15,7 @@ export function reserveSamePullAdvance({run,source,grant,observation,now,operati
       !uuid.test(run.id) || !uuid.test(source.id) || !source.review_id ||
       !Number.isSafeInteger(run.pr_number) || run.pr_number<1 ||
       run.published_branch!=='aads/repair-pr/'+run.id ||
+      !Number.isSafeInteger(grant.lane_ruleset_id)||grant.lane_ruleset_id<1||
       grant.repository!==run.repository || grant.integration_id!==run.id || grant.pr_number!==run.pr_number ||
       !isSha(run.head_sha) || grant.head_sha!==run.head_sha || run.evidence.observed_head!==run.head_sha ||
       !isSha(grant.base_sha) || grant.base_sha!==run.evidence.base_sha ||
@@ -27,7 +28,7 @@ export function reserveSamePullAdvance({run,source,grant,observation,now,operati
       observation.proof_head!==source.candidate_sha || observation.proof_tree!==source.tree_sha) return null;
   return {...run,same_pull_advance:{status:'reserved',operation_id, prior:run.head_sha, base:grant.base_sha,
     candidate:source.candidate_sha, tree:source.tree_sha, repair_id:source.id, review_id:source.review_id,
-    proof_branch:source.proof_branch, pr_number:run.pr_number, branch:run.published_branch}};
+    proof_branch:source.proof_branch, lane_ruleset_id:grant.lane_ruleset_id, pr_number:run.pr_number, branch:run.published_branch}};
 }
 
 // Readback can settle an already issued write, but never authorizes another.

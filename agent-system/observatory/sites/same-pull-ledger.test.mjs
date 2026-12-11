@@ -7,7 +7,7 @@ const id='756d7521-f368-4c99-85f4-ac1695de52dc', branch='aads/repair-pr/'+id, pr
 const context={id,repository:'Kgray44/Aetherwake',state:'blocked',pr_number:12,published_branch:branch,
   head_sha:prior,evidence:{reason:'ci_failure',base_sha:base,observed_head:prior},policy:{auto_ci_reruns:{status:'armed'}}};
 const source={id:'4bba11f0-eaac-4c12-8648-2362d9549b56',status:'independently_verified',head_sha:prior,candidate_sha:candidate,tree_sha:tree,proof_branch:proof,review_id:'review-id'};
-const grant={repository:context.repository,integration_id:id,pr_number:12,head_sha:prior,base_sha:base,expires_at:10000};
+const grant={repository:context.repository,integration_id:id,pr_number:12,lane_ruleset_id:77,head_sha:prior,base_sha:base,expires_at:10000};
 const agreement={pr_number:12,branch,repository:context.repository,head_sha:prior,tree_sha:tree,base_sha:base,
   proof_branch:proof,proof_head:candidate,proof_tree:tree};
 const common={run:context,source,grant,observation:agreement,now:9000,operation_id:'op1'};
