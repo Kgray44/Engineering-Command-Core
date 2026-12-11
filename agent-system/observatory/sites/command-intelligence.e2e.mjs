@@ -156,11 +156,13 @@ test('Command Center navigation and owner Memory controls work through a real de
   const dialogDOM=page.locator('.ecc-ask-dialog');
   const observeClose=()=>dialogDOM.evaluate(element=>{
     delete element.dataset.closeFlight;
+    const portal=element.querySelector('.ecc-chat-portal-flight');
     const observer=new MutationObserver(()=>{
       const flight=element.querySelector('.ecc-chat-portal-flight[data-direction="closing"]');
       if(!flight)return;
       element.dataset.closeFlight=JSON.stringify({
         origin:element.style.getPropertyValue('--chat-origin-y').endsWith('px'),
+        reused:flight===portal,
         inert:element.querySelector('.ecc-chat-surface')?.inert===true,
       });
       observer.disconnect();
@@ -190,8 +192,7 @@ test('Command Center navigation and owner Memory controls work through a real de
   }
   await observeClose();
   await page.getByLabel('Engineering question').press('Escape');
-  const inward=dialogDOM.locator('.ecc-chat-portal-flight[data-direction="closing"]');
-  assert.deepEqual(await closeEvidence(),{origin:true,inert:true});
+  assert.deepEqual(await closeEvidence(),{origin:true,reused:true,inert:true});
   await dialog.waitFor({state:'hidden'});
 
   await askTrigger.and(page.locator(':focus')).waitFor();
@@ -199,10 +200,9 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.clock.pauseAt(new Date(Date.now()+100));
   await askTrigger.click();
   await outward.waitFor({state:'attached'});
-  const initialFlight=await outward.elementHandle();
+  await observeClose();
   await page.getByLabel('Engineering question').press('Escape');
-  await inward.waitFor({state:'attached'});
-  assert.equal(await initialFlight.getAttribute('data-direction'),'closing');
+  assert.deepEqual(await closeEvidence(),{origin:true,reused:true,inert:true});
   await page.clock.resume();
   await dialog.waitFor({state:'hidden'});
   await page.emulateMedia({reducedMotion:'reduce'});
@@ -242,7 +242,7 @@ test('Command Center navigation and owner Memory controls work through a real de
   // cannot hide a regression in the inert state.
   await observeClose();
   await source.click();
-  assert.deepEqual(await closeEvidence(),{origin:true,inert:true});
+  assert.deepEqual(await closeEvidence(),{origin:true,reused:true,inert:true});
   await dialog.waitFor({state:'hidden'});
   await page.locator('main h1').and(page.locator(':focus')).waitFor();
   await page.emulateMedia({reducedMotion:'reduce'});
