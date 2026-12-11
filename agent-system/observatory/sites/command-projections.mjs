@@ -318,7 +318,12 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
         planned&&projectId?readOnce('phase-names:'+projectId,()=>all(
           'SELECT name FROM milestones WHERE owner_id=? AND namespace=? AND project_id=? ORDER BY updated_at,id LIMIT 80',projectId)):[],
       ]);
-      const phaseTarget=namedPhase(milestones,phaseQuestion)??singlePhaseMention(phaseQuestion)??namedPhase(milestones,question)??phase;
+      const latestName=namedPhase(milestones,phaseQuestion);
+      const latestNumber=singlePhaseMention(phaseQuestion);
+      const queryName=namedPhase(milestones,question);
+      const conflictingCues=latestName&&latestNumber&&latestName!==latestNumber;
+      const phaseTarget=conflictingCues?phase??queryName:latestName??latestNumber??queryName??phase;
+      if(conflictingCues&&!phaseTarget) return null;
       return changes.read('planning-docs',{question,priorPlanningQuestion,phase:phaseTarget,planned,labels:[project?.name,task?.title]});
     },
     'recent-pulls':async({question,withChecks,planned,mergedOnly=undefined})=>{
