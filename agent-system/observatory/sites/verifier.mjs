@@ -205,7 +205,8 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
       const purpose=stage && !stage.published?(sequence==='pr_first'?'custody':'completion'):'full';
       const published=stage?.published?JSON.parse(stage.published):null;
       const snapshot=JSON.stringify({...(policy?{policy:configuration}:{}),...(stage?{purpose}:{}),
-        ...(published?{published_binding:published}:{}),title:task.title,
+        ...(published?{published_binding:published,repair_count:engine.verifier_repairs?.length??0,
+          continuation_scope:prGrant?.task_id===body.task_id&&allowedVerifierContinuationPaths(prGrant.verifier_continuation_paths)?'authorized':'not_configured'}:{}),title:task.title,
         ...(purpose==='custody'?{criteria:[]}:{objective:task.objective,criteria,acceptance:task.acceptance}),
         project_id:taskRow.project_id??null,trigger:policy?(repair?'reverification':'automatic'):'manual',
         ...(repair?{previous_review_id:repair.review_id}:{}),
@@ -324,12 +325,13 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
             const published=await q(`SELECT ${publishedCandidateBinding} AS binding FROM proposals p
               WHERE p.owner_id=? AND p.namespace=? AND p.task_id=? AND p.version=?`,owner,namespace,repair.task_id,repair.task_version).first();
             if(!published?.binding||JSON.stringify(JSON.parse(published.binding))!==JSON.stringify(bind))continue;
-            // The current same-PR transport accepts one direct continuation.
-            // Never queue another turn that cannot satisfy its direct parent.
-            if(snapshot.revision!==bind.head_sha)continue;
+            // The publication binding picks the original protected head even
+            // when this exact review is for a later, unpublished candidate.
           }
           const attempt=await taskOperation({db,owner,namespace,repository,access:'verifier',validate:taskValidate,
-          projectAware:true,now,body:{op:'command',task_id:repair.task_id,expected_version:repair.task_version,operation_id:repair.id,
+          projectAware:true,now,publishedVerifierRepair:snapshot.published_binding?{
+            binding:snapshot.published_binding, paths:prGrant.verifier_continuation_paths}:null,
+          body:{op:'command',task_id:repair.task_id,expected_version:repair.task_version,operation_id:repair.id,
             action:{type:'continue_candidate',attempt_id:repair.attempt_id,revision:repair.revision}}});
           if(attempt.status===409) await q(`UPDATE verifier_reviews SET repair_checked_at=? WHERE ${scope} AND id=? AND report_digest=?`,
             now,...args,repair.id,repair.report_digest).run();

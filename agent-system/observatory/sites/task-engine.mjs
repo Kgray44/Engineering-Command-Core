@@ -697,7 +697,7 @@ const workerStates = new Set(['available', 'busy', 'claim_rejected', 'task_conne
 const workerFreshnessMs = 60_000;
 export const workerLivenessMaxAgeMs = 86_400_000;
 
-export async function taskOperation({ db, owner, namespace, body, access, validate, revision, repository, projectId, projectAware = false, cloudEnabled = false, selectorsEnabled = false, now = Date.now(), deliveryRepair }) {
+export async function taskOperation({ db, owner, namespace, body, access, validate, revision, repository, projectId, projectAware = false, cloudEnabled = false, selectorsEnabled = false, now = Date.now(), deliveryRepair, publishedVerifierRepair }) {
   const ciFollowup=access==='delivery_ci' && namespace==='live' && projectAware && body?.op==='command' &&
     body.action?.type==='continue_candidate' && typeof deliveryRepair?.recheck==='function';
   if(access==='delivery_ci'&&!ciFollowup)return failure(403,'Internal CI continuation authority required');
@@ -1047,7 +1047,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
   if (verifierFollowup) {
     if (!repository || task.repository!==repository || lifecycle.executor!=='codex' || lifecycle.pending_spec || blockedTasks.has(body.task_id))
       return failure(409,'Verifier repair is unavailable for the current Task state');
-    const review=await query(`SELECT v.report,v.report_digest,k.configuration FROM verifier_reviews v JOIN verifier_policies k
+    const review=await query(`SELECT v.report,v.report_digest,v.snapshot,k.configuration FROM verifier_reviews v JOIN verifier_policies k
         ON k.owner_id=v.owner_id AND k.namespace=v.namespace AND k.repository=v.repository AND k.task_id=v.task_id AND k.id=v.policy_id
       WHERE v.owner_id=? AND v.namespace=? AND v.repository=? AND v.task_id=? AND v.task_version=?
         AND v.id=? AND v.attempt_id=? AND v.revision=? AND v.state='repair-required' AND k.expires_at>?`,
@@ -1060,9 +1060,17 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
         report.criteria.some(c=>c.status==='blocked')||!failed.length||failed.some(c=>!c.repair))
       return failure(409,'Repair budget or eligibility unavailable');
     const fingerprint=await sha256(JSON.stringify(failed.map(c=>c.id).sort()));
-    if(history.some(r=>r.fingerprint===fingerprint)) return failure(409,'Repeated Verifier finding requires review');
-    body={...body,action:{...body.action,feedback:failed.map(c=>c.id+': '+c.repair).join('\n').slice(0,2000)}};
-    verifierReceipt={review_id:body.operation_id,report_digest:review.report_digest,fingerprint,revision:body.action.revision};
+    const snapshot=JSON.parse(review.snapshot);
+    const published=snapshot.purpose==='full'&&snapshot.published_binding&&publishedVerifierRepair&&
+      JSON.stringify(snapshot.published_binding)===JSON.stringify(publishedVerifierRepair.binding);
+    if(snapshot.published_binding&&!published)return failure(409,'Current published continuation authorization required');
+    if(history.some(r=>r.revision===body.action.revision||(!published&&r.fingerprint===fingerprint)))
+      return failure(409,'Repeated Verifier finding requires review');
+    const notes=failed.map(c=>c.id+': '+c.repair);
+    if(published)notes.unshift('Continue the original Task without opening another PR. Only change these authorized paths: '+publishedVerifierRepair.paths.join(', '));
+    body={...body,action:{...body.action,feedback:notes.join('\n').slice(0,2000)}};
+    verifierReceipt={review_id:body.operation_id,report_digest:review.report_digest,fingerprint,revision:body.action.revision,
+      ...(published?{task_version:currentRow.version}:{})};
   }
   const change = body.op === 'command'
     ? commandChange(task, lifecycle, { action: body.action, now, rows, access, nextVersion: currentRow.version + 1,

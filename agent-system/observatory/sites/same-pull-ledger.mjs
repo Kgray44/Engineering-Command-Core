@@ -36,6 +36,9 @@ export function reserveSamePullAdvance({run,source,grant,observation,now,operati
       source.status!=='independently_verified' || source.head_sha!==run.head_sha ||
       !isSha(source.candidate_sha) || source.candidate_sha===run.head_sha || !isSha(source.tree_sha) ||
       source.proof_branch!=='aads/integration/'+source.id ||
+      (source.chain!==undefined&&(!verifier||!Array.isArray(source.chain)||source.chain.length<2||source.chain.length>3||
+        !source.chain.every(isSha)||new Set([source.head_sha,...source.chain]).size!==source.chain.length+1||
+        source.chain.at(-1)!==source.candidate_sha)) ||
       observation.repository!==run.repository || observation.pr_number!==run.pr_number ||
       observation.branch!==run.published_branch || observation.head_sha!==run.head_sha ||
       observation.base_sha!==grant.base_sha || observation.proof_branch!==source.proof_branch ||
@@ -44,7 +47,8 @@ export function reserveSamePullAdvance({run,source,grant,observation,now,operati
     candidate:source.candidate_sha, tree:source.tree_sha, repair_id:source.id, review_id:source.review_id,
     task_id:source.task_id,task_version:source.task_version,attempt_id:source.attempt_id,
     retained_branch:source.retained_branch,proof_branch:source.proof_branch, lane_ruleset_id:grant.lane_ruleset_id, pr_number:run.pr_number,
-    branch:run.published_branch,...(verifier?{authority:{...source.authority}}:{})}};
+    branch:run.published_branch,...(verifier?{authority:{...source.authority}}:{}),
+    ...(verifier&&source.chain?{chain:[...source.chain]}:{})}};
 }
 
 // Readback can settle an already issued write, but never authorizes another.
@@ -61,7 +65,7 @@ export function settleSamePullAdvance({run,operation_id,observation}) {
     state:'checking',same_pull_advance:{...lease,status:'observed'},
     reviewed_source:{id:lease.task_id,attempt_id:lease.attempt_id,task_version:lease.task_version,
       review_id:lease.review_id,repair_id:lease.repair_id,head_sha:lease.candidate,
-      parent_sha:lease.prior,branch:lease.retained_branch,tree_sha:lease.tree},policy:{...run.policy}};
+      parent_sha:lease.chain?.at(-2)??lease.prior,branch:lease.retained_branch,tree_sha:lease.tree},policy:{...run.policy}};
   for(const key of ['auto_ci_reruns','auto_source_repair']) {
     if(next.policy[key]?.status==='armed')next.policy[key]={...next.policy[key],status:'disarmed',reason:'source_changed'};
   }

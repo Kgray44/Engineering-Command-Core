@@ -167,7 +167,14 @@ async function sourceIdentity({sourceRoot,claim,repository,git,registryPath}) {
 }
 
 function repairHistory(claim) {
-  if(claim.ci_source_repair===undefined) return {};
+  if(claim.ci_source_repair===undefined) {
+    const anchor=claim.published_binding?.head_sha;
+    if(!anchor||anchor===claim.revision||anchor===claim.base_revision)return {};
+    if(!sha.test(anchor)||claim.purpose!=='full')throw Error('Verifier published ancestry is invalid');
+    const original=claim.task_base_revision??anchor;
+    if(!sha.test(original))throw Error('Verifier Task baseline is invalid');
+    return {history_base_revision:original,pr_anchor_revision:anchor};
+  }
   const {task_base_revision:original}=claim;
   const failed=claim.ci_source_repair?.revision;
   if(![original,failed].every(value=>sha.test(value??'')) || failed===claim.revision)
@@ -178,8 +185,10 @@ function repairHistory(claim) {
 async function verifyHistory(git,cwd,identity) {
   await git(cwd,['merge-base','--is-ancestor',identity.base_revision,identity.revision]);
   if(identity.history_base_revision) {
-    await git(cwd,['merge-base','--is-ancestor',identity.history_base_revision,identity.ci_failed_revision]);
-    await git(cwd,['merge-base','--is-ancestor',identity.ci_failed_revision,identity.base_revision]);
+    const anchor=identity.ci_failed_revision??identity.pr_anchor_revision;
+    if(!sha.test(anchor??''))throw Error('Verifier historical anchor missing');
+    await git(cwd,['merge-base','--is-ancestor',identity.history_base_revision,anchor]);
+    await git(cwd,['merge-base','--is-ancestor',anchor,identity.base_revision]);
   }
 }
 
@@ -248,8 +257,10 @@ export async function readVerifierDeliveryObjects({targetRoot,application,reposi
   const cwd=await safeDir(join(home,'checkout'));
   const gitDir=await safeDir(join(cwd,'.git'));
   const boundary=prior.history_base_revision??claim.base_revision;
-  if(!sha.test(boundary) || (prior.history_base_revision!==undefined && !sha.test(prior.ci_failed_revision??'')) ||
-      (prior.history_base_revision===undefined && prior.ci_failed_revision!==undefined) ||
+  if(!sha.test(boundary) || (prior.history_base_revision!==undefined && !sha.test(prior.ci_failed_revision??prior.pr_anchor_revision??'')) ||
+      (prior.ci_failed_revision!==undefined&&prior.pr_anchor_revision!==undefined) ||
+      (prior.pr_anchor_revision!==undefined&&!sha.test(prior.pr_anchor_revision)) ||
+      (prior.history_base_revision===undefined && (prior.ci_failed_revision!==undefined||prior.pr_anchor_revision!==undefined)) ||
       await metadata(join(gitDir,'HEAD'),1024)!==claim.revision||
       await metadata(join(gitDir,'shallow'),4096)!==boundary||
       !await standaloneObjects(gitDir)) throw Error('Verifier delivery requires independent exact Git objects');
@@ -272,7 +283,7 @@ async function checkSealed({git,home,cwd,seal}) {
   if(given===null) throw Object.assign(Error('Verifier custody requires reconciliation before another transfer'),
     {code:'custody_reconciliation_required'});
   const prior=JSON.parse(given);
-  if(!['application','repository','task_id','attempt_id','revision','base_revision','history_base_revision','ci_failed_revision'].every(key=>prior?.[key]===seal[key])||
+  if(!['application','repository','task_id','attempt_id','revision','base_revision','history_base_revision','ci_failed_revision','pr_anchor_revision'].every(key=>prior?.[key]===seal[key])||
       !sha.test(prior.tree??'')||(seal.tree!==null&&prior.tree!==seal.tree)) throw Error('Verifier custody seal identity mismatch');
   await safeDir(cwd);
   const gitDir=await safeDir(join(cwd,'.git'));

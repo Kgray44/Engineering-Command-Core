@@ -384,7 +384,7 @@ test('a published full Verifier rejection continues the same Task only with the 
   const grant={task_id,repository,spec_version:2,lane_ruleset_id:73,expires_at:99_999};
   const reviewDeliveryAccess={automatic_delivery_enabled:true,automatic_delivery_tasks:[task_id],publish_enabled:true,automatic_delivery_verifier_grant:grant};
   const transport=(body,actor='owner',now=1000)=>run(body,actor,now,{taskValidate:()=>true,reviewDeliveryAccess});
-  assert.equal((await transport({op:'policy',task_id,mode:'independent',max_repairs:1,expires_at:60_000})).body.policy.delivery_sequence,'pr_first');
+  assert.equal((await transport({op:'policy',task_id,mode:'independent',max_repairs:2,expires_at:60_000})).body.policy.delivery_sequence,'pr_first');
   const policyId=sqlite.prepare('SELECT id FROM verifier_policies').get().id;
   const integration_id=crypto.randomUUID(), pr_number=7;
   const integration={id:integration_id,repository,head_sha:revision,pr_number,state:'checking',publication:{tree_sha:tree},
@@ -415,5 +415,31 @@ test('a published full Verifier rejection continues the same Task only with the 
   assert.equal(state().ci_source_repair,undefined);
   await recheck(1204);
   assert.equal(state().verifier_repairs.length,1,'the same finding cannot enqueue twice');
+  async function finishedContinuation(candidate,now){
+    const value=state(), prior=value.attempts.at(-1), id='attempt_'+crypto.randomUUID();
+    value.state='verifying'; prior.state='checkpointed';
+    value.attempts.push({...prior,id,state:'verifying',revision:prior.candidate_revision,candidate_revision:candidate});
+    value.event={operation_id:crypto.randomUUID()};
+    sqlite.prepare('UPDATE proposals SET engine=?,version=version+2').run(JSON.stringify(value));
+    const receipt=crypto.randomUUID();
+    const {body:{claim}}=await transport({op:'claim',receipt},'worker',now);
+    assert.equal(claim.purpose,'full');
+    assert.equal(claim.published_binding.head_sha,revision);
+    assert.equal(claim.attempt_id,id);
+    assert.equal((await transport({op:'report',id:claim.id,receipt,
+      report:{...report,base:prior.candidate_revision,revision:candidate,session_id:crypto.randomUUID()}},'worker',now+1)).status,200);
+    return {id,claim};
+  }
+  const next=await finishedContinuation('d'.repeat(40),1210);
+  await recheck(1212);
+  assert.equal(state().state,'queued','a distinct reviewed revision may remain incomplete on the same criterion');
+  assert.equal(state().verifier_repairs.length,2);
+  assert.equal(state().resume_attempt_id,next.id);
+  assert.equal(state().attempts[1].session_id,session_id);
+  const exhausted=await finishedContinuation('e'.repeat(40),1220);
+  assert.equal(exhausted.claim.repair_count,2);
+  await recheck(1222);
+  assert.equal(state().state,'verifying','the reviewed evidence remains, but no third turn is dispatched');
+  assert.equal(state().verifier_repairs.length,2);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM integration_runs').get().n,1);
 });

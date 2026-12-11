@@ -271,7 +271,8 @@ async function observedRepairReview({query,scope,run,row,grant,now}) {
   return proof && proof.review_id===recorded.review_id && proof.id===recorded.repair_id &&
     proof.attempt_id===recorded.attempt_id && proof.candidate_sha===run.head_sha &&
     proof.retained_branch===recorded.branch && proof.tree_sha===recorded.tree_sha && proof.tree_sha===advance.tree &&
-    JSON.stringify(proof.authority??null)===JSON.stringify(advance.authority??null)
+    JSON.stringify(proof.authority??null)===JSON.stringify(advance.authority??null) &&
+    JSON.stringify(proof.chain??null)===JSON.stringify(advance.chain??null)
     ? {revision:proof.candidate_sha,tree:proof.tree_sha} : null;
 }
 
@@ -317,8 +318,8 @@ async function tickDelivery(context) {
           AND i.id=json_extract(p.engine,'$.ci_source_repair.integration_id'))
         OR (json_extract(i.record,'$.policy.sequence') IN ('pr_first','completion_first') AND i.pr_number>0
           AND json_extract(p.engine,'$.feedback_origin')='verifier'
-          AND i.task_attempt_id=json_extract(p.engine,'$.attempts[#-2].id')
-          AND i.head_sha=json_extract(p.engine,'$.attempts[#-1].revision')))
+          AND EXISTS(SELECT 1 FROM json_each(p.engine,'$.attempts') origin
+            WHERE json_extract(origin.value,'$.id')=i.task_attempt_id AND json_extract(origin.value,'$.candidate_revision')=i.head_sha)))
     WHERE p.owner_id=? AND p.namespace=? AND json_extract(p.record,'$.repository')=?
       AND ((json_extract(p.record,'$.owner_acceptance')='accepted' AND json_extract(p.engine,'$.state')='completed'
         AND json_extract(p.engine,'$.accepted_at')>=?) OR
@@ -618,7 +619,7 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
   const repairWork=current.transfer?.kind==='repair_proof'||current.transfer?.kind==='repair_advance';
   const currentProof=async()=>pendingRepairProof({query,scope:[owner,namespace,repository],run:current,
     row:await candidateRow(current.task?.id),grant:activeVerifierGrant(access,repository,clock()),now:clock()});
-  const sourceView=proof=>({id:proof.task_id,head_sha:proof.candidate_sha,parent_sha:proof.head_sha,
+  const sourceView=proof=>({id:proof.task_id,head_sha:proof.candidate_sha,parent_sha:proof.chain?.at(-2)??proof.head_sha,
     branch:proof.retained_branch,tree_sha:proof.tree_sha});
   const exactProof=(a,b)=>!!a && !!b && JSON.stringify(a)===JSON.stringify(b);
   const writeRepair=(next,kind)=>update({...next,version:current.version+1},current.version,action.operation_id,kind)
@@ -648,7 +649,8 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
     if(current.transfer?.kind!=='repair_proof'||current.transfer.status!=='verified'||!exactProof(proof,current.transfer.proof))
       return errors(409,'Exact frozen repair proof is not available');
     return writeRepair({...current,transfer:{...transfer,kind:'repair_advance',
-      advance:{branch:current.published_branch,previous_head:current.head_sha,tree_sha:proof.tree_sha,pr_number:current.pr_number}}},
+      advance:{branch:current.published_branch,previous_head:current.head_sha,tree_sha:proof.tree_sha,pr_number:current.pr_number,
+        ...(proof.chain?{chain:[...proof.chain]}:{})}}},
       'transfer_repair_advance_queued');
   }
   if(worker&&repairWork) {
@@ -671,9 +673,9 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
         const grant=activeVerifierGrant(access,repository,clock());
         const input={integration_id:current.id,pr_number:current.pr_number,branch:current.published_branch,
           prior:current.head_sha,candidate:proof.candidate_sha,tree:proof.tree_sha,base:current.evidence.base_sha,
-          proof_branch:proof.proof_branch,repair_id:proof.id,lane_ruleset_id:grant?.lane_ruleset_id};
+          proof_branch:proof.proof_branch,repair_id:proof.id,lane_ruleset_id:grant?.lane_ruleset_id,...(proof.chain?{chain:proof.chain}:{})};
         const observation=await github.samePullSource?.(input);
-        const scoped=await github.repairDiffAllowed?.(input.prior,input.candidate,proof.paths);
+        const scoped=await github.repairDiffAllowed?.(input.prior,input.candidate,proof.paths,proof.chain);
         if(!scoped||!exactProof(await currentProof(),proof))return errors(409,'Repair does not match recorded allowed changes');
         const reserved=reserveSamePullAdvance({run:current,source:proof,
           grant:{...grant,repository,integration_id:current.id,pr_number:current.pr_number,head_sha:input.prior,base_sha:input.base},
@@ -734,7 +736,8 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
     if(action.op!=='refresh'||!github.samePullSource)return errors(409,'Reconcile the reserved same-PR update first');
     const observation=await github.samePullSource({integration_id:current.id,pr_number:advancing.pr_number,
       branch:advancing.branch,prior:advancing.prior,candidate:advancing.candidate,tree:advancing.tree,base:advancing.base,
-      proof_branch:advancing.proof_branch,repair_id:advancing.repair_id,lane_ruleset_id:advancing.lane_ruleset_id});
+      proof_branch:advancing.proof_branch,repair_id:advancing.repair_id,lane_ruleset_id:advancing.lane_ruleset_id,
+      ...(advancing.chain?{chain:advancing.chain}:{})});
     const reconciled=settleSamePullAdvance({run:current,operation_id:advancing.operation_id,observation});
     if(!reconciled)return errors(409,'GitHub has not confirmed the exact repaired head on this PR');
     const advanced={...reconciled,version:current.version+1};

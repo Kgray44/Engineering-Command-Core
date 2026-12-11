@@ -19,14 +19,32 @@ export function samePullAdvanceArgs({ branch, prior, candidate, parents, remote 
 
 // Local read must use the isolated object store with replacement objects off.
 // Remote read and publish must be pinned to the repo by the guarded caller.
-export async function advanceReviewedPullHead({ branch, prior, candidate, expectedTree, remote, read, publish, authorize }) {
+export async function advanceReviewedPullHead({ branch, prior, candidate, expectedTree, remote, read, publish, authorize,chain }) {
   let args;
   try {
     if (typeof expectedTree !== 'string' || !commitId.test(expectedTree)) return {status:'failed'};
     args = samePullAdvanceArgs({branch, prior, candidate, parents:[prior], remote});
-    const identity = await read(['show','--no-patch','--format=%H %P %T',candidate]);
-    if (identity !== [candidate, prior, expectedTree].join(' ')) return {status:'failed'};
+    if(chain!==undefined) {
+      if(!Array.isArray(chain)||chain.length<2||chain.length>3||chain.at(-1)!==candidate||
+         !chain.every(value=>commitId.test(value??''))||new Set([prior,...chain]).size!==chain.length+1)return {status:'failed'};
+      for(const [i,commit] of chain.entries()) {
+        const identity=await read(['show','--no-patch','--format=%H %P %T',commit]);
+        const fields=identity.split(' ');
+        if(fields.length!==3||fields[0]!==commit||fields[1]!==(i?chain[i-1]:prior)||
+          !commitId.test(fields[2])||(commit===candidate&&fields[2]!==expectedTree))return {status:'failed'};
+      }
+      // The protected fast-forward-only lane remains the hard stop. Do not
+      // request force or send a rewrite for a multi-step continuation.
+      args=args.filter(arg=>!arg.startsWith('--force-with-lease='));
+    }else {
+      const identity = await read(['show','--no-patch','--format=%H %P %T',candidate]);
+      if (identity !== [candidate, prior, expectedTree].join(' ')) return {status:'failed'};
+    }
     if (await authorize({branch, prior, candidate, tree:expectedTree}) !== true) return {status:'failed'};
+    if(chain) {
+      const ref='refs/heads/'+branch;
+      if(await read(['ls-remote','--refs','--exit-code','--',remote,ref])!==prior+'\t'+ref)return {status:'failed'};
+    }
   } catch {
     return {status:'failed'};
   }

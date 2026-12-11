@@ -19,14 +19,17 @@ const exactPublication = `i.owner_id=p.owner_id AND i.namespace=p.namespace AND 
         AND i.head_sha=json_extract(p.engine,'$.attempts[#-2].candidate_revision')
         AND json_extract(i.record,'$.evidence.base_sha')=json_extract(p.engine,'$.ci_source_repair.base_sha'))
       OR (json_extract(p.engine,'$.feedback_origin')='verifier'
-        AND i.task_attempt_id=json_extract(p.engine,'$.attempts[#-2].id')
+        AND EXISTS(SELECT 1 FROM json_each(p.engine,'$.attempts') origin
+          WHERE json_extract(origin.value,'$.id')=i.task_attempt_id AND json_extract(origin.value,'$.candidate_revision')=i.head_sha)
         AND json_extract(p.engine,'$.attempts[#-2].state')='checkpointed'
-        AND i.head_sha=json_extract(p.engine,'$.attempts[#-2].candidate_revision')
-        AND i.head_sha=json_extract(p.engine,'$.attempts[#-1].revision')
+        AND json_extract(p.engine,'$.attempts[#-2].candidate_revision')=json_extract(p.engine,'$.attempts[#-1].revision')
         AND EXISTS(SELECT 1 FROM verifier_reviews prior
           WHERE prior.owner_id=p.owner_id AND prior.namespace=p.namespace AND prior.task_id=p.task_id
-            AND prior.repository=json_extract(p.record,'$.repository') AND prior.revision=i.head_sha
-            AND prior.attempt_id=i.task_attempt_id AND prior.task_version=json_extract(i.record,'$.task.delivery_task_version')
+            AND prior.repository=json_extract(p.record,'$.repository')
+            AND prior.revision=json_extract(p.engine,'$.attempts[#-2].candidate_revision')
+            AND prior.attempt_id=json_extract(p.engine,'$.attempts[#-2].id')
+            AND prior.task_version=COALESCE(json_extract(p.engine,'$.verifier_repairs[#-1].task_version'),
+              json_extract(i.record,'$.task.delivery_task_version'))
             AND prior.id=json_extract(p.engine,'$.verifier_repairs[#-1].review_id')
             AND prior.report_digest=json_extract(p.engine,'$.verifier_repairs[#-1].report_digest')
             AND prior.state='repair-required' AND prior.cancelled_at IS NULL AND prior.diagnostic_request_id IS NULL

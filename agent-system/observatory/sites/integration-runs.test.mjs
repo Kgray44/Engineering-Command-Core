@@ -1063,8 +1063,10 @@ test('a retained same-PR lane cannot enroll a second run for a continued Task', 
   assert.equal((await call({op:'start',operation_id:uuid(),task_id:other.id})).status,201);
 });
 
-for(const cause of ['native CI','Verifier'])test('delivery polling keeps the original PR after '+cause+' and requires the fresh exact repair receipt', async t => {
-  const byVerifier=cause==='Verifier', rejectedReview=uuid(), stagedPolicy=uuid(), reportDigest='f'.repeat(64);
+for(const cause of ['native CI','Verifier','two Verifier continuations'])test('delivery polling keeps the original PR after '+cause+' and requires the fresh exact repair receipt', async t => {
+  const two=cause==='two Verifier continuations', byVerifier=cause!=='native CI';
+  const rejectedReview=uuid(), middleReview=uuid(), middleAttempt='attempt_'+uuid(), middle=sha('7'), stagedPolicy=uuid(), reportDigest='f'.repeat(64);
+  const intermediateDigest='e'.repeat(64), candidateVersion=two?6:2;
   const repaired=sha('e'), tree=sha('f'), landed=sha('c'), now=Date.now();
   let submissions=0, landedReads=0, observedMerge=false, proofFrozen=false, repairPublished=false, allowed=true;
   const {call,db}=setup(t,{
@@ -1097,12 +1099,14 @@ for(const cause of ['native CI','Verifier'])test('delivery polling keeps the ori
   const finished_at=new Date(now-100_000).toISOString();
   const state={state:'verifying',attempts:[
     {...attempt,state:'checkpointed',session_id:sessionId},
-    {...attempt,id:nextId,state:'verifying',executor:'codex',session_id:sessionId,revision:head,candidate_revision:repaired,finished_at}
-  ],...(byVerifier?{feedback_origin:'verifier',verifier_repairs:[{review_id:rejectedReview,report_digest:reportDigest,revision:head}]}:
+    ...(two?[{...attempt,id:middleAttempt,state:'checkpointed',executor:'codex',session_id:sessionId,revision:head,candidate_revision:middle,finished_at}]:[]),
+    {...attempt,id:nextId,state:'verifying',executor:'codex',session_id:sessionId,revision:two?middle:head,candidate_revision:repaired,finished_at}
+  ],...(byVerifier?{feedback_origin:'verifier',verifier_repairs:[{review_id:rejectedReview,report_digest:reportDigest,revision:head,task_version:1},
+    ...(two?[{review_id:middleReview,report_digest:intermediateDigest,revision:middle,task_version:4}]:[])]}:
     {ci_source_repair:{integration_id:original.id,pr_number:5,revision:head,base_sha:base,paths:['src/fixture.mjs']}}),
     event:{operation_id:uuid()}};
   const record={id,repository:repo.full_name,owner_acceptance:'not_reviewed'};
-  db.prepare('UPDATE proposals SET record=?,engine=?,version=2 WHERE task_id=?').run(JSON.stringify(record),JSON.stringify(state),id);
+  db.prepare('UPDATE proposals SET record=?,engine=?,version=? WHERE task_id=?').run(JSON.stringify(record),JSON.stringify(state),candidateVersion,id);
   const delivered={...original,version:2,head_sha:head,pr_number:5,state:'blocked',
     task:{...original.task,authorization:'scoped_independent_verifier',delivery_task_version:1,tree_sha:sha('9')},
     policy:{...original.policy,approval:'verified_delivery_defaults',...(byVerifier?{sequence:'pr_first',verifier_policy_id:stagedPolicy}:{})},
@@ -1124,18 +1128,22 @@ for(const cause of ['native CI','Verifier'])test('delivery polling keeps the ori
   };
   if(byVerifier){
     db.prepare('INSERT INTO verifier_policies (owner_id,namespace,repository,task_id,id,configuration,expires_at) VALUES(?,?,?,?,?,?,?)')
-      .run(owner,'live',repo.full_name,id,stagedPolicy,JSON.stringify({delivery_sequence:'pr_first',max_repairs:1}),now+240_000);
+      .run(owner,'live',repo.full_name,id,stagedPolicy,JSON.stringify({delivery_sequence:'pr_first',max_repairs:two?2:1}),now+240_000);
     putRejected();
+    if(two)db.prepare(`INSERT INTO verifier_reviews(owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,policy_id,state,snapshot,report,report_digest,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,'repair-required',?,?,?,?)`).run(owner,'live',repo.full_name,middleReview,id,4,middleAttempt,middle,stagedPolicy,
+      JSON.stringify({...oldSnapshot,revision:middle,base_revision:head}),
+      JSON.stringify({outcome:'repair-required',session_id:uuid(),criteria:[{status:'failed',repair:'Finish the second missing part'}]}),intermediateDigest,now);
   }
   const tick=(offset)=>call({op:'delivery_tick',operation_id:uuid()},owner,'live',true,{access,worker:true,deliveryWorker:true,now:now+offset});
-  const snapshot={base_revision:head,spec_version:1,revision:repaired,implementation_session:sessionId,
+  const snapshot={base_revision:two?middle:head,spec_version:1,revision:repaired,implementation_session:sessionId,
     ...(byVerifier?{purpose:'full',published_binding:bound}:{})};
   const report={outcome:'passed',session_id:uuid(),tree};
   const put=(review)=>db.prepare('INSERT INTO verifier_reviews (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,policy_id,state,snapshot,report,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)')
-    .run(owner,'live',repo.full_name,review,id,2,nextId,repaired,byVerifier?stagedPolicy:null,'passed',JSON.stringify(snapshot),JSON.stringify(report),now);
+    .run(owner,'live',repo.full_name,review,id,candidateVersion,nextId,repaired,byVerifier?stagedPolicy:null,'passed',JSON.stringify(snapshot),JSON.stringify(report),now);
   assert.equal((await tick(0)).body.step,null);
   put(uuid());
-  db.prepare('UPDATE verifier_reviews SET task_version=1 WHERE task_id=?').run(id);
+  db.prepare('UPDATE verifier_reviews SET task_version=1 WHERE task_id=? AND revision=?').run(id,repaired);
   assert.equal((await tick(0)).body.step,null);
   db.prepare('DELETE FROM verifier_reviews WHERE task_id=? AND revision=?').run(id,repaired);
   put(reviewId);
@@ -1154,6 +1162,16 @@ for(const cause of ['native CI','Verifier'])test('delivery polling keeps the ori
       .run(JSON.stringify({...snapshot,published_binding:{...bound,head_sha:repaired}}),reviewId);
     assert.equal((await tick(0)).body.step,null,'fresh review must be for the same confirmed PR and previous head');
     db.prepare('UPDATE verifier_reviews SET snapshot=? WHERE id=?').run(JSON.stringify(snapshot),reviewId);
+    if(two){
+      db.prepare("UPDATE verifier_reviews SET task_version=3 WHERE id=?").run(middleReview);
+      assert.equal((await tick(0)).body.step,null,'stale intermediate rejection cannot advance a PR');
+      db.prepare("UPDATE verifier_reviews SET task_version=4,report_digest=? WHERE id=?").run('1'.repeat(64),middleReview);
+      assert.equal((await tick(0)).body.step,null,'forged middle receipt cannot advance a PR');
+      db.prepare("UPDATE verifier_reviews SET report_digest=? WHERE id=?").run(intermediateDigest,middleReview);
+      db.prepare("UPDATE verifier_reviews SET snapshot=? WHERE id=?").run(JSON.stringify({...oldSnapshot,revision:middle,base_revision:base}),middleReview);
+      assert.equal((await tick(0)).body.step,null,'a sibling review cannot advance a PR');
+      db.prepare("UPDATE verifier_reviews SET snapshot=? WHERE id=?").run(JSON.stringify({...oldSnapshot,revision:middle,base_revision:head}),middleReview);
+    }
   }
   assert.equal((await tick(0)).body.step,'queue_repair_proof');
   const worker_id=uuid();
@@ -1170,6 +1188,7 @@ for(const cause of ['native CI','Verifier'])test('delivery polling keeps the ori
   assert.equal((await tick(31_000)).body.step,'queue_repair_advance');
   const claimAdvance=(await worker('integration_claim',31_001)).body.job;
   assert.equal(claimAdvance.advance.pr_number,5);
+  if(two)assert.deepEqual(claimAdvance.advance.chain,[middle,repaired]);
   allowed=false;
   assert.equal((await worker('integration_begin',31_002,{...fields(claimAdvance),tree_sha:tree})).status,409);
   allowed=true;
@@ -1320,4 +1339,23 @@ test('delivery poll queues an exact native CI failure on the existing Task and P
   const stored=db.prepare('SELECT engine as json FROM proposals WHERE task_id=?').get(id);
   assert.equal(JSON.parse(stored.json).ci_source_repair.integration_id,run.id);
   assert.equal(db.prepare('SELECT count(*) AS count FROM integration_runs WHERE task_id=?').get(id).count,1);
+});
+
+test('multi-hop GitHub comparison demands exact parents and in-scope changes on every edge, including reverted paths',async()=>{
+  const middle=sha('d'), final=sha('e'), paths=['src/fixture.mjs'];
+  let intermediatePath=paths[0], nextParent=middle;
+  const git=githubIntegration(async input=>{
+    const suffix=new URL(input).pathname.split('/compare/')[1];
+    const [prior,head]=suffix.split('...');
+    const names=head===middle?[intermediatePath]:paths;
+    const commits=head===final&&prior===base?[{sha:middle,parents:[{sha:base}]},{sha:final,parents:[{sha:nextParent}]}]:
+      [{sha:head,parents:[{sha:prior}]}];
+    return Response.json({status:'ahead',ahead_by:commits.length,behind_by:0,base_commit:{sha:prior},
+      merge_base_commit:{sha:prior},total_commits:commits.length,commits,files:names.map(filename=>({filename,status:'modified'}))});
+  },'fixture-read',null,null,repo.full_name);
+  assert.equal(await git.repairDiffAllowed(base,final,paths,[middle,final]),true);
+  intermediatePath='src/unapproved.mjs';
+  assert.equal(await git.repairDiffAllowed(base,final,paths,[middle,final]),false);
+  intermediatePath=paths[0]; nextParent=base;
+  assert.equal(await git.repairDiffAllowed(base,final,paths,[middle,final]),false);
 });
