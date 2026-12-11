@@ -11,6 +11,7 @@ import {
 } from './verifier-run-data.mjs';
 import {VerifierIntelligence} from './verifier-intelligence.jsx';
 import {VerifierChecklist} from './verifier-checklist.jsx';
+import {statusLabel} from './verifier-dashboard-data.mjs';
 import './verifier-run-profile.css';
 
 const sections = ['Overview', 'Objectives', 'Timeline', 'Findings', 'Tests', 'Logs', 'Evidence', 'Related runs'];
@@ -27,6 +28,7 @@ const statuses = {
   'externally-blocked':[CircleAlert, 'blocked'], queued:[Clock3, 'proposed'], pending:[Clock3, 'proposed'],
   active:[CircleDot, 'running'], running:[CircleDot, 'running'], verifying:[CircleDot, 'running'],
   'awaiting-verification':[Clock3, 'proposed'],
+  'report-pending':[Clock3, 'proposed'], 'worker-stopped-reporting':[CircleAlert, 'blocked'],
 };
 const eventLabels = {
   queued:'Verification queued', assigned:'Worker assigned', worker_started:'Worker started',
@@ -70,7 +72,8 @@ function when(value, short = false) {
 function Status({value}) {
   const key = stateKey(value);
   const [Icon, tone] = statuses[key] ?? [Circle, 'unavailable'];
-  return <span className={'status vr-status status-' + tone}><Icon size={15} aria-hidden="true"/>{runLabels[key] ?? label(key)}</span>;
+  return <span className={'status vr-status status-' + tone}><Icon size={15} aria-hidden="true"/>{runLabels[key] ??
+    (key==='report-pending'||key==='worker-stopped-reporting' ? statusLabel(key) : label(key))}</span>;
 }
 
 function emptyProfile(runId) {
@@ -662,7 +665,7 @@ export function VerifierRunProfile({
       <div className="vr-header-meta">{back}<span className="vr-freshness">
         {snapshot.status === 'error' ? 'Refresh failed · last recorded state' :
           'Refreshed ' + when(snapshot.refreshedAt, true)}
-      </span><Status value={run.outcome ?? run.state}/></div>
+      </span><Status value={run.outcome ?? run.operational_status ?? run.state}/></div>
       <Heading ref={title} tabIndex={primaryHeading ? -1 : undefined}>{run.title ?? run.task_id}</Heading>
       <div className="vr-run-subtitle">
         <span>{run.diagnostic ? 'Diagnostic reverification' : 'Independent candidate verification'}</span>
@@ -673,9 +676,8 @@ export function VerifierRunProfile({
       <div className="vr-header-meta"><span className="vr-muted">Run <CopyValue value={run.id}/></span>
         {run.worker_id && <span className="vr-muted">Worker <code>{run.worker_id}</code></span>}
         {run.current === false && stateKey(run.outcome ?? run.state) !== 'superseded' && <Status value="superseded"/>}
-        {live && run.worker_stale && <span className="vr-status vr-status-blocked">Worker heartbeat is stale</span>}
       </div>
-      {live && (run.stage || currentStage) && <p className="vr-current-stage"><CircleDot size={15} aria-hidden="true"/>
+      {live && run.operational_status!=='report-pending' && (run.stage || currentStage) && <p className="vr-current-stage"><CircleDot size={15} aria-hidden="true"/>
         {run.activity ?? eventLabels[run.stage ?? currentStage.kind] ?? label(run.stage ?? currentStage.kind)}</p>}
       {(run.blocker ?? run.queue_reason ?? run.interruption_reason) && <p className="notice">
         <CircleAlert size={16} aria-hidden="true"/>{run.blocker ?? run.queue_reason ?? label(run.interruption_reason)}</p>}

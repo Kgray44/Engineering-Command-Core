@@ -140,10 +140,11 @@ function ActiveRun({run, title, href}) {
         {Number.isInteger(run.repair_count) && run.repair_count > 0 && <span>{run.repair_count} linked repair attempts</span>}
       </div>
       {run.blocker && <p className="verifier-run-blocker">{run.blocker}</p>}
-      <VerificationProgress objectives={run.objectives}/>
+      {run.operational_status==='report-pending' ? <p>ECC is waiting for the independent report.</p> :
+        <VerificationProgress objectives={run.objectives}/>}
     </div>
     <div className="verifier-active-end">
-      <Outcome value={run.state}/>
+      <Outcome value={run.operational_status ?? run.state}/>
       <span><LiveElapsed startedAt={run.started_at} fixed={null}/></span>
       <ChevronRight size={17} aria-hidden="true"/>
     </div>
@@ -265,7 +266,7 @@ function Choice({label, value, choices, empty, onChange}) {
 }
 
 function HistoryRun({run, title, href}) {
-  const value = run.state === 'superseded' && run.outcome ? run.outcome : run.state;
+  const value = run.operational_status ?? (run.state === 'superseded' && run.outcome ? run.outcome : run.state);
   return <li>
     <a className="verifier-history-run" href={href}>
       <RunTitle run={run} title={title}/>

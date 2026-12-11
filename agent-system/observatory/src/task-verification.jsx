@@ -3,6 +3,7 @@ import {ShieldCheck} from 'lucide-react';
 import './task-verification.css';
 import {VerifierChecklist} from './verifier-checklist.jsx';
 import {verifierRunHref,verifierTaskHref} from './verifier-routes.mjs';
+import {statusLabel,statusTone} from './verifier-dashboard-data.mjs';
 
 const descriptions = {
   active:'Independent verification running',queued:'Independent verification queued',passed:'Current candidate passed',
@@ -51,13 +52,14 @@ export function TaskVerification({taskId, headers, version, criteria}) {
   const current=data?.reviews?.find(review=>review.id===checklist?.run_id) ?? data?.reviews?.find(review=>review.current);
   const latest=current??data?.reviews?.[0];
   const purpose=latest?.purpose??(latest?.id===checklist?.run_id?checklist?.purpose:null);
-  const display=latest ? purpose==='custody'?'Open Git custody check':purpose==='completion'?'Open completion check':
+  const display=latest ? latest.operational_status ? statusLabel(latest.operational_status) :
+    purpose==='custody'?'Open Git custody check':purpose==='completion'?'Open completion check':
     descriptions[latest.state]??'Open independent review' : data?'Awaiting independent verification':'';
   const eligible = data?.access?.dispatch_enabled && data.candidate?.eligible && !data.candidate.review_id && !matching?.stale;
   const actions=<div className="task-verification-links">
     <a className="quiet-button" href={verifierTaskHref(taskId)}><ShieldCheck size={15} aria-hidden="true"/> Verification history</a>
     {eligible&&<a className="quiet-button" href={verifierTaskHref(taskId,true)}>Start verification</a>}
-    {latest&&<a className={'status status-'+(tone[latest.state]??'unavailable')} href={verifierRunHref(latest.id,taskId)}>
+    {latest&&<a className={'status status-'+(latest.operational_status?statusTone(latest.operational_status):(tone[latest.state]??'unavailable'))} href={verifierRunHref(latest.id,taskId)}>
       <span className="status-light" aria-hidden="true"/>{display}</a>}
     {!latest&&display&&<small>{display}</small>}
     {matching?.stale&&<small role="status">Verification status may be stale</small>}

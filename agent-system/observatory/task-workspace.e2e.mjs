@@ -877,8 +877,20 @@ test('Task checklist reads persisted Verifier goals and outcomes without opening
   observation.run(owner,'verification:'+namespace,task.repository,run,'prepared','report_prepared','lifecycle',now+1,'{}');
   await page.clock.fastForward(16_000);
   await checklist.getByText('Report prepared; ECC has not recorded its verdict yet.',{exact:true}).waitFor();
+  await checklist.getByRole('link',{name:'Report pending',exact:true}).waitFor();
   assert.equal(await checklist.getByText('No result',{exact:true}).count(),3);
   assert.equal(await checklist.getByText('Failed',{exact:true}).count(),0);
+  sql.prepare('UPDATE verifier_run_events SET recorded_at=? WHERE review_id=?').run(now-180_000,run);
+  sql.prepare('UPDATE verifier_reviews SET heartbeat_at=?,assigned_at=? WHERE id=?').run(now-180_000,now-180_000,run);
+  await page.clock.fastForward(16_000);
+  const stopped='Worker stopped reporting · no verdict recorded';
+  await checklist.getByRole('link',{name:stopped,exact:true}).click();
+  const profile=page.getByRole('article',{name:'Verification run'});
+  await profile.locator('.vr-header').getByText(stopped,{exact:true}).waitFor();
+  assert.equal(await profile.locator('.vr-header').getByText('Running',{exact:true}).count(),0);
+  assert.equal(await profile.getByRole('button',{name:/cancel|reverification/i}).count(),0);
+  await profile.getByRole('link',{name:'Open Task'}).click();
+  await checklist.getByRole('link',{name:stopped,exact:true}).waitFor();
   const reports=[{status:'passed',finding:'Only approved scripts changed.'},
     {status:'failed',finding:'A reversed interval must not become zero.',repair:'Keep sub-millisecond order.'},
     {status:'passed',finding:'Both bottlenecks appear in the output.'}];
