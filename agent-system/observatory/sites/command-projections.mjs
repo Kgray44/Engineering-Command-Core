@@ -90,7 +90,7 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
       milestones:wideList(milestones).map(({id,name,status,version})=>({id,name,status,version})),
       integrations:wideList(integrations).map(item=>({...item,href:mergeHref(item.task_id)})),
       history:wideList(history.slice().reverse(),6),
-      recommendations:projectRecommendations(data),
+      recommendations:projectRecommendations({project,tasks,milestones}),
       coverage:'Direct records and canonical subtree totals. Detailed Task rows describe direct Project membership.',
     };
   };

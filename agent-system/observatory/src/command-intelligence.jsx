@@ -291,7 +291,7 @@ export function EngineeringBriefing({headers,Panel,refresh}) {
 export function ProjectInsight({detail,headers,Panel,refreshVersion}) {
   const projection=useCommand('project',{id:detail.id},headers,true,detail.version+':'+refreshVersion);
   const data=projection?.data;
-  return <Panel title="Project intelligence">
+  return <Panel id="project-intelligence" title="Project intelligence">
     {data?<>
       <p className="low">{data.coverage}</p>
       <p>{data.progress.tasks.active} active · {data.progress.tasks.blocked} blocked · {data.progress.milestones.accepted} of {data.progress.milestones.total} milestones accepted</p>
@@ -300,7 +300,7 @@ export function ProjectInsight({detail,headers,Panel,refreshVersion}) {
         {item.blockers?.length>0&&<ul>{item.blockers.map(blocker=><li key={blocker.type+':'+blocker.id}>
           {blocker.href?<a href={blocker.href}>{blocker.name}</a>:blocker.name??blocker.type+' '+blocker.id} · {blocker.state}</li>)}</ul>}
       </li>)}</ul>:<p>No eligible next actions are recorded for this Project.</p>}
-      {data.sharedDependencies.length>0&&<p>Shared dependencies {data.sharedDependencies.map(entry=>entry.id+' ('+entry.count+' Tasks)').join(', ')}</p>}
+      {data.sharedDependencies.length>0&&<p>Shared dependencies {data.sharedDependencies.map(entry=>(entry.name??entry.id)+' ('+entry.count+' Tasks)').join(', ')}</p>}
       <div className="ecc-command-row ecc-command-wrap">
         <AnalyzeButton key={'project:'+detail.version+':'+refreshVersion} capability="INT-05" subject={{id:detail.id}} headers={headers} label="Explain project state"/>
         <AnalyzeButton key={'actions:'+detail.version+':'+refreshVersion} capability="INT-30" subject={{id:detail.id}} headers={headers} label="Suggest next actions"/>
@@ -385,7 +385,7 @@ export function Changelog({headers,Panel,mainRevision}) {
     }
     setWorking(false);
   }
-  return <Panel title="Changelog">
+  return <Panel title="Changelog" className="ecc-changelog">
     <p>Choose the last released commit and the final included commit on main.</p>
     <form className="ecc-command-fields" onSubmit={select}>
       <label>From (exclusive)<input name="start" required pattern="[a-f0-9]{40}" maxLength={40}/></label>
@@ -394,7 +394,7 @@ export function Changelog({headers,Panel,mainRevision}) {
     </form>
     {status&&<p role="status">{status}</p>}
     {range&&<>
-      <p>{range.changes.length} landed commits · <a href={range.href} target="_blank" rel="noreferrer">Open exact comparison</a></p>
+      <p>{range.changes.length} landed {range.changes.length===1?'commit':'commits'} · <a href={range.href} target="_blank" rel="noreferrer">Open exact comparison</a></p>
       <label className="ecc-command-editor">Editable changelog<textarea rows={10} value={draft} onChange={event=>setDraft(event.target.value)}/></label>
       <div className="ecc-command-row">
         <button type="button" className="quiet-button" onClick={generate} disabled={working}>{working?'Generating…':'Group release notes'}</button>

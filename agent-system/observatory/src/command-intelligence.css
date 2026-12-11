@@ -158,4 +158,4 @@
 }
 
 .ecc-ask-dialog a, .ecc-command-outcomes a, .ecc-command-sources a, .ecc-memory-workspace .panel a { color: #a6deee; }
-.ecc-briefing-layout a { color: #a6deee; }
+.ecc-briefing-layout a, .ecc-changelog a { color: #a6deee; }

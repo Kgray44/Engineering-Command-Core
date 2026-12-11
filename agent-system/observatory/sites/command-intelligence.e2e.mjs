@@ -133,7 +133,7 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.getByRole('heading',{name:'Project intelligence',exact:true}).waitFor();
   await page.getByRole('button',{name:'Suggest next actions',exact:true}).waitFor();
   await page.getByText('Synthetic protected rollout has prerequisites to clear.',{exact:true}).waitFor();
-  assert.equal(await page.getByRole('link',{name:'Signed release receipt',exact:true}).getAttribute('href'),'#projects/'+dependencyProject);
+  assert.equal(await page.locator('#project-intelligence').getByRole('link',{name:'Signed release receipt',exact:true}).getAttribute('href'),'#projects/'+dependencyProject);
   await page.getByRole('heading',{name:'Synthetic delivery',exact:true}).scrollIntoViewIfNeeded();
   await capture('project-desktop');
   assert.equal(inference,1);
