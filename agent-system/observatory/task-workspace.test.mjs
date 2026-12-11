@@ -49,7 +49,7 @@ test('linked work before and after execution is shared by the chronology and rep
 import { taskExecutionDiagnostics } from './src/task-execution-diagnostics.mjs';
 import { sanitizeExport } from '../../scripts/agent/telemetry-export.mjs';
 import { attemptTraceCoverage } from './src/trace-timeline.mjs';
-import { attemptEvents, dependencyGraph, organizeTasks, overviewTaskResults, parseTaskHref, taskActivity, taskHref, workspaceActivity } from './src/task-workspace.mjs';
+import { attemptEvents, dependencyGraph, organizeTasks, overviewTaskResults, parseTaskHref, taskActivity, taskAttemptHref, taskEvidenceHref, taskHref, taskSectionHref, workspaceActivity } from './src/task-workspace.mjs';
 
 const accepted = { id: 'accepted', title: 'Ready input', state: 'accepted', classification: { primary: 'integration' } };
 const blocked = { id: 'blocked', title: 'Build runtime', state: 'blocked', classification: { primary: 'integration' } };
@@ -359,6 +359,14 @@ test('task links preserve the registry and direct detail routes', () => {
   assert.deepEqual(parseTaskHref(taskHref(undefined,'active')),{id:null,work:'active'});
   assert.equal(parseTaskHref('#tasks?work=unknown'),null);
   assert.deepEqual(parseTaskHref(taskHref('roadmap:task.1')), { id: 'roadmap:task.1' });
+  assert.deepEqual(parseTaskHref(taskSectionHref('roadmap:task.1','specification')), {id:'roadmap:task.1',section:'specification'});
+  assert.deepEqual(parseTaskHref(taskAttemptHref('roadmap:task.1','attempt:2')), {id:'roadmap:task.1',attemptId:'attempt:2'});
+  assert.deepEqual(parseTaskHref(taskEvidenceHref('roadmap:task.1','proof:3')), {id:'roadmap:task.1',evidenceId:'proof:3'});
+  assert.equal(parseTaskHref('#tasks/roadmap:task.1?evidence=../../private'),null);
+  assert.deepEqual(parseTaskHref('#tasks/roadmap:task.1?event=audit%3Areceipt.1'), {id:'roadmap:task.1',eventId:'audit:receipt.1'});
+  assert.equal(taskSectionHref('roadmap:task.1','overview'),taskHref('roadmap:task.1'));
+  assert.equal(parseTaskHref('#tasks/roadmap:task.1?section=__proto__'),null);
+  assert.equal(parseTaskHref('#tasks/roadmap:task.1?section=overview?event=audit%3Areceipt.1'),null);
   assert.equal(parseTaskHref('#tasks/../../private'), null);
   assert.equal(parseTaskHref('#tasks/a%2Fb'), null);
   assert.equal(parseTaskHref('#pull-requests/12'), null);

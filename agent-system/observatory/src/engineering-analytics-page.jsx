@@ -6,10 +6,16 @@ import { loadedSessionUsage } from './task-usage-accounting.mjs';
 import { Activity, ArrowUpRight, BarChart3, Boxes, CheckCircle2, Clock3, Cpu, FileCheck2, GitPullRequest, Workflow } from 'lucide-react';
 import { buildEngineeringAnalytics } from './engineering-analytics.mjs';
 import { integrationAnalytics, integrationRepairPricing } from './integration-analytics.mjs';
+import { OperationalSections } from './operations-controls.jsx';
+import { analyticsScope } from './operations-evidence.mjs';
+import { taskHref } from './task-workspace.mjs';
 import { useIntegrationRuns } from './merge-workspace.jsx';
 import { activityHref, activityId, activityState, newestActivity, pullRepositoryTotals, runRepositoryTotal } from './github-activity.mjs';
 
 const noRows = [];
+const emptySummaries = new Map();
+const analyticsSections = [['overview','Overview'], ['execution','Execution & reliability'], ['usage','Usage & cost'],
+  ['delivery','Delivery'], ['evidence','Verification evidence'], ['sources','Source coverage']];
 const formatCount = new Intl.NumberFormat();
 const formatDay = new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' });
 const count = value => Number.isFinite(value) ? formatCount.format(value) : 'Unavailable';
@@ -84,7 +90,9 @@ function Counts({ entries, empty }) {
   const rows = Object.entries(entries ?? {}).filter(([, value]) => Number.isFinite(value) && value > 0)
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]));
   return rows.length ? <dl className="analytics-counts">
-    {rows.map(([key, value]) => <div key={key}><dt>{label(key)}</dt><dd>{count(value)}</dd></div>)}
+    {rows.map(([key, value]) => <div key={key} className="ops-count" style={{'--ops-bar': (100 * value / rows[0][1]) + '%'}}>
+      <dt>{label(key)}</dt><dd>{count(value)}</dd>
+    </div>)}
   </dl> : <p className="low">{empty}</p>;
 }
 
@@ -133,7 +141,7 @@ function Usage({ usage }) {
   </div>;
 }
 
-function TokenAccounting({ accounting, receipts, ready, headers }) {
+function TokenAccounting({ accounting, receipts, ready, headers, taskNames }) {
   const [taskId, setTaskId] = useState('');
   const selected = receipts.byTask.find(row => row.taskId === taskId);
   const totals = selected?.totals ?? receipts.totals;
@@ -149,7 +157,7 @@ function TokenAccounting({ accounting, receipts, ready, headers }) {
   return <>
     <label>Task <select value={selected?.taskId ?? ''} onChange={event => setTaskId(event.target.value)}>
       <option value="">All loaded Tasks</option>
-      {accounting.byTask.map(row => <option key={row.taskId} value={row.taskId}>{row.taskId}</option>)}
+      {accounting.byTask.map(row => <option key={row.taskId} value={row.taskId}>{taskNames.get(row.taskId) ?? row.taskId}</option>)}
     </select></label>
     <MetricRows fields={[
       ['Input and output from final receipts', count(usage.totalTokens)], ['Input tokens', count(usage.inputTokens)],
@@ -167,7 +175,9 @@ function TokenAccounting({ accounting, receipts, ready, headers }) {
       <table><caption>{openAIReferenceBasis}</caption><thead><tr><th scope="col">Attempt</th><th scope="col">State</th><th scope="col">Recorded model</th>
         <th scope="col">Core usage coverage</th><th scope="col">Observed total tokens</th><th scope="col">API reference estimate</th></tr></thead>
         <tbody>{attempts.map(row => <tr key={row.attemptId}>
-          <th scope="row">{row.attemptNumber === null ? row.attemptId : row.attemptId + ' · #' + row.attemptNumber}</th>
+          <th scope="row">{selected ? <a href={taskHref(selected.taskId) + '?attempt=' + encodeURIComponent(row.attemptId)}>
+            {row.attemptNumber === null ? row.attemptId : row.attemptId + ' · #' + row.attemptNumber}
+          </a> : row.attemptNumber === null ? row.attemptId : row.attemptId + ' · #' + row.attemptNumber}</th>
           <td>{label(row.state)}</td><td>{row.model ?? 'Unavailable'}</td>
         <td>{label(row.coverage)}</td><td>{count(row.observed.totalTokens)}{!['complete','observed'].includes(row.coverage) &&
           row.observed.totalTokens!=null ? ' or more' : ''}</td>
@@ -178,35 +188,66 @@ function TokenAccounting({ accounting, receipts, ready, headers }) {
   </>;
 }
 
-export function EngineeringAnalyticsPage({ records, events, github, execution, ready, ui, headers }) {
+export function EngineeringAnalyticsPage({ records, events, github, execution, ready, ui, headers,
+  projects = noRows, summaries = emptySummaries }) {
   const { Metric, Panel, Rise, Status } = ui;
+  const [section, setSection] = useState('overview');
+  const [dayCount, setDayCount] = useState(0);
+  const [projectId, setProjectId] = useState('');
+  const scope = useMemo(() => {
+    const now = Date.now();
+    return { ...analyticsScope({ records: ready ? records : undefined, events: ready && execution ? events : undefined,
+      execution: ready ? execution : null, github: ready ? github : null, summaries, projectId, dayCount, now, repository: ui.repository }), now };
+  }, [records, events, github, execution, ready, summaries, projectId, dayCount, ui.repository]);
+  const taskNames = useMemo(() => new Map(scope.tasks.map(task => [task.id, task.title])), [scope.tasks]);
   const integration = useIntegrationRuns(headers, ready);
-  const merge = integrationAnalytics(integration.runs);
-  const { pricing:repairPricing } = useOpenAIPricing(integration.runs.flatMap(run=>run.source_repairs ?? []), ready, headers);
-  const repairEstimate = integrationRepairPricing(integration.runs, repairPricing);
+  const scopedRuns = useMemo(() => integration.runs.filter(run => (!projectId || scope.taskIds.has(run.task?.id)) && scope.within(run.created_at)),
+    [integration.runs, scope, projectId]);
+  const merge = integrationAnalytics(scopedRuns);
+  const { pricing:repairPricing } = useOpenAIPricing(scopedRuns.flatMap(run => run.source_repairs ?? []), ready, headers);
+  const repairEstimate = integrationRepairPricing(scopedRuns, repairPricing);
   const data = useMemo(() => buildEngineeringAnalytics({
-    records: ready ? records : undefined,
-    events: ready && execution ? events : undefined,
-    github: ready ? github : undefined,
-    sessionBindings: ready ? execution?.session_bindings : undefined,
-    now: Date.now()
-  }), [records, events, github, execution, ready]);
-  const sessions = useMemo(()=>ready?loadedSessionUsage({records,events,bindings:execution?.session_bindings}):null,
-    [records,events,execution,ready]);
-  const recent = useMemo(() => newestActivity('runs', ready ? github?.ci?.items ?? noRows : noRows)
-    .filter(item => ['failure','timed_out','startup_failure','action_required'].includes(activityState('runs',item))).slice(0,5),
-    [github, ready]);
+    records: scope.records,
+    events: scope.events,
+    github: scope.github,
+    sessionBindings: scope.sessionBindings,
+    now: scope.now,
+    daysInTrend: dayCount || 14,
+  }), [scope, dayCount]);
+  const sessions = useMemo(() => ready ? loadedSessionUsage({
+    records: scope.records, events: scope.events, bindings: scope.sessionBindings,
+  }) : null, [scope, ready]);
+  const recent = useMemo(() => newestActivity('runs', scope.github?.ci?.items ?? noRows)
+    .filter(item => ['failure','timed_out','startup_failure','action_required'].includes(activityState('runs', item))).slice(0,5),
+    [scope]);
   const totals = ready ? pullRepositoryTotals(github?.pulls) : null;
   const runTotal = ready ? runRepositoryTotal(github?.ci) : null;
   const stats = [
-    ['Engineering Tasks', ready ? count(data.tasks.total) : '—', 'Loaded live records', Boxes],
-    ['Execution attempts', ready ? count(data.attempts.total) : '—', 'Loaded live records', Activity],
+    ['Engineering Tasks', ready ? count(data.tasks.total) : '—', 'Matching loaded Tasks', Boxes],
+    ['Execution attempts', ready ? count(data.attempts.total) : '—', 'Attempts for matching Tasks', Activity],
     ['Attempt success', rate(data.attempts.successRate), count(data.attempts.terminal) + ' terminal attempts', CheckCircle2],
     ['Recent CI pass rate', rate(data.ci.successRate), count(data.ci.concluded) + ' concluded in the loaded window', Workflow],
     ['Merged pull requests', totals ? count(totals.merged) : '—', totals?.stale ? 'Cached repository count' : 'Repository-wide GitHub count', GitPullRequest],
     ['Recent median merge time', spanTime(data.pulls.medianMergeMs), count(data.pulls.mergeSamples) + ' observed merges in the loaded window', Clock3]
   ];
-  return <>
+  return <div className="ops-analysis">
+    <OperationalSections label="Analytics domains" sections={analyticsSections} selected={section} onSelect={setSection}/>
+    <Panel title="Analysis scope" className="ops-analysis-scope">
+      <div className="form ops-analysis-filter">
+        <label>Date range <select value={dayCount} onChange={event => setDayCount(Number(event.target.value))}>
+          <option value={0}>All loaded records</option><option value={7}>Last 7 UTC days</option>
+          <option value={14}>Last 14 UTC days</option><option value={30}>Last 30 UTC days</option>
+        </select></label>
+        <label>Project <select value={projectId} onChange={event => setProjectId(event.target.value)}>
+          <option value="">All loaded projects</option>{projects.map(project => <option key={project.id} value={project.id}>{project.name}</option>)}
+        </select></label>
+        {(dayCount > 0 || projectId) && <button className="quiet-button" type="button" onClick={() => { setDayCount(0); setProjectId(''); }}>Reset scope</button>}
+      </div>
+      <p className="ops-analysis-source">{[ui.repository, projectId && projects.find(project => project.id === projectId)?.name,
+        dayCount > 0 ? 'Last ' + dayCount + ' UTC days' : 'All loaded records'].filter(Boolean).join(' · ')}</p>
+      {(dayCount > 0 || projectId) && <p className="low">The Task cohort uses registration dates and includes its linked attempts and evidence. GitHub rows use opening, merge, or run creation dates and recorded Task links. Repository-wide totals keep their own scope.</p>}
+    </Panel>
+    <div hidden={section !== 'delivery'}>
     {ready && <Rise><Panel title="Integration and merge">
       {integration.loading ? <p role="status">Loading integration evidence…</p> :
         integration.error ? <p>Integration evidence unavailable.</p> : <MetricRows fields={[
@@ -223,16 +264,29 @@ export function EngineeringAnalyticsPage({ records, events, github, execution, r
           ['Actual integration billing', 'Unavailable'],
         ]}/>}
     </Panel></Rise>}
+    </div>
+    <div className="ops-analytics-overview" hidden={section !== 'overview'}>
     <div className="metrics analytics-metrics">{stats.map(([name,value,meta,Icon], index) =>
       <Metric key={name} name={name} value={value} meta={meta} Icon={Icon} index={index}/>)}</div>
-    <Rise><Panel title="Engineering activity" right={<span className="panel-meta">14 UTC days · loaded records</span>}>
+    <Rise className="ops-analytics-trend"><Panel title="Engineering activity" right={<span className="panel-meta">{dayCount || 14} UTC days · loaded records</span>}>
       <TrendChart days={data.days.map((day, index) => ({
         ...day,
         codexInput:data.tokenAccounting.daily[index].observed.inputTokens,
         codexOutput:data.tokenAccounting.daily[index].observed.outputTokens
       }))}/>
     </Panel></Rise>
-    <div className="analytics-grid">
+    <Rise><Panel title="Tasks in this scope" right={<span className="panel-meta">{scope.tasks.length} loaded</span>}>
+      {scope.tasks.length ? <ul className="ops-related-links">{scope.tasks.slice(0, 12).map(task => <li key={task.id}>
+        <a href={taskHref(task.id)}>{task.title}</a><Status value={task.state}/>
+      </li>)}</ul> : <p className="low">No loaded Tasks match this scope.</p>}
+      {scope.tasks.length > 12 && <details><summary>All {scope.tasks.length} matching Tasks</summary>
+        <ul className="ops-related-links">{scope.tasks.slice(12).map(task => <li key={task.id}>
+          <a href={taskHref(task.id)}>{task.title}</a><Status value={task.state}/>
+        </li>)}</ul>
+      </details>}
+    </Panel></Rise>
+    </div>
+    <div hidden={section !== 'delivery'} className="analytics-grid">
       <Rise><Panel title="Delivery and reliability" right={<BarChart3 size={18} className="muted-icon"/>}>
         <MetricRows fields={[
           ['All pull requests', count(totals?.total)], ['Pull requests loaded', count(data.pulls.total)], ['Loaded PRs opened in period', count(data.pulls.createdInWindow)],
@@ -251,7 +305,7 @@ export function EngineeringAnalyticsPage({ records, events, github, execution, r
         })}</ul> : <p className="low">{data.ci.total === null ? 'CI results are unavailable.' : 'No failures in the loaded CI window.'}</p>}
       </Panel></Rise></StickySectionAside>
     </div>
-    <div className="analytics-grid">
+    <div hidden={section !== 'execution'} className="analytics-grid">
       <Rise><Panel title="Task outcomes"><div className="analytics-split">
         <div><h3>Task states</h3><Counts entries={data.tasks.byState} empty="No Task states observed."/></div>
         <div><h3>Task classes</h3><Counts entries={data.tasks.byClass} empty="No Task classes observed."/></div>
@@ -261,14 +315,15 @@ export function EngineeringAnalyticsPage({ records, events, github, execution, r
         <div><h3>Failure categories</h3><Counts entries={data.attempts.byFailure} empty="No classified failures observed."/></div>
       </div></Panel></Rise></StickySectionAside>
     </div>
-    <Rise><Panel title="Recorded execution phases" right={<Clock3 size={18} className="muted-icon"/>}><PhaseTable trace={data.trace}/></Panel></Rise>
-    <div className="analytics-grid">
+    <div hidden={section !== 'execution'}><Rise><Panel title="Recorded execution phases" right={<Clock3 size={18} className="muted-icon"/>}><PhaseTable trace={data.trace}/></Panel></Rise></div>
+    <div hidden={section !== 'evidence'}>
       <Rise><Panel title="Evidence observations" right={<FileCheck2 size={18} className="muted-icon"/>}>
         <MetricRows fields={[['Evidence records', count(data.evidence.total)], ['Synthetic evidence records', count(data.evidence.synthetic)]]}/>
         <Counts entries={data.evidence.byStatus ?? data.evidence.byResult} empty="No evidence observations in this view."/>
         <small>Reported passes are distinct from owner acceptance.</small>
       </Panel></Rise>
-      <StickySectionAside><Rise><Panel title="Source coverage">
+    </div>
+    <div hidden={section !== 'sources'}><Rise><Panel title="Source coverage">
         <MetricRows fields={[
           ['PR feed', label(data.pulls.status || 'unavailable')], ['Last successful PR refresh', stamp(data.pulls.observedAt)],
           ['Repository PR totals refreshed', stamp(totals?.observedAt)], ['CI feed', label(data.ci.status || 'unavailable')], ['Last successful CI refresh', stamp(data.ci.observedAt)],
@@ -276,9 +331,11 @@ export function EngineeringAnalyticsPage({ records, events, github, execution, r
           ['Conflicting observations', ready ? count(data.sources.recordConflicts + data.sources.traceConflicts) : 'Unavailable'],
           ['API budget remaining', count(github?.api?.remaining)], ['API budget resets', stamp(github?.api?.reset_at)]
         ]}/>
-      </Panel></Rise></StickySectionAside>
+      </Panel></Rise>
     </div>
-    <Rise><Panel title="Codex token accounting"><TokenAccounting accounting={data.tokenAccounting} receipts={data.attemptReceiptAccounting} ready={ready} headers={headers}/>
+    <div hidden={section !== 'usage'}>
+    <Rise><Panel title="Codex token accounting"><TokenAccounting accounting={data.tokenAccounting} receipts={data.attemptReceiptAccounting}
+      ready={ready && section === 'usage'} headers={headers} taskNames={taskNames}/>
       {data.appServerProfiles.length>0&&<details><summary>App Server turn profiles</summary><div className="analytics-table">
         <table><caption>Reconciled response inputs and tool observations. See Task Workspace for the revision and receipt.</caption>
           <thead><tr>{['Task and attempt','Response intervals','First input','Latest input','Latest cached input','Repeated commands','Tool output bytes'].map(title=>
@@ -301,6 +358,12 @@ export function EngineeringAnalyticsPage({ records, events, github, execution, r
       ]}/><p className="low">Totals use revision-matched receipts for sessions linked to one Task and no formal attempts. Coverage can be partial.</p></>
         :<p className="low">Session linkage is unavailable in this feed.</p>}
     </Panel></Rise>
-    <Rise><Panel title="Provider and resource observations" right={<Cpu size={18} className="muted-icon"/>}><Usage usage={data.usage}/></Panel></Rise>
-  </>;
+    <Rise><Panel title="Provider and resource observations" right={<Cpu size={18} className="muted-icon"/>}><Usage usage={data.usage}/>
+      <MetricRows fields={[
+        ['Observed provider cost samples', count(data.usage.costSamples)],
+        ['Sum of observed cost samples', data.usage.costUsd === null ? 'Unavailable' : formatReferenceCost(data.usage.costUsd)],
+      ]}/>
+    </Panel></Rise>
+    </div>
+  </div>;
 }

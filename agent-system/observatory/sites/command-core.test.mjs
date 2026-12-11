@@ -210,6 +210,20 @@ test('a Project milestone gate blocks claims until the dependency is accepted', 
   assert.equal((await project({ ...milestone, status: 'accepted', expected_version: 1 })).status, 200);
   assert.equal((await claim()).task.id, task_id);
 });
+test('workspace scope lists only authorized application origins', async t => {
+  const { call, env } = setup(t);
+  const both = await call(0, '/api/applications');
+  assert.equal(both.status, 200);
+  assert.deepEqual(both.body.applications.map(({ id, origin }) => ({ id, origin })),
+    fixture.map(({ id, origin }) => ({ id, origin })));
+  env.TWO.OBSERVATORY_TASK_ENGINE_OWNER_ID = 'other-owner';
+  const scoped = await call(0, '/api/applications');
+  assert.equal(scoped.status, 200);
+  assert.deepEqual(scoped.body.applications.map(item => item.repository), [fixture[0].repository]);
+  const stranger = await call(0, '/api/applications', undefined, 'other-owner');
+  assert.equal(stranger.status, 403);
+});
+
 test('application authorization and storage identity fail closed', async t => {
   const { call, env, rpc } = setup(t);
   env.TWO.OBSERVATORY_TASK_ENGINE_OWNER_ID = 'different-owner';

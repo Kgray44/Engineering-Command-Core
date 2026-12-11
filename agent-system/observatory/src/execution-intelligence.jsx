@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { OperationsSearch } from './operations-controls.jsx';
 
 const endpoint='/api/execution-intelligence/v1';
 const labels={
@@ -91,6 +92,44 @@ function HistoricalLessons({lessons=[]}) {
   </li>)}</ul></details>;
 }
 
+function CIExcerpts({ excerpts, expanded }) {
+  const [query, setQuery] = useState('');
+  const [copyMessage, setCopyMessage] = useState('');
+  const search = query.trim();
+  const visible = excerpts.filter(excerpt => !search || [
+    excerpt.text, excerpt.job_id, excerpt.step_number, excerpt.line,
+  ].join(' ').toLocaleLowerCase().includes(search.toLocaleLowerCase()));
+  const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const pattern = search ? new RegExp('(' + escaped + ')', 'giu') : null;
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(visible.map(excerpt =>
+        'Job ' + excerpt.job_id + ', step ' + excerpt.step_number + ', ' + name(excerpt.coordinate) + ' ' + excerpt.line +
+        '\n' + excerpt.text).join('\n\n'));
+      setCopyMessage('Visible excerpts copied.');
+    } catch {
+      setCopyMessage('Select the excerpt text to copy it.');
+    }
+  }
+  return <details className="github-job ops-log-window" open={expanded}>
+    <summary>Matched log excerpts <small>{excerpts.length} observed</small></summary>
+    <div className="github-job-content">
+      <div className="form ops-heading-actions">
+        <OperationsSearch label="Filter sanitized excerpts" value={query} onChange={setQuery} placeholder="Text, job, step or line"/>
+        {typeof navigator.clipboard?.writeText === 'function' && <button type="button" className="quiet-button"
+          disabled={!visible.length} onClick={copy}>Copy visible excerpts</button>}
+      </div>
+      <p className="low" role="status">{visible.length} of {excerpts.length} excerpts{copyMessage && ' · ' + copyMessage}</p>
+      {visible.length > 0 ? <ul>{visible.map(excerpt => <li key={excerpt.id}>
+        <span>Job {excerpt.job_id}, step {excerpt.step_number}, {name(excerpt.coordinate)} {excerpt.line}</span>
+        <a className="execution-source" href={excerpt.job_href}>Open job log</a>
+        <code className="execution-log-text">{pattern ? excerpt.text.split(pattern).map((part, index) =>
+          index % 2 ? <mark key={index}>{part}</mark> : part) : excerpt.text}</code>
+      </li>)}</ul> : <p className="low">No excerpts match this filter.</p>}
+    </div>
+  </details>;
+}
+
 function CIResult({result}) {
   if (result.state!=='READY' && !result.source) return <p role="status">{labels[result.state] ?? 'The selected run evidence is unavailable.'}</p>;
   const source=result.source;
@@ -112,14 +151,7 @@ function CIResult({result}) {
     </li>)}</ul></>}
     {result.next_diagnostic&&<p>{result.next_diagnostic}</p>}
     {result.explanation&&<p>{result.explanation}</p>}
-    {!!result.excerpts?.length&&<details className="github-job" open={Boolean(result.explanation)}>
-      <summary>Matched log excerpts</summary>
-      <ul>{result.excerpts.slice(0,12).map(excerpt=><li key={excerpt.id}>
-        <span>Job {excerpt.job_id}, step {excerpt.step_number}, {name(excerpt.coordinate)} {excerpt.line}</span>
-        <a className="execution-source" href={excerpt.job_href}>Open job log</a>
-        <code className="execution-log-text">{excerpt.text}</code>
-      </li>)}</ul>
-    </details>}
+    {!!result.excerpts?.length && <CIExcerpts excerpts={result.excerpts} expanded={Boolean(result.explanation)}/> }
     {!!result.missing_evidence?.length&&<p className="low">Coverage gaps · {result.missing_evidence.join(' · ')}</p>}
     {result.log_scope&&<p className="low">{result.log_scope.observed} of {result.log_scope.selected} selected step logs observed. Samples can contain only the end of a step.</p>}
     <Advice inference={result.inference} evidence={[...(result.evidence??[]),...(result.lessons??[]).flatMap(lesson=>lesson.evidence.map(item=>({...item,label:'Historical Verifier evidence'})))]}/>

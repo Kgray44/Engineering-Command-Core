@@ -36,23 +36,27 @@ export function DeliverySettings({request}) {
     finally { setBusy(false); }
   }
   const dirty=fields.some(([key])=>draft?.[key]!==data?.settings?.[key]);
-  return <form className="notice delivery-settings" onSubmit={save}>
-    <fieldset disabled={busy||!draft}>
-      <legend>Task delivery defaults</legend>
-      <p>Applies to this repository. Turning a switch on does not override review or repository rules.</p>
+  return <form className="panel delivery-settings ops-settings-panel" onSubmit={save}>
+    <h2>Task delivery defaults</h2>
+    <p className="low">These repository preferences apply when review and branch protection requirements are satisfied.</p>
+    {draft && <fieldset disabled={busy}>
+      <legend>Automation policy</legend>
       {fields.map(([key,capability,label,description])=>
-        <div key={key}>
+        <div className="ops-setting-row" key={key}>
           <label>
-            <input type="checkbox" role="switch" checked={draft?.[key]??true}
+            <input type="checkbox" role="switch" checked={draft[key]}
               onChange={event=>setDraft({...draft,[key]:event.target.checked})}/>
-            {' '}{label}
+            {label}
           </label>
-          <p>{description} {data&&!data.capabilities?.[capability]&&'Repository authority is not configured.'}</p>
-        </div>
-      )}
-      <button type="submit" disabled={!dirty}>Save delivery settings</button>
-    </fieldset>
-    {message&&<p role="status">{message}</p>}
-    <button type="button" onClick={load} disabled={busy}>Reload settings</button>
+          <p>{description} <span className="ops-setting-meta">{data.capabilities?.[capability] ?
+            'Repository authority configured.' : 'Repository authority is not configured.'}</span></p>
+        </div>)}
+    </fieldset>}
+    <p role="status">{message || (busy ? draft ? 'Updating delivery settings…' : 'Loading delivery settings…' :
+      dirty ? 'Unsaved changes' : data ? 'Saved policy version ' + data.version : '')}</p>
+    <div className="integration-actions">
+      {draft && <button className="primary-button" type="submit" disabled={busy||!dirty}>Save delivery settings</button>}
+      <button className="quiet-button" type="button" onClick={load} disabled={busy}>Reload settings</button>
+    </div>
   </form>;
 }

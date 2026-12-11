@@ -170,7 +170,7 @@ test('the integrated Verifier shows authoritative evidence, private visual revie
 
   await page.setViewportSize({width:1360,height:950});
   await page.getByRole('link',{name:'Open Task',exact:true}).click();
-  await page.getByRole('button',{name:'Completion recap',exact:true}).click();
+  await page.getByRole('navigation',{name:'Task sections'}).getByRole('link',{name:'Delivery',exact:true}).click();
   const recap=page.getByRole('region',{name:'Task completion recap'});
   try { await recap.getByText('PR #71').waitFor({timeout:7000}); }
   catch (error) {

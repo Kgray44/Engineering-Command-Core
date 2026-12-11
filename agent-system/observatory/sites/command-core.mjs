@@ -94,7 +94,7 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
     const worker = createWorker({ ...workerOptions, browserCIMutations: !trustedWorkerIngress,
       assets: config.assets ?? workerOptions.assets, application, executionEnabled:execution.enabled,
       executionInference:execution.inference(undefined) });
-    const runtime = { application, worker, binding };
+    const runtime = { application, worker, binding, origin };
     byId.set(id, runtime);
     byOrigin.set(origin, runtime);
   }
@@ -270,7 +270,9 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
         const scoped = resolve(env, owner, originRuntime);
         if (!scoped) return error('Application access denied', 403);
         if (url.pathname === '/api/applications' && request.method === 'GET') {
-          return response({ portfolio, applications: [...byId.values()].filter(app => resolve(env, owner, app)).map(app => app.application) });
+          const applications = [...byId.values()].filter(app => resolve(env, owner, app))
+            .map(app => ({ ...app.application, origin: app.origin }));
+          return response({ portfolio, applications });
         }
         if (!await checkPartition(env, originRuntime, scoped)) return error('Application partition unavailable', 503);
         if (url.pathname === '/api/status' && request.method === 'GET') {

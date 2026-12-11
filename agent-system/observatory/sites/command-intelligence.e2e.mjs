@@ -105,9 +105,9 @@ test('Command Center navigation and owner Memory controls work through a real de
   assert.ok(linkedLessons.body.sources.some(source=>source.type==='memory'&&source.canonicalId===corroborated.body.lesson.id));
 
   await page.goto(stage.origin);
-  const briefing=page.getByRole('region').filter({has:page.getByRole('heading',{name:'Engineering briefing'})});
+  const briefing=page.locator('#engineering-briefing');
   await page.getByRole('heading',{name:'Engineering briefing',exact:true}).waitFor();
-  await page.getByText('Needs attention',{exact:true}).waitFor();
+  await briefing.getByRole('heading',{name:'Needs attention',exact:true}).waitFor();
   await page.getByText('Authorization',{exact:true}).waitFor();
   await capture('overview-desktop');
   assert.equal(inference,0);
@@ -151,6 +151,7 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.keyboard.press('Escape');
 
   await page.setViewportSize({width:390,height:844});
+  await page.getByRole('button',{name:'Open workspace navigation'}).click();
   await page.getByRole('button',{name:'Engineering Memory',exact:true}).click();
   await page.getByRole('heading',{name:'Engineering lessons',exact:true}).waitFor();
   await page.getByLabel('Search lessons').fill('runner');
@@ -201,7 +202,8 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.setViewportSize({width:1260,height:900});
   await page.goto(stage.origin+'/#pull-requests/45');
   await page.getByRole('button',{name:'Summarize this revision',exact:true}).waitFor();
-  await page.locator('.github-meta-list').getByRole('link',{name:tip,exact:true}).click();
+  await page.getByRole('navigation',{name:'Pull request sections'}).getByRole('link',{name:/Changes/}).click();
+  await page.getByRole('link',{name:tip,exact:true}).click();
   await page.getByRole('heading',{name:'Commit summary',exact:true}).waitFor();
   await page.getByText('sites/receipt-reader.mjs',{exact:true}).waitFor();
   await page.goto(stage.origin+'/#changelog');

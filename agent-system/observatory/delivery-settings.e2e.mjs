@@ -35,6 +35,7 @@ test('delivery preferences default on and persist independently on the Merge pag
     return route.fulfill({json:{settings,version,capabilities:{ci:false,pr:false,merge:false}}});
   });
   await page.goto('http://127.0.0.1:'+server.address().port+'/#merge');
+  await page.getByRole('navigation',{name:'Delivery workspace'}).getByRole('link',{name:'Delivery settings'}).click();
   const ci=page.getByRole('switch',{name:'Run CI automatically'});
   const pr=page.getByRole('switch',{name:'Open pull requests automatically'});
   const merge=page.getByRole('switch',{name:'Merge to main automatically'});

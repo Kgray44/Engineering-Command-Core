@@ -1,4 +1,6 @@
 const routes = { pulls: 'pull-requests', runs: 'ci-runs' };
+const pullSections = new Set(['changes', 'reviews', 'work', 'identity']);
+const positive = value => Number.isSafeInteger(value) && value > 0;
 
 export function activityId(kind, item) {
   const candidate = kind === 'pulls' ? item.number : item.id;
@@ -11,21 +13,31 @@ export function activityId(kind, item) {
   return Number.isSafeInteger(id) && id > 0 ? id : null;
 }
 
-export function activityHref(kind, id) {
+export function activityHref(kind, id, { job, section } = {}) {
   if (!Object.hasOwn(routes, kind)) return '#';
-  return '#' + routes[kind] + (id ? '/' + id : '');
+  const path = '#' + routes[kind] + (id ? '/' + id : '');
+  if (id && kind === 'runs' && positive(job)) return path + '?job=' + job;
+  if (id && kind === 'pulls' && pullSections.has(section)) return path + '?section=' + section;
+  return path;
 }
 
 export function parseActivityHref(hash) {
-  const matched = /^#(pull-requests|ci-runs)(?:\/([1-9]\d*))?$/.exec(hash);
+  const [path, query] = hash.split('?');
+  const matched = /^#(pull-requests|ci-runs)(?:\/([1-9]\d*))?$/.exec(path);
   if (!matched) return null;
   const id = matched[2] ? Number(matched[2]) : null;
-  if (id !== null && !Number.isSafeInteger(id)) return null;
-  return { kind: matched[1] === routes.pulls ? 'pulls' : 'runs', id };
+  if (id !== null && !positive(id)) return null;
+  const kind = matched[1] === routes.pulls ? 'pulls' : 'runs';
+  if (hash === path) return { kind, id };
+  if (!id || hash !== path + '?' + query) return null;
+  const job = kind === 'runs' ? /^job=([1-9]\d*)$/.exec(query)?.[1] : null;
+  if (positive(Number(job))) return { kind, id, job: Number(job) };
+  const section = kind === 'pulls' && query.startsWith('section=') && query.slice(8);
+  return pullSections.has(section) ? { kind, id, section } : null;
 }
 
-export function githubItemHref(kind, id) {
-  return 'https://github.com/Kgray44/Aetherwake/' + (kind === 'pulls' ? 'pull/' : 'actions/runs/') + id;
+export function githubItemHref(kind, id, repository = 'Kgray44/Aetherwake') {
+  return 'https://github.com/' + repository + '/' + (kind === 'pulls' ? 'pull/' : 'actions/runs/') + id;
 }
 
 export function newestActivity(kind, items) {
@@ -46,13 +58,15 @@ export function activityGroup(kind, row) {
   return kind === 'pulls' ? row.base_ref : (row.workflow || row.label);
 }
 
-export function searchActivity(kind, items, { query = '', state = '', group = '', oldest = false } = {}) {
+export function searchActivity(kind, items, { query = '', state = '', group = '', oldest = false, trigger = '' } = {}) {
   const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const selected = items.filter(item => {
     if (state && activityState(kind, item) !== state) return false;
     if (group && activityGroup(kind, item) !== group) return false;
+    if (trigger && item.event !== trigger) return false;
     const contents = [activityId(kind, item), item.label, item.title, item.author, item.head_ref,
-      item.base_ref, item.branch, item.workflow, item.event, activityState(kind, item), item.revision].join(' ').toLowerCase();
+      item.base_ref, item.branch, item.workflow, item.event, activityState(kind, item), item.revision,
+      item.run_number, ...(item.pull_requests ?? []).map(value => '#' + (value.number ?? value))].join(' ').toLowerCase();
     return terms.every(term => contents.includes(term));
   });
   const ordered = newestActivity(kind, selected);

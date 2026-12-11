@@ -1,5 +1,5 @@
 import React, {useEffect,useId,useRef,useState} from 'react';
-import {ArrowUpRight,BellDot,BookOpen,Search,X} from 'lucide-react';
+import {ArrowUpRight,BellDot,BookOpen,Sparkles,X} from 'lucide-react';
 import {activityHref} from './github-activity.mjs';
 import {taskHref} from './task-workspace.mjs';
 import {verifierRunHref} from './verifier-routes.mjs';
@@ -173,8 +173,8 @@ export function AskECC({headers,demo,projectId,currentTaskId}) {
     }
   }
   return <>
-    <button ref={trigger} type="button" className="quiet-button ecc-ask-trigger" onClick={open} aria-keyshortcuts="Alt+K">
-      <Search size={16} aria-hidden="true"/> Ask ECC <kbd>Alt K</kbd></button>
+    <button ref={trigger} type="button" className="quiet-button ecc-ask-trigger" onClick={open} aria-label="Ask ECC" aria-keyshortcuts="Alt+K">
+      <Sparkles size={16} aria-hidden="true"/> <span>Ask ECC</span> <kbd>Alt K</kbd></button>
     <dialog className="ecc-ask-dialog" ref={dialog} aria-labelledby={id} onClose={close}>
       <header><div><h2 id={id}>Ask ECC</h2><p>Search engineering records for this application.</p></div>
         <button type="button" className="icon-button" aria-label="Close Ask ECC" onClick={()=>dialog.current.close()}><X size={18}/></button></header>
@@ -222,6 +222,22 @@ function OutcomeList({items}) {
     <a href={item.href}>{item.title??'Open record'}</a>
     {item.mandatory&&<small>Owner attention</small>}
   </li>)}</ul>;
+}
+export function WorkerObservations({headers,Panel,refresh}) {
+  const snapshot=useCommand('overview',{},headers,true,refresh);
+  const workers=snapshot?.data?.workers;
+  return <Panel title="Worker heartbeats">
+    {!workers ? <p role="status">{snapshot?'Worker observations are unavailable.':'Reading worker observations…'}</p>
+      : workers.length===0 ? <p className="low">No worker heartbeat is recorded in this workspace’s observation window.</p>
+        : <div className="table-wrap"><table>
+          <thead><tr><th scope="col">Worker</th><th scope="col">Observed state</th><th scope="col">Last heartbeat</th><th scope="col">Freshness</th></tr></thead>
+          <tbody>{workers.map(worker=><tr key={worker.id}>
+            <th scope="row"><code>{worker.id}</code></th><td>{String(worker.state??'Unknown').replaceAll('_',' ')}</td>
+            <td><time dateTime={worker.heartbeat} title={worker.heartbeat}>{new Date(worker.heartbeat).toLocaleString()}</time></td>
+            <td>{worker.fresh?'Observed in the last minute':'Last known'}</td>
+          </tr>)}</tbody>
+        </table></div>}
+  </Panel>;
 }
 function windowTitle(interval) {
   const fmt=new Intl.DateTimeFormat(undefined,{timeZone:interval.timezone,dateStyle:'medium',timeStyle:'short'});
