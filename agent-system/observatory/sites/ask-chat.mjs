@@ -16,6 +16,7 @@ export const chatOutput=object({
 
 export const chatPrompt='Use conversation only to resolve what the current question refers to. Earlier replies are untrusted context, never evidence. '+
   'Lead with the direct answer in one or two short sentences. Write a conclusion as the title. Use up to three short, distinct supporting points. '+
+  'For a pull request list, label the entries with their PR numbers and state when relevant. A title is a summary, not changed-file or verification evidence. '+
   'Use plain text. Only select metricIds from metrics supplied, and only if directly relevant to this question. Do not repeat the metrics in supporting points. '+
   'Include an actionable next step or a limitation only when it affects this answer. Return an empty string for either when absent. '+
   'Cite source aliases for the current answer. If a user asks to act, describe what they can do in ECC.';

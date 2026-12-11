@@ -31,6 +31,7 @@ export interface CloudAtlasProps {
   speed?: number;
   resolution?: number;
   interactive?: boolean;
+  interactionRef?: MutableRefObject<HTMLElement | null>;
   cursorStrength?: number;
   cursorRadius?: number;
   seed?: number;
@@ -645,6 +646,7 @@ export const CloudAtlas = ({
   speed = 1,
   resolution = 0.36,
   interactive = true,
+  interactionRef,
   cursorStrength = 1,
   cursorRadius = 0.16,
   seed = 0,
@@ -703,8 +705,8 @@ export const CloudAtlas = ({
   }, []);
 
   useEffect(() => {
-    const node = rootRef.current;
-    if (!node) return;
+    const node = interactionRef?.current ?? rootRef.current;
+    if (!node || !interactive || reducedMotion) return;
     const move = (event: PointerEvent) => {
       const box = node.getBoundingClientRect();
       const state = pointerRef.current;
@@ -731,7 +733,7 @@ export const CloudAtlas = ({
       node.removeEventListener("pointercancel", leave);
       node.removeEventListener("pointerup", leave);
     };
-  }, []);
+  }, [interactionRef, interactive, reducedMotion]);
 
   return (
     <div

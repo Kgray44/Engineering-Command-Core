@@ -39,6 +39,7 @@ const fragmentShader = `
     vec2 q = vec2(0.0);
     vec2 N = vec2(0.0);
     vec2 p = uv + sin(t * 0.1) / 10.0;
+    p += uPointer / max(uResolution, vec2(1.0)) * 0.14;
     float S = 10.0 * uScale;
 
     mat2 m = rotate2D(1.0 - uPointer.x * 0.0001);
@@ -70,6 +71,7 @@ interface SceneProps {
   falloff: number;
   complexity: number;
   breathing: boolean;
+  interaction?: React.MutableRefObject<{x: number; y: number}>;
 }
 
 const Scene: React.FC<SceneProps> = ({
@@ -80,6 +82,7 @@ const Scene: React.FC<SceneProps> = ({
   falloff,
   complexity,
   breathing,
+  interaction,
 }) => {
   const meshRef = useRef<THREE.Mesh>(null);
   const materialRef = useRef<THREE.ShaderMaterial>(null);
@@ -123,8 +126,9 @@ const Scene: React.FC<SceneProps> = ({
         materialRef.current.uniforms.uIntensity.value = intensity;
       }
 
-      const targetX = pointer.x * size.width;
-      const targetY = pointer.y * size.height;
+      const target = interaction?.current ?? pointer;
+      const targetX = target.x * size.width;
+      const targetY = target.y * size.height;
 
       materialRef.current.uniforms.uPointer.value.x +=
         (targetX - materialRef.current.uniforms.uPointer.value.x) * 0.1;
@@ -155,6 +159,9 @@ export interface SynapticShiftProps {
   falloff?: number;
   complexity?: number;
   breathing?: boolean;
+  interaction?: React.MutableRefObject<{x: number; y: number}>;
+  paused?: boolean;
+  dpr?: number;
   className?: string;
 }
 
@@ -166,6 +173,9 @@ const SynapticShift: React.FC<SynapticShiftProps> = ({
   falloff = 1.15,
   complexity = 10,
   breathing = false,
+  interaction,
+  paused = false,
+  dpr = 1,
   className = "",
 }) => {
   return (
@@ -173,10 +183,11 @@ const SynapticShift: React.FC<SynapticShiftProps> = ({
       <Canvas
         orthographic
         camera={{ position: [0, 0, 1], zoom: 1 }}
-        dpr={1}
+        dpr={dpr}
+        frameloop={paused ? "demand" : "always"}
         gl={{
           alpha: true,
-          antialias: true,
+          antialias: !interaction,
           powerPreference: "high-performance",
         }}
       >
@@ -188,6 +199,7 @@ const SynapticShift: React.FC<SynapticShiftProps> = ({
           falloff={falloff}
           complexity={complexity}
           breathing={breathing}
+          interaction={interaction}
         />
       </Canvas>
     </div>

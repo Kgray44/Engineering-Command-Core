@@ -70,11 +70,11 @@ function sourceDescription(record) {
     .filter(Boolean).join(' · ');
   return {subject,detail};
 }
-function SourceList({result,projection,onNavigate,max=12}) {
+function SourceList({result,projection,onNavigate,max=12,collapsed=false}) {
   const byId=new Map((projection?.input?.evidence??[]).map(evidence=>[evidence.id,evidence.record]));
   const titles=new Map((result?.presentation?.sources??[]).map(source=>[source.id,source.title]));
   if(!result?.sources?.length) return null;
-  return <details className="ecc-command-sources" open={!result.value||undefined}><summary>Sources ({result.sources.length})</summary>
+  return <details className="ecc-command-sources" open={!collapsed&&!result.value||undefined}><summary>Sources ({collapsed?Math.min(max,result.sources.length):result.sources.length})</summary>
     <ul>{result.sources.slice(0,max).map(source=>{
       const record=byId.get(source.id)??{};
       const {subject,detail}=sourceDescription(record);
@@ -156,7 +156,7 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
   const trigger=useRef(null);
   const opener=useRef(null);
   const pending=useRef(null);
-  const transition=useRef(0);
+  const travel=useRef("closed");
   const sourceDestination=useRef(null);
   const threadScope=useRef(null);
   const id=useId();
@@ -170,12 +170,15 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
     opener.current=origin??trigger.current;
     setShortcutStatus('');
     if(text) setQuestion(text);
-    dialog.current?.showModal();
-    if(window.matchMedia('(prefers-reduced-motion: reduce)').matches) setPhase('open');
-    else {
-      setPhase('opening');
-      transition.current=window.setTimeout(()=>setPhase('open'),430);
-    }
+    const panel=dialog.current;
+    if(!panel) return;
+    panel.showModal();
+    const anchor=trigger.current?.getBoundingClientRect();
+    const box=panel.getBoundingClientRect();
+    panel.style.setProperty('--chat-origin-x',((anchor?.left??box.right)+(anchor?.width??0)/2-box.left)+'px');
+    panel.style.setProperty('--chat-origin-y',((anchor?.top??box.bottom)+(anchor?.height??0)/2-box.top)+'px');
+    travel.current=window.matchMedia('(prefers-reduced-motion: reduce)').matches?'open':'opening';
+    setPhase(travel.current);
     input.current?.focus();
   }
   function reveal(action,origin) {
@@ -190,17 +193,21 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
   }
 
   function animateClose(){
-    if(!dialog.current?.open||phase==='closing') return;
-    window.clearTimeout(transition.current);
+    if(!dialog.current?.open||travel.current==='closing') return;
+    travel.current='closing';
     if(window.matchMedia('(prefers-reduced-motion: reduce)').matches) dialog.current.close();
+    else setPhase('closing');
+  }
+  function onTravelEnd(finished) {
+    if (travel.current!==finished) return;
+    if(finished==='closing') dialog.current?.close();
     else {
-      setPhase('closing');
-      transition.current=window.setTimeout(()=>dialog.current?.close(),360);
+      travel.current='open';
+      setPhase('open');
     }
   }
   function close(){
-    window.clearTimeout(transition.current);
-
+    travel.current='closed';
     setPhase('closed');
     const destination=sourceDestination.current;
     sourceDestination.current=null;
@@ -233,7 +240,6 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
     window.addEventListener('keydown',key);
     return ()=>{
       window.removeEventListener('keydown',key);
-      window.clearTimeout(transition.current);
       pending.current?.abort();
     };
   },[]);
@@ -271,7 +277,7 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
       setQuestion('');
     }
     setBusy(true);
-    input.current?.focus();
+    input.current?.focus({preventScroll:true});
     try {
       const analysis=await analyze('INT-08',subject,headers,controller.signal).catch(()=>({state:'UNAVAILABLE'}));
       const projection=analysis.state==='READY'||controller.signal.aborted?null:
@@ -292,7 +298,7 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
     animateClose();
   }
   function renderSources(analysis,projection) {
-    return <SourceList result={projection??analysis} projection={projection} onNavigate={followSource}/>;
+    return <SourceList result={projection??analysis} projection={projection} onNavigate={followSource} collapsed max={projection?5:12}/>;
   }
   async function helpful(resultId) {
     const reply=await fetch(intelligencePath,{method:'POST',headers:{...headers,'content-type':'application/json'},
@@ -312,7 +318,7 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
       {shortcutStatus&&<p role="status" className="ecc-intelligence-status">{shortcutStatus}</p>}
     </section>}
     <AskChatPanel id={id} dialog={dialog} input={input} phase={phase} onClose={close}
-      close={animateClose} demo={demo} question={question} onChange={setQuestion}
+      close={animateClose} onTravelEnd={onTravelEnd} demo={demo} question={question} onChange={setQuestion}
       onSubmit={()=>send(question.trim())} onPreset={preset} onNew={newChat} onStop={()=>pending.current?.abort()}
       onRetry={turn=>send(turn.question,turn.id)} onHelpful={helpful} renderSources={renderSources}
       starters={recentQuestions} turns={turns} busy={busy}/>

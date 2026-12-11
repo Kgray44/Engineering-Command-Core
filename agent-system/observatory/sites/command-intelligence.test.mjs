@@ -208,6 +208,61 @@ test('Ask ignores refreshed heartbeats but rejects changed worker state', async 
   assert.equal(updated.state,'STALE');
 });
 
+test('latest pull request answers survive unrelated GitHub refreshes and revalidate actual PR changes', async t=>{
+  const part=openPartition(':memory:');
+  t.after(()=>part.sqlite.close());
+  applyMigrations(part.sqlite);
+  const repository='synthetic/observatory';
+  part.sqlite.prepare('INSERT INTO application_partition VALUES (1,?,?,?)').run('aetherwake',repository,'engineering');
+  const now=Date.now();
+  function snapshot(offset,state,run) {
+    const at=new Date(now+offset).toISOString();
+    return JSON.stringify({repository,checked_at:at,api:{authentication:'anonymous'},
+      pulls:{status:'available',observed_at:at,items:[
+        {number:48,title:'Restore receipt checks',state,revision:'a'.repeat(40),merged:false,updated_at:at},
+        {number:47,title:'Simplify release review',state:'closed',revision:'b'.repeat(40),merged:true},
+      ]},
+      ci:{status:'available',observed_at:at,items:[
+        {id:2000+offset,state:run,workflow:'CI unrelated to the PR request'},
+        {id:31,state:'failure',workflow:'Receipt validation',revision:'a'.repeat(40),attempt:1,pull_requests:[48]},
+        {id:32,state:'failure',workflow:'Superseded result',revision:'c'.repeat(40),attempt:1,pull_requests:[48]},
+      ]},
+    });
+  }
+  part.sqlite.prepare("INSERT INTO github_snapshot (id,auth_mode,retry_at,lease_until,snapshot) VALUES (1,'anonymous',?,0,?)")
+    .run(now+60_000,snapshot(0,'open','queued'));
+  let amended=false;
+  let generated=0;
+  const provider=createMockProvider(({input,sources})=>{
+    generated++;
+    const checks=input.question==='Which of those had failing checks?';
+    assert.deepEqual(input.evidence.map(({type,record})=>[type,record.id]),
+      checks?[['pull',48],['ci-run',31],['pull',47]]:[['pull',48],['pull',47]]);
+    part.sqlite.prepare('UPDATE github_snapshot SET snapshot=? WHERE id=1')
+      .run(snapshot(generated,amended?'closed':'open','completed'));
+    return {output:{data:{title:'Two recent pull requests',answer:'PR #48 restores receipt checks. PR #47 simplifies release review.',
+      keyPoints:[],metricIds:[],nextStep:'',limitation:'Change summaries come from the PR listings.'},refs:sources}};
+  });
+  const stage=await startStage(part,{intelligenceProvider:provider});
+  t.after(()=>stage.close());
+  const path='/api/intelligence';
+  assert.equal((await stage.run(path,{op:'update_settings',revision:0,settings:{...DEFAULT_SETTINGS,
+    enabled:true,consent:true,enabledGroups:{command:true},enabledCapabilities:{'INT-08':true}}})).status,200);
+  const question='What changed in the latest pull requests?';
+  assert.deepEqual(selectAskOperations(question),[{kind:'recent-pulls',withChecks:false}]);
+  const ask=()=>stage.run(path,{op:'analyze',capability:'INT-08',subject:{question},operationId:crypto.randomUUID()});
+  const result=(await ask()).body;
+  assert.equal(result.state,'READY',JSON.stringify(result));
+  assert.deepEqual(result.sources.map(({type,canonicalId})=>[type,canonicalId]),[['pull','48'],['pull','47']]);
+  const checks=(await stage.run(path,{op:'analyze',capability:'INT-08',operationId:crypto.randomUUID(),
+    subject:{question:'Which of those had failing checks?',history:[{question,reply:result.value.answer}]}})).body;
+  assert.equal(checks.state,'READY',JSON.stringify(checks));
+  assert.deepEqual(checks.sources.map(({type,canonicalId})=>[type,canonicalId]),[['pull','48'],['ci-run','31'],['pull','47']]);
+  amended=true;
+  assert.equal((await ask()).body.state,'STALE');
+  assert.equal(generated,3);
+});
+
 test('shared service rejects missing and foreign refs and marks amended Project evidence stale', async t=>{
   const part=openPartition(':memory:');
   t.after(()=>part.sqlite.close());
