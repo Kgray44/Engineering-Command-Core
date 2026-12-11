@@ -169,6 +169,13 @@
       "when": 1796955160000,
       "tag": "0029_engineering_memory",
       "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "6",
+      "when": 1797000000000,
+      "tag": "0030_verifier_recovery",
+      "breakpoints": true
     }
   ]
 }
