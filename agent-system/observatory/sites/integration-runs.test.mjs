@@ -354,12 +354,14 @@ test('GitHub integration correlates jobs with required checks and rejects log ev
     if (endpoint==='actions/runs') return Response.json({total_count:1,workflow_runs:[
       {...run,conclusion:infrastructure?'startup_failure':'failure'},
     ]});
-    if (endpoint==='actions/runs/8/attempts/2/jobs') return Response.json({total_count:1,jobs:[
+    if (endpoint==='actions/runs/8/attempts/2/jobs') return Response.json({total_count:2,jobs:[
       {id:19,run_id:8,check_run_url:checkUrl,head_sha:head,status:'completed',conclusion:'failure',
         steps:infrastructure?[]:[{number:4,name:'test suite',conclusion:'failure'}]},
+      {id:20,run_id:8,check_run_url:'https://api.github.com/repos/'+repo.full_name+'/check-runs/57',head_sha:head,
+        status:'completed',conclusion:'failure',steps:[{number:4,name:'concrete validation',conclusion:'failure'}]},
     ]});
     if (endpoint==='pulls/5/files') return Response.json([{status:'modified',filename:path}]);
-    if (endpoint==='actions/jobs/19/steps/4/logs') {
+    if (['actions/jobs/19/steps/4/logs','actions/jobs/20/steps/4/logs'].includes(endpoint)) {
       logReads.push(endpoint);
       return new Response(null,{status:302,headers:{
         location:'https://productionresultssa1.blob.core.windows.net/actions-results/fixture?sig=fixture',
@@ -382,6 +384,11 @@ test('GitHub integration correlates jobs with required checks and rejects log ev
   assert.deepEqual(result.jobs[0].steps[0].log.facts,[
     {kind:'error_class',code:'AssertionError'},{kind:'source_location',path,line:42,column:2},
   ]);
+  const strict=await github.repairSource(integration,{includeLogs:true,requireExactNativeFailure:true});
+  assert.deepEqual(strict.jobs.find(job=>job.job_id===20).steps[0].log.facts,[
+    {kind:'error_class',code:'AssertionError'},{kind:'source_location',path,line:42,column:2},
+  ]);
+  assert.ok(logReads.includes('actions/jobs/20/steps/4/logs'));
   stale=true;
   assert.equal(await github.repairSource(integration,{includeLogs:true}),null);
   stale=false;

@@ -427,8 +427,12 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
             number:step.number, name:safeDiagnostic(step.name),
           })) })) };
       if (!includeLogs) return result;
-      const targets = result.jobs.flatMap((job,index) => jobs[index].required_check
-        ? job.steps.map(step=>({job:jobs[index],step})) : []).slice(0,3);
+      // The strict filter already confines siblings to an authenticated
+      // required failure's exact workflow attempt. Collect their actionable
+      // diagnostics first; an aggregate failure alone often has no test detail.
+      const targets = result.jobs.flatMap((job,index) => requireExactNativeFailure || jobs[index].required_check
+        ? job.steps.map(step=>({job:jobs[index],step})) : [])
+        .sort((a,b)=>requireExactNativeFailure ? Number(a.job.required_check)-Number(b.job.required_check) : 0).slice(0,3);
       const logSignal = AbortSignal.timeout(6500);
       await Promise.all(targets.map(async ({job,step}) => {
         step.log = await githubStepLog({ fetcher, token, signal:logSignal, apiVersion, job, step, repository, paths:allowedPaths ?? paths });
