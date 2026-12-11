@@ -24,6 +24,7 @@ test('Command Center navigation and owner Memory controls work through a real de
   const browser=await chromium.launch({headless:true,executablePath:process.env.OBSERVATORY_BROWSER_EXECUTABLE});
   t.after(()=>browser.close());
   let generated=0;
+  const handoffGate=Promise.withResolvers();
   const provider=createMockProvider(async ({sources,input})=>{
     generated++;
     if(!input.question) {
@@ -40,7 +41,8 @@ test('Command Center navigation and owner Memory controls work through a real de
         keyPoints:[],sections:[],metricIds:[],nextStep:'',limitation:''},refs:[ref.id]}};
     }
     assert.equal(input.evidence[0].type,'project');
-    await new Promise(resolve=>setTimeout(resolve,400));
+    if(input.question==='Show projects') await handoffGate.promise;
+    else await new Promise(resolve=>setTimeout(resolve,400));
     const followUp=input.question==='Which one should I open first?';
     const sections=input.responseDepth==='detailed'?[
       {heading:'Current scope',body:'Synthetic delivery has a tracked rollout Task.',points:[]},
@@ -279,23 +281,38 @@ test('Command Center navigation and owner Memory controls work through a real de
 
 
   await dialog.getByRole('status',{name:'Thinking',exact:true}).waitFor();
-  const handoff=await dialog.locator('.ecc-chat-turn-reply').last().evaluate(card=>new Promise(resolve=>{
-    const frames=[];
-    let arrived;
-    const start=performance.now();
-    function frame(now) {
-      if(card.dataset.reply==='answer') arrived??=now;
-      frames.push({height:card.getBoundingClientRect().height,width:parseFloat(getComputedStyle(card,'::before').width),
-        opacity:Number(getComputedStyle(card.querySelector('.ecc-chat-response')??card).opacity)});
-      if((arrived!==undefined&&now-arrived>420)||now-start>2500) resolve({frames,connected:card.isConnected});
-      else requestAnimationFrame(frame);
-    }
-    requestAnimationFrame(frame);
-  }));
+  const replyCard=dialog.locator('.ecc-chat-turn-reply').last();
+  await replyCard.evaluate(card=>{
+    const bounds=()=>({height:card.getBoundingClientRect().height,width:parseFloat(getComputedStyle(card,'::before').width),
+      opacity:Number(getComputedStyle(card.querySelector('.ecc-chat-response')??card).opacity)});
+    const thinking=bounds();
+    card.handoffWitness=new Promise(resolve=>{
+      const observer=new MutationObserver(()=>{
+        if(card.dataset.reply!=='answer') return;
+        observer.disconnect();
+        // Seek the rendered CSS timeline so a slow software renderer cannot skip intermediate frames.
+        bounds();
+        const pendingLayer=card.querySelector('.ecc-chat-thinking-layer');
+        const transitions=card.getAnimations({subtree:true}).filter(animation=>
+          ['grid-template-rows','inline-size','width'].includes(animation.transitionProperty)||animation.animationName==='ecc-chat-answer-in');
+        for(const animation of transitions) animation.pause();
+        const frames=[thinking,...[90,165,255,390].map(time=>{
+          for(const animation of transitions) animation.currentTime=time;
+          return bounds();
+        })];
+        for(const animation of transitions) animation.finish();
+        resolve({frames,connected:card.isConnected,thinkingWasPresent:Boolean(pendingLayer)});
+      });
+      observer.observe(card,{attributes:true,attributeFilter:['data-reply']});
+    });
+  });
+  handoffGate.resolve();
+  const handoff=await replyCard.evaluate(card=>card.handoffWitness);
+  assert.ok(handoff.thinkingWasPresent,'thinking remains visible during the start of the answer');
   assert.ok(handoff.connected,'the reply grows from the same thinking card');
   const {frames}=handoff, pendingFrame=frames[0], finalFrame=frames.at(-1);
-  assert.ok(frames.some(frame=>frame.height>pendingFrame.height+4&&frame.height<finalFrame.height-4),'card grows over several frames');
-  assert.ok(frames.some(frame=>frame.width>pendingFrame.width+4&&frame.width<finalFrame.width-4),'shell opens outward without a hard swap');
+  assert.ok(frames.some(frame=>frame.height>pendingFrame.height+4&&frame.height<finalFrame.height-4),'card grows over several frames: '+JSON.stringify(frames));
+  assert.ok(frames.some(frame=>frame.width>pendingFrame.width+4&&frame.width<finalFrame.width-4),'shell opens outward without a hard swap: '+JSON.stringify(frames));
   assert.ok(frames.some(frame=>frame.opacity>0&&frame.opacity<.96),'answer fades in while the shell opens');
   await capture('ask-ecc-response-handoff');
   const firstReply=dialog.getByRole('article',{name:'Synthetic answer',exact:true}).first();
