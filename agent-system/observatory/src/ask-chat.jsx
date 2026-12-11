@@ -52,7 +52,7 @@ function Answer({turn,renderSources,onRetry,onHelpful}) {
     {projection?.state==='READY'&&renderSources(analysis,projection)}
     {onRetry&&<button type="button" className="ecc-chat-action" onClick={()=>onRetry(turn)}>Try again</button>}
   </div>;
-  const {answer,keyPoints=[],nextStep,limitation}=analysis.value;
+  const {answer,keyPoints=[],nextStep,limitation}=analysis.presentation?.reply??analysis.value;
   const title=analysis.presentation?.heading??analysis.value.title;
   const metrics=analysis.presentation?.metrics??[];
   return <article className="ecc-chat-reply" aria-label={analysis.synthetic?'Synthetic answer':'OpenAI answer'}>

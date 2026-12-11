@@ -240,9 +240,13 @@ test('latest pull request answers survive unrelated GitHub refreshes and revalid
       checks?[['pull',48],['ci-run',31],['pull',47]]:[['pull',48],['pull',47]]);
     part.sqlite.prepare('UPDATE github_snapshot SET snapshot=? WHERE id=1')
       .run(snapshot(generated,amended?'closed':'open','completed'));
+    const mergeStatus=input.question==='Which of those are already merged?';
+    if(mergeStatus) assert.equal(input.history.at(-1).reply,
+      'PR #48 restores receipt checks. PR #47 simplifies release review.');
     return {output:{data:{title:'Latest pull requests span landing verification, Puzzle Workshop, and out',
-      answer:input.question==='Which of those are already merged?'?'PR #47 has merged.':'PR #48 restores receipt checks. PR #47 simplifies release review.',
-      keyPoints:[],metricIds:[],nextStep:'',limitation:'Change summaries come from the PR listings.'},refs:sources}};
+      answer:mergeStatus?'1 pull request has merged: PR #47 [s2].':'PR #48 restores receipt checks [s1]. PR #47 simplifies release review. [s1–s2]',
+      keyPoints:['The [release] filter still works [s1, s2].','Sources: [s1]'],metricIds:[],
+      nextStep:'Open PR #47 ([unrelated]) [s2](#unused).',limitation:'Change summaries come from the PR listings (s1; s2).'},refs:sources}};
   });
   const stage=await startStage(part,{intelligenceProvider:provider});
   t.after(()=>stage.close());
@@ -256,11 +260,18 @@ test('latest pull request answers survive unrelated GitHub refreshes and revalid
   assert.equal(result.state,'READY',JSON.stringify(result));
   assert.deepEqual(result.sources.map(({type,canonicalId})=>[type,canonicalId]),[['pull','48'],['pull','47']]);
   assert.equal(result.presentation.heading,'Recent pull requests');
+  assert.deepEqual(result.presentation.reply,{
+    answer:'PR #48 restores receipt checks. PR #47 simplifies release review.',
+    keyPoints:['The [release] filter still works.'],
+    nextStep:'Open PR #47 ([unrelated]).',
+    limitation:'Change summaries come from the PR listings.',
+  });
   const followUp=(await stage.run(path,{op:'analyze',capability:'INT-08',operationId:crypto.randomUUID(),
     subject:{question:'Which of those are already merged?',history:[{question,reply:result.value.answer}]}})).body;
   assert.equal(followUp.state,'READY',JSON.stringify(followUp));
   assert.equal(followUp.presentation.heading,'Pull request merge status');
-  assert.equal(followUp.value.answer,'PR #47 has merged.');
+  assert.equal(followUp.presentation.reply.answer,'1 pull request has merged: PR #47.');
+  assert.deepEqual(followUp.sources.map(({type,canonicalId})=>[type,canonicalId]),[['pull','48'],['pull','47']]);
   const checks=(await stage.run(path,{op:'analyze',capability:'INT-08',operationId:crypto.randomUUID(),
     subject:{question:'Which of those had failing checks?',history:[{question,reply:result.value.answer}]}})).body;
   assert.equal(checks.state,'READY',JSON.stringify(checks));
