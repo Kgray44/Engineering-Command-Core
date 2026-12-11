@@ -82,9 +82,17 @@ const phaseNames=[
 const phaseAliases=new Map(phaseNames.flatMap((names,index)=>names.map(name=>[name,String(index)])));
 const phaseLabel=new RegExp('(?:^|[^a-z0-9])phase[\\s_-]+([0-9]{1,3}|'+[...phaseAliases.keys()].join('|')+')(?=$|[^a-z0-9])','i');
 const phaseOrdinal=/\b(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s+phase\b/i;
+const normalizedPhase=phase=>phaseAliases.get(phase.toLowerCase())??String(Number(phase));
 export function phaseNumber(value) {
   const phase=phaseLabel.exec(value)?.[1]??phaseOrdinal.exec(value)?.[1];
-  return phase?(phaseAliases.get(phase.toLowerCase())??String(Number(phase))):null;
+  return phase?normalizedPhase(phase):null;
+}
+
+export function singlePhaseMention(question='') {
+  const expressions=[phaseLabel,phaseOrdinal,/\bp\s*([1-9][0-9]?)\b/i];
+  const values=new Set(expressions.flatMap(expression=>[...question.matchAll(new RegExp(expression.source,'gi'))]
+    .map(([,phase])=>normalizedPhase(phase))));
+  return values.size===1?[...values][0]:null;
 }
 
 export function asksAboutReadiness(question) {
