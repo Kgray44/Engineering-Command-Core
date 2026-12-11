@@ -43,16 +43,28 @@ async function observationMap(db, args, ids) {
 function projectLesson(row, evidence, now) {
   const {id, version, repository, signature, project_id, superseded_by} = row;
   const status = stateOf(row,now);
+  const payload=parse(row.payload);
+  const applicability=parse(row.applicability);
   const contradictions = row.last_validated_at == null ? [] : evidence.filter(item =>
     item.kind === 'failure' && Date.parse(item.observed_at) > row.last_validated_at);
   return {id,version,repository,signature,project_id,status,
-    ...parse(row.payload),applicability:parse(row.applicability),contraindications:parse(row.contraindications),
+    ...payload,...(row.status!=='deleted'?{component:payload.component ?? applicability.component ?? null}:{}),
+    applicability,contraindications:parse(row.contraindications),
     created_at:iso(row.created_at),last_validated_at:iso(row.last_validated_at),expires_at:iso(row.expires_at),
     superseded_by,evidence,contradictions,confidence:row.status==='deleted'?null:
       contradictions.length?'conflicting_observation':row.last_validated_at!=null?'resolution_observed':'unverified'};
 }
 
 const words = value => new Set(value.toLowerCase().match(/[a-z0-9_]{3,}/g) ?? []);
+const relatedTerms=[
+  ['database','postgres','postgresql','sql','mysql','sqlite','connectionpool'],
+  ['authorization','permission','permissions','denied','unauthorized','forbidden','credential','credentials'],
+  ['capacity','contention','quota','saturation','exhaustion','throttled','throttling'],
+  ['timeout','timed','deadline','hang','hung'],
+  ['installation','install','dependency','dependencies','package','registry'],
+  ['checkout','commit','revision','worktree','branch'],
+];
+const relatedSignals = tokens => relatedTerms.filter(group=>group.some(term=>tokens.has(term)));
 const exactScopeFields = ['runtime','task_type','component'];
 function applies(lesson, match) {
   if (lesson.contradictions.length) return false;
@@ -69,6 +81,7 @@ export async function searchEngineeringLessons({db,scope,query = '',match = {},l
   const args = argsFor(scope);
   limit = Math.max(1,Math.min(Number.isSafeInteger(limit)?limit:12,40));
   const terms = words(clean(query,240));
+  const concepts=relatedSignals(terms);
   const live = "status='corroborated' AND (expires_at IS NULL OR expires_at>?)";
   const condition = !browse ? live : status === 'expired'
     ? "status IN ('proposed','corroborated') AND expires_at<=?"
@@ -89,8 +102,9 @@ export async function searchEngineeringLessons({db,scope,query = '',match = {},l
     const exact = filterSignature && filterSignature === lesson.signature;
     const searchable = words([lesson.signature,lesson.component,...(lesson.symptoms ?? []),lesson.resolution].filter(Boolean).join(' '));
     const overlap = [...terms].filter(term=>searchable.has(term)).length;
-    if (!exact && (terms.size > 0 || filterSignature) && !overlap) return [];
-    const score = Number(Boolean(exact)) * 20 + overlap * 2 +
+    const related=concepts.filter(group=>group.some(term=>searchable.has(term))).length;
+    if (!exact && (terms.size > 0 || filterSignature) && !overlap && !related) return [];
+    const score = Number(Boolean(exact)) * 20 + overlap * 3 + related +
       Number(Boolean(match.project_id && match.project_id===lesson.project_id)) +
       Number(Boolean(match.component && match.component===lesson.component));
     return [{...lesson, applicability_note: browse ?

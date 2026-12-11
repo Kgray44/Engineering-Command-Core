@@ -45,6 +45,8 @@ test('independent repair evidence corroborates the resolution and leaves the cau
   assert.equal((await searchEngineeringLessons({db:f.db,scope,query:'database',match:{runtime:'node-23'},now})).lessons.length,0);
   const matching = await searchEngineeringLessons({db:f.db,scope,query:'database',match:{runtime:'node-22'},now});
   assert.equal(matching.lessons[0].id,proposed.id);
+  const semantic=await searchEngineeringLessons({db:f.db,scope,query:'PostgreSQL',match:{runtime:'node-22'},now});
+  assert.equal(semantic.lessons[0].id,proposed.id);
   assert.equal((await searchEngineeringLessons({db:f.db,scope,query:'database',now})).lessons.length,0);
 });
 

@@ -182,6 +182,9 @@ export async function readExecutionTask({db,scope,taskId,reviewId,now=Date.now()
   const activeScope=extractScope(row);
   const others=concurrent.results.slice(0,80).map(extractScope);
   const conflicts=detectConflicts(activeScope,others);
+  const conflictCandidates=others.slice(0,20).map(({id,title,project_id,paths})=>({
+    id,title,project_id,paths,ref:'conflict-task-'+id,
+  }));
   const history=repairHistory(reviews,events);
   const loop=detectRepairLoop(history).map(item=>({...item,evidence:history.filter(entry=>item.attempt_ids.includes(entry.id))
     .map(entry=>manifest('review-' + entry.review_id,'Independent Verifier report',reviewRef(entry.review_id)))}));
@@ -206,11 +209,12 @@ export async function readExecutionTask({db,scope,taskId,reviewId,now=Date.now()
     verification:[task.acceptance?.profile_id].filter(Boolean),observedWorkerTokens:observed?.observed?.inputTokens});
   const traces=executionLogEntries({state,events,telemetry,latest});
   const sources=[...state.evidence,...(projectEvidence?[projectEvidence]:[]),...dependencyEvidence,
-    ...conflicts.map(item=>item.ref),...loop.flatMap(item=>item.evidence),
+    ...conflicts.map(item=>item.ref),...conflictCandidates.map(item=>manifest(item.ref,'Open related Task',taskRef(item.id))),
+    ...loop.flatMap(item=>item.evidence),
     ...(repair?.evidence ?? []), ...relatedLessons(lessons).flatMap(item=>item.evidence.map(proof=>manifest(proof.id,'Historical Verifier report',proof.href)))];
   const evidence=[...new Map(sources.map(item=>[item.id,item])).values()];
   return {state:'READY', version:row.version, progress:state, conflicts, repair, repair_loops:loop, lessons:relatedLessons(lessons),
-    traces, conflict_candidates:others.map(({id,title,project_id,paths})=>({id,title,project_id,paths})).slice(0,20),
+    traces, conflict_candidates:conflictCandidates,
     conflicts_truncated:concurrent.results.length>80, evidence, context:packet, task_scope:activeScope,
     repair_status:repair && {current:exact.attempt_id===latest?.id && exact.revision===latest?.candidate_revision, budget_used:(lifecycle.verifier_repairs ?? []).length},
     task_title:task.title, source_links:[taskRef(taskId)], phase:phaseName(lifecycle.state)};

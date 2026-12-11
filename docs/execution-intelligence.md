@@ -34,7 +34,7 @@ Lessons include an identity, version, status, repository and project scope, comp
 
 Applicability supports `runtime`, `component`, `task_type`, and a `dependencies` name-to-version map. Contraindications use `{key, value}` or `{key:"dependency", name, value}`. Retrieval requires a match for recorded conditions and omits proposed, contradicted, revoked, superseded, expired and deleted lessons. Proposals default to a 90-day retention window. Corroborated lessons can have an owner-configured expiry.
 
-Command Center consumers can call `searchEngineeringLessons({db, scope, query, match, limit, now})` from `sites/engineering-memory.mjs`. Supply server-resolved `scope` with `application_id`, `owner`, `namespace`, and `repository`. `match` can include a `signature`, `project_id`, and known applicability facts. Retrieval ranks lexical and signature matches within a bounded application-specific sample. Coverage identifies bounded result sets.
+Command Center consumers can call `searchEngineeringLessons({db, scope, query, match, limit, now})` from `sites/engineering-memory.mjs`. Supply server-resolved `scope` with `application_id`, `owner`, `namespace`, and `repository`. `match` can include a `signature`, `project_id`, and known applicability facts. Retrieval ranks lexical and signature matches within a bounded application-specific sample. Related engineering terms refine relevance without requiring embeddings or a provider request. Coverage identifies bounded result sets.
 
 ## Qualification
 
