@@ -216,17 +216,20 @@ test('opt-in admits the existing exact candidate without changing Task identity 
   assert.equal((await run({op:'report',id:first.body.claim.id,receipt:crypto.randomUUID(),report:successful()},'worker')).status,404);
 });
 
-test('bounded repairs reuse the same Task and prior conversation, with distinct audit authority',async t=>{
+for(const purpose of ['full','completion'])test('bounded '+purpose+' continuations reuse the same Task and prior conversation',async t=>{
   const {run,sqlite,task,engine}=fixture(t);
   task.prerequisites={task_ids:[],capabilities:[]};
   engine.executor='codex';
   Object.assign(engine.attempts.at(-1),{branch:'codex/original',finished_at:'2026-12-10T00:00:01Z'});
   engine.event={operation_id:crypto.randomUUID()};
   sqlite.prepare('UPDATE proposals SET record=?,engine=?,version=2').run(JSON.stringify(task),JSON.stringify(engine));
+  if(purpose==='completion')sqlite.prepare("INSERT INTO integration_delivery_settings(owner_id,repository,version,settings) VALUES(?,?,1,?)")
+    .run('owner',repository,JSON.stringify({pre_pr_completion_check:true}));
   const transport=(body,access='owner')=>run(body,access,1000,{taskValidate:()=>true});
   assert.equal((await transport({op:'policy',task_id,mode:'independent',max_repairs:1,expires_at:60_000})).status,200);
   const receipt=crypto.randomUUID();
   const {claim}= (await transport({op:'claim',receipt},'worker')).body;
+  assert.equal(claim.purpose??'full',purpose);
   const report={...successful(),outcome:'repair-required',criteria:[{id:'proof-1',status:'failed',
     finding:'Missing edge case',repair:'Add tested behavior for a zero input.',evidence:[]}]};
   assert.equal((await transport({op:'report',id:claim.id,receipt,report},'worker')).status,200);
@@ -307,4 +310,65 @@ test('an interrupted automatic review receives one scoped successor and rejects 
   assert.equal((await run({...original,id:next.id,receipt:nextReceipt},'worker',1500)).body.accepted,true);
   assert.equal((await run({op:'claim',receipt:crypto.randomUUID(),worker_id},'worker',1600)).body.claim,null);
   assert.equal(sqlite.prepare('SELECT COUNT(*) as n FROM verifier_reviews').get().n,2);
+});
+
+test('completion-first policy pins purpose, then separately assesses the exact published candidate', async t=>{
+  const {run,sqlite,task,engine}=fixture(t);
+  const now=1200;
+  sqlite.prepare("INSERT INTO integration_delivery_settings(owner_id,repository,version,settings) VALUES(?,?,1,?)")
+    .run('owner',repository,JSON.stringify({auto_ci:true,auto_pr:true,auto_merge:true,pre_pr_completion_check:true}));
+  const policy=await run({op:'policy',task_id,mode:'independent',model:'gpt-6.2-sol',thinking:'low',expires_at:99_999,max_repairs:1},'owner',now);
+  assert.equal(policy.body.policy.delivery_sequence,'completion_first');
+  sqlite.prepare("UPDATE integration_delivery_settings SET settings='{}'").run();
+  const first=await run({op:'enroll',task_id,attempt_id,revision},'scheduler',now);
+  assert.equal(first.status,200,JSON.stringify(first.body));
+  assert.equal(first.body.review.purpose,'completion');
+  const receipt=crypto.randomUUID();
+  const claim=await run({op:'claim',receipt},'worker',now);
+  assert.equal(claim.body.claim.purpose,'completion');
+  await run({op:'report',receipt,id:claim.body.claim.id,report:successful()},'worker',now+1);
+  const staged=await run({op:'enroll',task_id,attempt_id,revision},'scheduler',now+2);
+  assert.equal(staged.body.review.id,first.body.review.id,'no duplicate completion review or early full review');
+  const runId=crypto.randomUUID(), event={operation_id:crypto.randomUUID()};
+  const integration={id:runId,repository,head_sha:revision,pr_number:7,state:'checking',publication:{tree_sha:tree},
+    policy:{approval:'verified_delivery_defaults',sequence:'completion_first',verifier_policy_id:sqlite.prepare('SELECT id FROM verifier_policies').get().id},
+    task:{id:task_id,attempt_id,delivery_task_version:1,tree_sha:tree}};
+  sqlite.prepare("INSERT INTO integration_runs(owner_id,namespace,id,task_id,task_attempt_id,head_sha,pr_number,state,version,updated_at,record,event) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
+    .run('owner','live',runId,task_id,attempt_id,revision,7,'checking',1,new Date(now).toISOString(),JSON.stringify({...integration,repository:'wrong/repo'}),JSON.stringify(event));
+  const still=await run({op:'enroll',task_id,attempt_id,revision},'scheduler',now+3);
+  assert.equal(still.body.review.id,first.body.review.id,'another repo cannot unlock the full review');
+  sqlite.prepare("UPDATE integration_runs SET record=?,version=version+1,event=? WHERE id=?")
+    .run(JSON.stringify(integration),JSON.stringify({operation_id:crypto.randomUUID()}),runId);
+  const second=await run({op:'claim',receipt:crypto.randomUUID()},'worker',now+4);
+  assert.equal(second.body.claim.purpose,'full');
+  assert.notEqual(second.body.claim.id,first.body.review.id);
+  assert.equal(second.body.claim.revision,revision);
+  assert.equal(second.body.claim.attempt_id,attempt_id);
+});
+test('PR-first custody cannot report a semantic pass or start a full review before publication',async t=>{
+  const {run,sqlite}=fixture(t);
+  const access={automatic_delivery_enabled:true,automatic_delivery_tasks:[task_id],publish_enabled:true,
+    automatic_delivery_verifier_grant:{task_id,repository,spec_version:2,lane_ruleset_id:73,expires_at:99_999}};
+  const scoped=(body,actor,now)=>run(body,actor,now,{reviewDeliveryAccess:access});
+  const policy=await scoped({op:'policy',task_id,mode:'independent',model:'gpt-6.2-sol',thinking:'low',expires_at:60_000,max_repairs:1},'owner',1200);
+  assert.equal(policy.body.policy.delivery_sequence,'pr_first');
+  assert.equal((await scoped({op:'claim',receipt:crypto.randomUUID()},'worker',1201)).body.claim,null,
+    'older worker may not consume a custody-only lease');
+  const receipt=crypto.randomUUID(), worker_id=crypto.randomUUID();
+  const acquired=await scoped({op:'claim',receipt,worker_id,supports_custody:true},'worker',1202);
+  const {claim}=acquired.body;
+  assert.equal(claim.purpose,'custody');
+  assert.deepEqual(claim.criteria,[]);
+  const id=claim.id;
+  assert.equal((await scoped({op:'report',id,receipt,report:successful()},'worker',1203)).status,400);
+  const sealed={kind:'custody_sealed',base,revision,tree};
+  assert.equal((await scoped({op:'report',id,receipt,report:sealed},'worker',1203)).status,409,
+    'the exact validated tree event is required');
+  const observation={id:crypto.randomUUID(),kind:'candidate_validated',tree};
+  assert.equal((await scoped({op:'events',id,receipt,worker_id,events:[observation]},'worker',1203)).status,200);
+  assert.equal((await scoped({op:'report',id,receipt,report:{...sealed,tree:'e'.repeat(40)}},'worker',1204)).status,409);
+  const reported=await scoped({op:'report',id,receipt,report:sealed},'worker',1204);
+  assert.equal(reported.body.review.outcome,'custody-sealed');
+  assert.notEqual(reported.body.review.outcome,'passed');
+  assert.equal((await scoped({op:'claim',receipt:crypto.randomUUID(),worker_id,supports_custody:true},'worker',1205)).body.claim,null);
 });

@@ -11,6 +11,7 @@ import {applyMigrations,openPartition} from '../../agent-system/observatory/site
 import {taskOperation} from '../../agent-system/observatory/sites/task-engine.mjs';
 import {verifierOperation} from '../../agent-system/observatory/sites/verifier.mjs';
 import {readVerifierDeliveryObjects,prepareVerifierCustody,verifierCustodyBudget} from './ecc-verifier-custody.mjs';
+import {confirmVerifierCustody} from './ecc-verifier-worker.mjs';
 
 const task='task_00000000-0000-4000-8000-000000000010';
 const attempt='attempt_00000000-0000-4000-8000-000000000020';
@@ -189,6 +190,11 @@ for (const scenario of ['complete','large','large-short-lease','missing','wrong-
         claim:{...options.claim,tree:f.tree}};
       const objects=join(result.cwd,'.git','objects');
       assert.deepEqual(await readVerifierDeliveryObjects(delivery),{objectDir:objects,shallowBase:f.base});
+      const attest={claim:{...options.claim,purpose:'custody'},cwd:result.cwd,git:gitBin,custodyTree:result.tree};
+      assert.deepEqual(await confirmVerifierCustody(attest),{
+        kind:'custody_sealed',base:f.base,revision:f.revision,tree:f.tree,
+      });
+      await assert.rejects(confirmVerifierCustody({...attest,custodyTree:'a'.repeat(40)}),/tree changed/i);
       for(const [key,value] of Object.entries({tree:'a'.repeat(40),base_revision:'b'.repeat(40),
         revision:'c'.repeat(40),attempt_id:'attempt_00000000-0000-4000-8000-000000000021'})) {
         await assert.rejects(readVerifierDeliveryObjects({...delivery,claim:{...delivery.claim,[key]:value}}));

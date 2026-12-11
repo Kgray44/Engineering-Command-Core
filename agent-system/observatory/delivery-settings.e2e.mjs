@@ -42,6 +42,9 @@ test('delivery preferences default on and persist independently on the Merge pag
   assert.equal(await ci.isChecked(),true);
   assert.equal(await pr.isChecked(),true);
   assert.equal(await merge.isChecked(),true);
+  const completion=page.getByRole('switch',{name:'Check completion before opening a PR'});
+  assert.equal(await completion.isChecked(),false);
+  await completion.check();
   await merge.uncheck();
   await page.getByRole('button',{name:'Save delivery settings'}).click();
   await page.getByText('Delivery settings saved.').waitFor();
@@ -50,5 +53,6 @@ test('delivery preferences default on and persist independently on the Merge pag
   assert.equal(await ci.isChecked(),true);
   assert.equal(await pr.isChecked(),true);
   assert.equal(await merge.isChecked(),false);
+  assert.equal(await completion.isChecked(),true);
   assert.equal(version,1);
 });

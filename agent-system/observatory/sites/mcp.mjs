@@ -98,7 +98,8 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
    if(worker && (!isTaskWorkerKey(args.verifier_key) ||
       await sha256(args.verifier_key)!==await sha256(env.OBSERVATORY_VERIFIER_WORKER_KEY)))
      return result({status:403,error:'Verifier credential required'},true);
-   const response=await verifierOperation({db:env.DB,owner,namespace,repository,body:args.request,access:worker?'worker':'owner',taskValidate:validate});
+   const response=await verifierOperation({db:env.DB,owner,namespace,repository,body:args.request,access:worker?'worker':'owner',taskValidate:validate,
+     reviewDeliveryAccess:integrationAccess(env,owner,namespace)});
    if (worker && args.request.op==='report' && response.status===200 && context?.waitUntil && typeof executionEnabled==='function') {
      const scope=executionScope(application,owner,namespace);
      context.waitUntil(Promise.resolve().then(()=>executionEnabled({db:env.DB,scope})).then(enabled=>enabled?.memory &&

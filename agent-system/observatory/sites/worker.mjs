@@ -117,7 +117,7 @@ export function createWorker({ assets, validate, sourceRevision, validateEvent, 
         return json(result.body,result.status);
       }
       if (!dispatch && !readOnly && body?.op!=='cancel') return error('Independent verifier worker not configured',503);
-      const result = await verifierOperation({db:env.DB,owner,namespace,repository,body,access:'owner'});
+      const result = await verifierOperation({db:env.DB,owner,namespace,repository,body,access:'owner',reviewDeliveryAccess:integrationAccess(env,owner,namespace)});
       return json(result.body,result.status);
     }
 

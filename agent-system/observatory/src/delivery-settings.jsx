@@ -2,8 +2,10 @@ import {useEffect,useState} from 'react';
 
 const fields=[
   ['auto_ci','ci','Run CI automatically','Observe the repository’s required checks and use its permitted retry rules.'],
-  ['auto_pr','pr','Open pull requests automatically','Publish an exact reviewed candidate to its task’s repository.'],
+  ['auto_pr','pr','Open pull requests automatically','Publish an authorized exact candidate to the repository linked to the Task.'],
   ['auto_merge','merge','Merge to main automatically','Require independent review, exact-head CI, and all branch protections.'],
+  ['pre_pr_completion_check',null,'Check completion before opening a PR',
+    'Off by default. When on, new eligible Tasks get a focused completion check before publication. Unfinished work can continue within the existing retry limit. Full review and required CI still gate merging.'],
 ];
 
 export function DeliverySettings({request}) {
@@ -43,11 +45,11 @@ export function DeliverySettings({request}) {
       {fields.map(([key,capability,label,description])=>
         <div key={key}>
           <label>
-            <input type="checkbox" role="switch" checked={draft?.[key]??true}
+            <input type="checkbox" role="switch" checked={draft?.[key]??(key!=='pre_pr_completion_check')}
               onChange={event=>setDraft({...draft,[key]:event.target.checked})}/>
             {' '}{label}
           </label>
-          <p>{description} {data&&!data.capabilities?.[capability]&&'Repository authority is not configured.'}</p>
+          <p>{description} {capability&&data&&!data.capabilities?.[capability]&&'Repository authority is not configured.'}</p>
         </div>
       )}
       <button type="submit" disabled={!dirty}>Save delivery settings</button>

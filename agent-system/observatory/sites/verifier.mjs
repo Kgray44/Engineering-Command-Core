@@ -4,6 +4,7 @@ import { isRevision } from './github.mjs';
 import { operationId } from './proposal-controls.mjs';
 import { sha256 } from './task-telemetry.mjs';
 import { currentVerifierCandidate, verifierRepairEvidence } from './verifier-candidate.mjs';
+import { exactPRFirstGrant, publishedCurrentCandidate, reviewPurposeSQL } from './verifier-delivery-phase.mjs';
 import { isVerifierWorkerId, redactVerifierText, verifierTelemetryOperation } from './verifier-telemetry.mjs';
 
 export const verifierPath = '/api/verifier/v1';
@@ -66,6 +67,12 @@ function validatedAdvisories(items, declared) {
 }
 
 function validatedReport(report, snapshot) {
+  if(snapshot.purpose==='custody') {
+    if(!report||report.kind!=='custody_sealed'||report.base!==snapshot.base_revision||
+       report.revision!==snapshot.revision||!isRevision(report.tree)||
+       Object.keys(report).some(key=>!['kind','base','revision','tree'].includes(key))) return null;
+    return {tree:report.tree,outcome:'custody-sealed',criteria:[]};
+  }
   if (!report || !outcomes.includes(report.outcome) || report.base !== snapshot.base_revision ||
       report.revision !== snapshot.revision || !isRevision(report.tree) ||
       !sessionId(report.session_id) || report.session_id===snapshot.implementation_session ||
@@ -122,15 +129,16 @@ function publicReview(row, now) {
       snapshot.criteria?.map(x=>({id:x.id,status:'pending'}))??[],
     ...(Array.isArray(report?.nonblocking_findings)?{nonblocking_findings:redactFindings(report.nonblocking_findings,'summary')}:{}),
     state:row.cancelled_at!==null?'cancelled':!row.current?'superseded':row.state==='active'&&row.lease_until<=now?'externally-blocked':row.state,
-    outcome:report?.outcome??null,previous_review_id:snapshot.previous_review_id??null,diagnostic:Boolean(row.diagnostic_request_id),
+    outcome:report?.outcome??null,purpose:snapshot.purpose??'full',previous_review_id:snapshot.previous_review_id??null,diagnostic:Boolean(row.diagnostic_request_id),
     telemetry:report?.telemetry??null,authority:'independent_assessment_only',updated_at:nowISO(row.updated_at)};
 }
 
 // An independent assessment record is not Task acceptance or GitHub authority.
-export async function verifierOperation({db,owner,namespace,repository,body,access,taskValidate,now=Date.now()}) {
+export async function verifierOperation({db,owner,namespace,repository,body,access,taskValidate,reviewDeliveryAccess,now=Date.now()}) {
   const q=(sql,...args)=>db.prepare(sql).bind(...args);
   if (!repository || !['owner','worker','scheduler'].includes(access)) return fail(403,'Verifier access required');
   const args=[owner,namespace,repository];
+  const prGrant=namespace==='live'?exactPRFirstGrant(reviewDeliveryAccess,repository,now):null;
   const select=`SELECT v.*, ${sourceCurrent} AS current FROM verifier_reviews v`;
   switch (body?.op) {
     case 'events':
@@ -155,7 +163,14 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
       if(!Number.isSafeInteger(max_repairs)||max_repairs<0||max_repairs>3) return fail(400,'Repair budget from zero to three required');
       try {validateExecutionSettings('codex',model,thinking);} catch {return fail(400,'Verifier model or thinking level unavailable');}
       if(!Number.isSafeInteger(expires_at)||expires_at<=now||expires_at>now+7*86400_000) return fail(400,'Explicit future expiry within seven days required');
-      const configuration=JSON.stringify({mode:'independent',model,thinking,expires_at,max_repairs});
+      const preference=namespace==='live'?await q(`SELECT settings FROM integration_delivery_settings
+        WHERE owner_id=? AND repository=?`,owner,repository).first():null;
+      const previous=await q(`SELECT configuration FROM verifier_policies WHERE ${scope} AND task_id=?`,...args,body.task_id).first();
+      const priorSequence=previous?JSON.parse(previous.configuration).delivery_sequence??'legacy':null;
+      const delivery_sequence=priorSequence??(preference&&JSON.parse(preference.settings).pre_pr_completion_check===true?'completion_first':
+        prGrant?.task_id===body.task_id?'pr_first':null);
+      const configuration=JSON.stringify({mode:'independent',model,thinking,expires_at,max_repairs,
+        ...(delivery_sequence&&delivery_sequence!=='legacy'?{delivery_sequence}:{})});
       await q(`INSERT INTO verifier_policies (owner_id,namespace,repository,task_id,id,configuration,expires_at)
         VALUES (?,?,?,?,?,?,?) ON CONFLICT(owner_id,namespace,repository,task_id)
         DO UPDATE SET id=excluded.id,configuration=excluded.configuration,expires_at=excluded.expires_at
@@ -177,7 +192,18 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
       if(access==='scheduler'&&!policy) return fail(409,'Verifier policy expired or revoked');
       const repair=engine.feedback_origin==='verifier' && (engine.verifier_repairs??[]).findLast(item=>item.revision===attempt.revision);
       const candidateReady=typeof attempt.finished_at==='string' ? Date.parse(attempt.finished_at) : NaN;
-      const snapshot=JSON.stringify({...(policy?{policy:JSON.parse(policy.configuration)}:{}),title:task.title,objective:task.objective,criteria,acceptance:task.acceptance,
+      const configuration=policy?JSON.parse(policy.configuration):null;
+      const sequence=configuration?.delivery_sequence;
+      const staged=sequence==='completion_first'||sequence==='pr_first';
+      if(sequence==='pr_first'&&(prGrant?.task_id!==body.task_id||prGrant.spec_version!==(attempt.spec_version??engine.spec_version??1)))
+        return fail(409,'Scoped publication authorization is no longer current');
+      const stage=staged?await q(`SELECT ${publishedCurrentCandidate} AS published
+        FROM proposals p WHERE p.owner_id=? AND p.namespace=? AND p.task_id=? AND p.version=?`,
+        owner,namespace,body.task_id,taskRow.version).first():null;
+      if (staged&&!stage) return fail(409,'Task advanced during verification enrollment');
+      const purpose=stage && !stage.published?(sequence==='pr_first'?'custody':'completion'):'full';
+      const snapshot=JSON.stringify({...(policy?{policy:configuration}:{}),...(stage?{purpose}:{}),title:task.title,
+        ...(purpose==='custody'?{criteria:[]}:{objective:task.objective,criteria,acceptance:task.acceptance}),
         project_id:taskRow.project_id??null,trigger:policy?(repair?'reverification':'automatic'):'manual',
         ...(repair?{previous_review_id:repair.review_id}:{}),
         ...(Number.isFinite(candidateReady)&&candidateReady<=now?{candidate_ready_at:candidateReady}:{}),
@@ -193,8 +219,8 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
         ...args,crypto.randomUUID(),body.task_id,taskRow.version,body.attempt_id,body.revision,policy?.id??null,snapshot,now,now,
         owner,namespace,body.task_id,taskRow.version).run();
       const enrolled=await q(`${select} WHERE ${whereScope} AND task_id=? AND task_version=? AND attempt_id=? AND revision=?
-        AND policy_id IS ? AND diagnostic_request_id IS NULL AND json_extract(v.snapshot,'$.recovery_of') IS NULL`,
-        ...args,body.task_id,taskRow.version,body.attempt_id,body.revision,policy?.id??null).first();
+        AND policy_id IS ? AND diagnostic_request_id IS NULL AND ${reviewPurposeSQL('v')}=? AND json_extract(v.snapshot,'$.recovery_of') IS NULL`,
+        ...args,body.task_id,taskRow.version,body.attempt_id,body.revision,policy?.id??null,purpose).first();
       return enrolled?.current ? ok({review:publicReview(enrolled,now)}) : fail(409,'Task advanced during enrollment');
     }
     case 'cancel': {
@@ -299,11 +325,17 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
         WHERE k.owner_id=? AND k.namespace=? AND k.repository=? AND k.expires_at>?
           AND json_extract(p.engine,'$.state')='verifying'
           AND NOT EXISTS (SELECT 1 FROM verifier_reviews v WHERE v.owner_id=k.owner_id AND v.namespace=k.namespace
-            AND v.repository=k.repository AND v.task_id=k.task_id AND v.task_version=p.version AND v.policy_id=k.id)
-        ORDER BY p.created_at,p.task_id LIMIT 8`,...args,now).all();
+            AND v.repository=k.repository AND v.task_id=k.task_id AND v.task_version=p.version AND v.policy_id=k.id
+            AND ${reviewPurposeSQL('v')}=CASE
+              WHEN json_extract(k.configuration,'$.delivery_sequence')='completion_first' AND NOT ${publishedCurrentCandidate}
+              THEN 'completion'
+              WHEN json_extract(k.configuration,'$.delivery_sequence')='pr_first' AND NOT ${publishedCurrentCandidate}
+              THEN 'custody' ELSE 'full' END)
+        AND (COALESCE(json_extract(k.configuration,'$.delivery_sequence'),'legacy')<>'pr_first' OR k.task_id=?)
+        ORDER BY p.created_at,p.task_id LIMIT 8`,...args,now,prGrant?.task_id??null).all();
       for(const item of eligible) {
         const attempt=JSON.parse(item.engine).attempts.at(-1);
-        if (attempt?.candidate_revision) await verifierOperation({db,owner,namespace,repository,access:'scheduler',now,
+        if (attempt?.candidate_revision) await verifierOperation({db,owner,namespace,repository,access:'scheduler',now,reviewDeliveryAccess,
           body:{op:'enroll',task_id:item.task_id,attempt_id:attempt.id,revision:attempt.candidate_revision}});
       }
       await q(`UPDATE verifier_reviews AS v SET state='active',receipt=?,worker_id=?,assigned_at=?,
@@ -316,9 +348,10 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
         AND id=(SELECT q.id FROM verifier_reviews q JOIN proposals p ON p.owner_id=q.owner_id
           AND p.namespace=q.namespace AND p.task_id=q.task_id AND p.version=q.task_version
           WHERE q.owner_id=v.owner_id AND q.namespace=v.namespace AND q.repository=v.repository AND q.state='queued' AND q.cancelled_at IS NULL
+          AND (${reviewPurposeSQL('q')}<>'custody' OR (?=1 AND q.task_id=?))
           AND (q.policy_id IS NULL OR EXISTS (SELECT 1 FROM verifier_policies k WHERE k.owner_id=q.owner_id
             AND k.namespace=q.namespace AND k.repository=q.repository AND k.task_id=q.task_id AND k.id=q.policy_id AND k.expires_at>?))
-          ORDER BY q.updated_at,q.id LIMIT 1)`,body.receipt,body.worker_id??null,now,now+leaseMs,now+leaseMs,now,...args,now,body.receipt,now).run();
+          ORDER BY q.updated_at,q.id LIMIT 1)`,body.receipt,body.worker_id??null,now,now+leaseMs,now+leaseMs,now,...args,now,body.receipt,body.supports_custody===true&&body.worker_id?1:0,prGrant?.task_id??null,now).run();
       return claimBody(await byReceipt());
     }
     case 'report': {
@@ -339,8 +372,12 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
       await q(`UPDATE verifier_reviews AS v SET state=?,report=?,report_digest=?,updated_at=?,completed_at=? WHERE ${whereScope}
         AND id=? AND receipt=? AND state='active' AND lease_until>? AND ${sourceCurrent}
         AND NOT EXISTS (SELECT 1 FROM verifier_run_events e WHERE e.owner_id=v.owner_id AND e.namespace=v.namespace
-          AND e.repository=v.repository AND e.review_id=v.id AND e.kind='candidate_validated' AND json_extract(e.payload,'$.tree')<>?)`,
-        report.outcome,payload,digest,now,now,...args,body.id,body.receipt,now,report.tree).run();
+          AND e.repository=v.repository AND e.review_id=v.id AND e.kind='candidate_validated' AND json_extract(e.payload,'$.tree')<>?)
+        AND (? <> 'custody-sealed' OR EXISTS (SELECT 1 FROM verifier_run_events e WHERE e.owner_id=v.owner_id
+          AND e.namespace=v.namespace AND e.repository=v.repository AND e.review_id=v.id
+          AND e.kind='candidate_validated' AND json_extract(e.payload,'$.tree')=?))`,
+        report.outcome==='custody-sealed'?'passed':report.outcome,payload,digest,now,now,...args,body.id,body.receipt,now,
+        report.tree,report.outcome,report.tree).run();
       const saved=await read();
       return saved?.report_digest===digest&&saved.current ? ok({review:publicReview(saved,now)}) :
         fail(409,'Task, candidate tree, or verifier claim changed');

@@ -73,6 +73,7 @@ export function projectVerifierReview(row, now, events = [], detail = false) {
     spec_version:snapshot.spec_version,base_revision:snapshot.base_revision,branch:snapshot.branch ?? null,
     tree:report?.tree ?? events.findLast(item=>item.kind==='candidate_validated')?.payload?.tree ?? null,authority:'independent_assessment_only',report_digest:detail ? row.report_digest : undefined,
     state:row.display_state,current:Boolean(row.current),outcome:report?.outcome ?? null,trigger:row.trigger,
+    purpose:snapshot.purpose??'full',
     diagnostic:Boolean(row.diagnostic_request_id),can_cancel:row.display_state==='queued'&&Boolean(row.current),
     can_reverify:Boolean(row.can_reverify),
     policy_mode:row.policy_id ? 'independent' : 'manual',

@@ -2,6 +2,7 @@ import { taskOperation } from './task-engine.mjs';
 import { reserveSamePullAdvance, settleSamePullAdvance } from './same-pull-ledger.mjs';
 import { resolveReviewedTaskRepair } from './same-pull-verifier.mjs';
 import { deliveryPolicy, nextDeliveryAction } from './delivery-policy.mjs';
+import { exactPRFirstGrant, reviewPurposeSQL } from './verifier-delivery-phase.mjs';
 import { isRevision, REPO } from './github.mjs';
 import { operationId } from './proposal-controls.mjs';
 import { sha256 } from './task-telemetry.mjs';
@@ -130,19 +131,39 @@ function eligibleDeliveryCandidate(row,repository,grant) {
     branch:attempt.branch,accepted_at:null,authorization:'scoped_independent_verifier'};
 }
 
-async function deliveryReview(query,args,row,task) {
+async function taskDeliverySequence(query,args,task) {
+  if (task?.authorization!=='scoped_independent_verifier') return null;
+  return await query(`SELECT id, expires_at, json_extract(configuration,'$.delivery_sequence') AS sequence
+    FROM verifier_policies WHERE owner_id=? AND namespace=? AND repository=? AND task_id=?
+    AND json_extract(configuration,'$.delivery_sequence') IN ('completion_first','pr_first')`,...args,task.id).first()??null;
+}
+
+const isStaged = sequence => sequence==='completion_first'||sequence==='pr_first';
+const prePublicationPurpose = sequence => sequence==='pr_first'?'custody':'completion';
+function activeSequence(policy, access, task, repository, now) {
+  return policy?.expires_at>now&&(policy.sequence!=='pr_first'||
+    exactPRFirstGrant(access,repository,now)?.task_id===task.id);
+}
+
+async function deliveryReview(query,args,row,task,{purpose='full',policyId=null}={}) {
   const engine=JSON.parse(row.engine), attempt=engine.attempts.at(-1);
   const exact=task.authorization==='scoped_independent_verifier';
-  const proof=await query(`SELECT report,snapshot FROM verifier_reviews
+  const proof=await query(`SELECT report,snapshot FROM verifier_reviews v
     WHERE owner_id=? AND namespace=? AND repository=? AND task_id=? AND attempt_id=? AND revision=?
-    AND state='passed' AND diagnostic_request_id IS NULL AND task_version >= ? AND task_version <= ?
-    ORDER BY updated_at DESC LIMIT 1`,...args,task.id,task.attempt_id,task.head_sha,row.version-(exact?0:1),row.version).first();
+    AND state='passed' AND diagnostic_request_id IS NULL AND cancelled_at IS NULL
+    AND ${reviewPurposeSQL('v')}=? AND (? IS NULL OR v.policy_id=?)
+    AND task_version >= ? AND task_version <= ?
+    ORDER BY updated_at DESC LIMIT 1`,...args,task.id,task.attempt_id,task.head_sha,
+    purpose,policyId,policyId,row.version-(exact?0:1),row.version).first();
   if (!proof) return null;
   const report=JSON.parse(proof.report), snapshot=JSON.parse(proof.snapshot);
-  return report.outcome==='passed'&&isRevision(report.tree)&&snapshot.base_revision===task.parent_sha&&
-    snapshot.spec_version===(attempt.spec_version??engine.spec_version??1)&&snapshot.revision===task.head_sha&&
-    snapshot.implementation_session===attempt.session_id&&codexSessionId(report.session_id)&&report.session_id!==attempt.session_id
-    ? {revision:task.head_sha,tree:report.tree}:null;
+  if(!isRevision(report.tree)||snapshot.base_revision!==task.parent_sha||
+    snapshot.spec_version!==(attempt.spec_version??engine.spec_version??1)||snapshot.revision!==task.head_sha||
+    snapshot.implementation_session!==attempt.session_id) return null;
+  if(purpose==='custody') return policyId&&report.outcome==='custody-sealed'&&report.session_id===undefined?
+    {revision:task.head_sha,tree:report.tree,purpose}:null;
+  return report.outcome==='passed'&&codexSessionId(report.session_id)&&report.session_id!==attempt.session_id?
+    {revision:task.head_sha,tree:report.tree,purpose}:null;
 }
 
 function actionFor(body) {
@@ -311,11 +332,20 @@ async function tickDelivery(context) {
         body:{op:stage,id:run.id,expected_version:run.version,operation_id:body.operation_id}});
       return response.status<300?success({step:stage,run:response.body.run}):response;
     }
-    const review=(current,activeGrant)=>run?.same_pull_advance?.status==='observed' ?
-      observedRepairReview({query,scope:args,run,row:current,grant:activeGrant}) : deliveryReview(query,args,current,task);
-    const reviewed=await review(row,grant);
+    const stagedPolicy=(!run||isStaged(run.policy?.sequence))?await taskDeliverySequence(query,args,task):null;
+    if(run&&isStaged(run.policy?.sequence)&&(stagedPolicy?.id!==run.policy.verifier_policy_id||
+      stagedPolicy?.sequence!==run.policy.sequence)) continue;
+    if(stagedPolicy&&!activeSequence(stagedPolicy,access,task,repository,now)) continue;
+    const review=(current,activeGrant,purpose='full')=>run?.same_pull_advance?.status==='observed' ?
+      observedRepairReview({query,scope:args,run,row:current,grant:activeGrant}) :
+      deliveryReview(query,args,current,task,{purpose,policyId:stagedPolicy?.id??null});
+    const full=(!stagedPolicy||run?.pr_number)?await review(row,grant):null;
+    // Collect post-PR CI observations without treating a completion pass as
+    // the independent review required for a merge or a new source repair.
+    const reviewed=full??(stagedPolicy?await review(row,grant,prePublicationPurpose(stagedPolicy.sequence)):null);
     if (!reviewed) continue;
-    let action=run?nextDeliveryAction({run,settings,capabilities,review:reviewed}):
+    let action=run?nextDeliveryAction({run,settings,capabilities,review:reviewed,
+      ...(stagedPolicy?{publication:{revision:run.head_sha,tree:run.task.tree_sha}}:{})}):
       settings.auto_pr&&capabilities.pr?{op:'start',task_id:task.id,head_sha:task.head_sha}:null;
     if (run && !action && settings.auto_ci && access.ci_enabled && run.evidence?.reason==='ci_infrastructure' &&
         !run.merge_attempt && repairsUsed(run)<run.policy.repair_limit) {
@@ -327,7 +357,7 @@ async function tickDelivery(context) {
         if (job) action={op:'rerun_job',id:run.id,expected_version:run.version,job_id:job.job_id};
       }
     }
-    const canQueueCIRepair=!action && settings.auto_ci && context.taskValidate && github.repairSource &&
+    const canQueueCIRepair=!action && !!full && settings.auto_ci && context.taskValidate && github.repairSource &&
       task.authorization==='scoped_independent_verifier' && run?.state==='blocked' &&
       run.evidence?.reason==='ci_failure' && !run.same_pull_advance && !run.merge_attempt &&
       run.same_pull_lane?.ruleset_id===grant?.lane_ruleset_id && positive(grant?.lane_ruleset_id) &&
@@ -341,7 +371,14 @@ async function tickDelivery(context) {
       if(active.status!==200 || active.body.version!==policy.body.version) return false;
       const latest=await query('SELECT version,record,engine FROM proposals WHERE owner_id=? AND namespace=? AND task_id=?',
         owner,namespace,task.id).first();
-      return latest?.version===row.version&&await review(latest,activeVerifierGrant(access,repository,clock())).then(proof=>proof?.tree===reviewed.tree)&&
+      if(stagedPolicy) {
+        const currentPolicy=await taskDeliverySequence(query,args,task);
+        if(currentPolicy?.id!==stagedPolicy.id||currentPolicy.sequence!==stagedPolicy.sequence||
+          !activeSequence(currentPolicy,access,task,repository,clock()))return false;
+      }
+      const purpose=reviewed.purpose??'full';
+      if(['merge','verify_landed'].includes(action?.op)&&purpose!=='full') return false;
+      return latest?.version===row.version&&await review(latest,activeVerifierGrant(access,repository,clock()),purpose).then(proof=>proof?.tree===reviewed.tree)&&
         (task.authorization!=='scoped_independent_verifier'||Boolean(activeVerifierGrant(access,repository,clock())));
     };
     if (!await guard()) continue;
@@ -360,7 +397,8 @@ async function tickDelivery(context) {
       return response.status<300?success({step:'queue_ci_source_repair',run}):response;
     }
     const response=await integrationOperation({...context,worker:false,
-      automation:{guard,tree:reviewed.tree,task_version:row.version,authorization:task.authorization},body:{...action,operation_id:body.operation_id}});
+      automation:{guard,tree:reviewed.tree,task_version:row.version,authorization:task.authorization,
+        purpose:reviewed.purpose??'full', ...(stagedPolicy?{stagedPolicy}:{})},body:{...action,operation_id:body.operation_id}});
     return response.status<300?success({step:action.op,run:response.body.run}):response;
   }
   return success({step:null});
@@ -526,7 +564,8 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
         {same_pull_lane:{ruleset_id:laneGrant.lane_ruleset_id}} : {}),
       id: action.operation_id, version: 1, repository, target: 'main', created_at: at,
       task:automation ? {...task,tree_sha:automation.tree,delivery_task_version:automation.task_version} : task, head_sha: task?.head_sha ?? action.head_sha, pr_number: action.pr_number ?? null,
-      state: 'awaiting_pr', policy: { approval: automation ? 'verified_delivery_defaults' : 'explicit_owner_confirmation', repair_limit: action.repair_limit },
+      state: 'awaiting_pr', policy: { approval: automation ? 'verified_delivery_defaults' : 'explicit_owner_confirmation', repair_limit: action.repair_limit,
+        ...(automation?.stagedPolicy?{sequence:automation.stagedPolicy.sequence,verifier_policy_id:automation.stagedPolicy.id}:{}) },
     };
     if (run.pr_number) {
       applyEvidence(run, await github.inspect(run));
@@ -657,9 +696,16 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
     const candidate=eligibleDeliveryCandidate(latest,repository,activeVerifierGrant(access,repository,clock()));
     const activeGrant=activeVerifierGrant(access,repository,clock());
     if(current.same_pull_lane && activeGrant?.lane_ruleset_id!==current.same_pull_lane.ruleset_id)return false;
+    const staged=isStaged(current.policy.sequence)?current.policy.verifier_policy_id:null;
+    if(isStaged(current.policy.sequence)) {
+      const policy=await taskDeliverySequence(query,[owner,namespace,repository],candidate);
+      if(!staged||policy?.id!==staged||policy.sequence!==current.policy.sequence||
+        !activeSequence(policy,access,candidate,repository,clock())) return false;
+    }
+    const purpose=staged && !current.pr_number?prePublicationPurpose(current.policy.sequence):'full';
     return candidate?.attempt_id===current.task.attempt_id && candidate.authorization===current.task.authorization &&
       latest.version===current.task.delivery_task_version &&
-      await deliveryReview(query,[owner,namespace,repository],latest,candidate).then(proof=>proof?.tree===current.task.tree_sha) &&
+      await deliveryReview(query,[owner,namespace,repository],latest,candidate,{purpose,policyId:staged}).then(proof=>proof?.tree===current.task.tree_sha) &&
       activeVerifierGrant(access,repository,clock())?.task_id===current.task.id;
   };
   if (!await sameCandidate() && !['stop', 'refresh','repair_tick','ci_tick','disarm_ci_reruns','repair_claim','integration_claim'].includes(action.op)) {

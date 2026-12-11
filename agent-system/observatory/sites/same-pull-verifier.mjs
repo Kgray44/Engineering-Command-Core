@@ -23,7 +23,8 @@ export async function resolveReviewedTaskRepair({query,scope,run,row,specVersion
         latest.branch!=='codex/aads-task-'+task.id.slice(5)) return null;
     const receipt=await query(`SELECT id,report,snapshot FROM verifier_reviews
       WHERE owner_id=? AND namespace=? AND repository=? AND task_id=? AND task_version=?
-      AND attempt_id=? AND revision=? AND state='passed' AND diagnostic_request_id IS NULL
+      AND attempt_id=? AND revision=? AND state='passed' AND diagnostic_request_id IS NULL AND cancelled_at IS NULL
+      AND COALESCE(json_extract(snapshot,'$.purpose'),'full')='full'
       ORDER BY updated_at DESC LIMIT 1`,...scope,task.id,row.version,latest.id,latest.candidate_revision).first();
     if (!receipt || !session.test(receipt.id??''))return null;
     const report=JSON.parse(receipt.report), snapshot=JSON.parse(receipt.snapshot);

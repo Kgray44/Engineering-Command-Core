@@ -5,7 +5,7 @@ import { readFileSync } from 'node:fs';
 import { integrationAccess, integrationOperation } from './integration-runs.mjs';
 import { githubIntegration } from './github-integration.mjs';
 
-const all = { auto_ci:true, auto_pr:true, auto_merge:true };
+const all = { auto_ci:true, auto_pr:true, auto_merge:true, pre_pr_completion_check:false };
 const off = { ...all, auto_merge:false };
 function setup() {
   const sqlite=new DatabaseSync(':memory:');
@@ -31,6 +31,22 @@ test('whole-policy updates are optimistic and isolated by owner and repository',
   assert.deepEqual((await run({op:'delivery_policy'},{owner:'other'})).body.settings,all);
   assert.deepEqual((await run({op:'delivery_policy'},{repository:'Kgray44/treasurehuntSoT'})).body.settings,all);
 });
+test('pre-PR completion check is opt-in and safely persists alongside the three existing switches', async()=>{
+  const run=setup();
+  const saved=await run({op:'delivery_policy'});
+  assert.equal(saved.body.settings.pre_pr_completion_check,false);
+  const enabled=await run({op:'save_delivery_policy',expected_version:0,
+    settings:{...all,pre_pr_completion_check:true}});
+  assert.equal(enabled.status,200);
+  assert.equal((await run({op:'delivery_policy'})).body.settings.pre_pr_completion_check,true);
+  assert.equal((await run({op:'delivery_policy'},{repository:'Kgray44/treasurehuntSoT'})).body.settings.pre_pr_completion_check,false);
+  assert.equal((await run({op:'save_delivery_policy',expected_version:1,
+    settings:{...all,pre_pr_completion_check:'true'}})).status,400);
+  // Older clients can still update their three fields without resetting the new switch.
+  assert.equal((await run({op:'save_delivery_policy',expected_version:1,settings:{auto_ci:true,auto_pr:true,auto_merge:false}})).body.settings.pre_pr_completion_check,true);
+});
+
+
 test('the worker cannot change policy and only explicit booleans are accepted',async()=>{
   const run=setup();
   assert.equal((await run({op:'save_delivery_policy',expected_version:0,settings:off},{worker:true})).status,403);
@@ -64,13 +80,36 @@ test('automatic delivery selects only the next currently authorized step',()=>{
   assert.equal(plan({...ready,stopped:true}),null);
 });
 
-for (const mode of ['accepted Task','explicit verifier grant with UUIDv4 sessions','explicit verifier grant with native UUIDv7 sessions']) test('delivery poll versions exact candidate through protected merge: '+mode,async t=>{
+test('publication may precede review, but completion evidence and green CI can never replace final review',()=>{
+  const exact='a'.repeat(40), tree='d'.repeat(40);
+  const caps={ci:true,pr:true,merge:true};
+  const ready={id:'run',version:8,head_sha:exact,state:'awaiting_pr',
+    policy:{approval:'verified_delivery_defaults',sequence:'pr_first'}};
+  const plan=(run,review=null,publication=null)=>nextDeliveryAction({run,settings:all,capabilities:caps,review,publication});
+  const proof={revision:exact,tree};
+  assert.equal(plan(ready,null,proof)?.op,'publish');
+  assert.equal(plan(ready,null,{...proof,revision:'b'.repeat(40)}),null);
+  const gated={...ready,policy:{...ready.policy,sequence:'completion_first'}};
+  assert.equal(plan(gated,null,proof),null,'a transfer cannot substitute for a completion pass');
+  const completion={...proof,purpose:'completion'};
+  assert.equal(plan(gated,completion,proof)?.op,'publish');
+  const waiting={...gated,pr_number:7,state:'checking'};
+  assert.equal(plan(waiting,completion,proof)?.op,'refresh','watch CI while final review runs');
+  const green={...waiting,state:'merge_ready',evidence:{base_sha:'b'.repeat(40),tree_sha:tree}};
+  assert.equal(plan(green,completion,proof),null);
+  assert.equal(plan(green,{...proof,purpose:'full'},proof)?.op,'merge');
+});
+
+
+for (const mode of ['accepted Task','explicit verifier grant with UUIDv4 sessions','explicit verifier grant with native UUIDv7 sessions','completion-first grant','PR-first grant']) test('delivery poll versions exact candidate through protected merge: '+mode,async t=>{
   const verifierGranted=mode!=='accepted Task';
   const nativeSessions=mode.includes('UUIDv7');
+  const completionFirst=mode==='completion-first grant', prFirst=mode==='PR-first grant';
+  const staged=completionFirst||prFirst;
   const sqlite=new DatabaseSync(':memory:');
   t.after(()=>sqlite.close());
   for(const file of ['0000_proposals','0003_proposal_publication','0004_cached_proposal_revision','0007_proposal_controls',
-    '0011_task_engine','0015_integration_runs','0022_verifier','0023_delivery_policy','0024_verifier_operations']) {
+    '0011_task_engine','0015_integration_runs','0022_verifier','0023_delivery_policy','0024_verifier_operations','0030_verifier_recovery','0031_verifier_completion_purpose']) {
     sqlite.exec(readFileSync(new URL('./drizzle/'+file+'.sql',import.meta.url),'utf8'));
   }
   const db={prepare:sql=>({bind:(...args)=>({first:async()=>sqlite.prepare(sql).get(...args),
@@ -88,16 +127,23 @@ for (const mode of ['accepted Task','explicit verifier grant with UUIDv4 session
   }]};
   sqlite.prepare('INSERT INTO proposals(owner_id,namespace,task_id,created_at,record,version,engine) VALUES(?,?,?,?,?,?,?)')
     .run('owner','live',task,new Date(now).toISOString(),JSON.stringify(taskRecord),5,JSON.stringify(engine));
-  const addReview=(version,revision=candidate,diagnostic=null,session=independent)=>sqlite.prepare(`INSERT INTO verifier_reviews
-      (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,state,snapshot,report,updated_at,diagnostic_request_id)
-      VALUES(?,?,?,?,?,?,?,?,'passed',?,?,?,?)`)
-    .run('owner','live',repo,crypto.randomUUID(),task,version,attempt,revision,JSON.stringify({
-      base_revision:base,spec_version:1,revision,implementation_session:implementation,
-    }),JSON.stringify({tree,outcome:'passed',session_id:session}),now,diagnostic);
+  const stagedPolicy=staged?crypto.randomUUID():null;
+  if(stagedPolicy)sqlite.prepare('INSERT INTO verifier_policies (owner_id,namespace,repository,task_id,id,configuration,expires_at) VALUES(?,?,?,?,?,?,?)')
+    .run('owner','live',repo,task,stagedPolicy,JSON.stringify({delivery_sequence:completionFirst?'completion_first':'pr_first'}),now+3600_000);
+  const addReview=(version,revision=candidate,diagnostic=null,session=independent,
+    purpose=completionFirst?'completion':prFirst?'custody':'full', boundPolicy=stagedPolicy)=>sqlite.prepare(`INSERT INTO verifier_reviews
+      (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,policy_id,state,snapshot,report,updated_at,diagnostic_request_id)
+      VALUES(?,?,?,?,?,?,?,?,?,'passed',?,?,?,?)`)
+    .run('owner','live',repo,crypto.randomUUID(),task,version,attempt,revision,boundPolicy,JSON.stringify({
+      base_revision:base,spec_version:1,revision,implementation_session:implementation,purpose,
+    }),JSON.stringify(purpose==='custody'&&session===independent?
+      {tree,outcome:'custody-sealed',criteria:[]}:{tree,outcome:'passed',session_id:session}),now,diagnostic);
   const github={
     publicationSource:async source=>{assert.equal(source.tree_sha,tree);return uploaded?
       {available:true,tree_sha:tree,branch_exists:true}:{transfer_required:true};},
     openCandidatePull:async()=>{opened++;return {status:'opened',pr_number:7};},
+    initialRepairPullSource:async()=>({available:uploaded,tree_sha:tree,branch_exists:uploaded}),
+    openInitialRepairPull:async()=>{opened++;return {status:'opened',pr_number:7};},
     inspect:async()=>({state,base_sha:base,strict_base:true,queue_required:false,tree_sha:tree,
       checks:[{context:'verification',app:15368}],...(state==='merged'?{merged_sha:'d'.repeat(40)}:{})}),
     inspectLanded:async()=>({state:'passed',runs:[42]}),
@@ -116,7 +162,8 @@ for (const mode of ['accepted Task','explicit verifier grant with UUIDv4 session
   assert.equal((await tick({task_ids:['task_'+crypto.randomUUID()]})).body.step,null);
   if (verifierGranted) {
     assert.equal((await tick()).body.step,null,'independent review alone cannot authorize publication');
-    access.automatic_delivery_verifier_grant={task_id:task,repository:repo,spec_version:1,expires_at:now+3600_000};
+    access.automatic_delivery_verifier_grant={task_id:task,repository:repo,spec_version:1,expires_at:now+3600_000,
+      ...(prFirst?{lane_ruleset_id:73}:{})};
     assert.equal((await tick()).body.step,null,'preauthorizing delivery does not allow a stale Verifier report');
     addReview(5,candidate,crypto.randomUUID());
     assert.equal((await tick()).body.step,null,'an exact diagnostic pass cannot authorize delivery');
@@ -127,6 +174,10 @@ for (const mode of ['accepted Task','explicit verifier grant with UUIDv4 session
     const shared=addReview(5,candidate,null,implementation);
     assert.equal((await tick()).body.step,null,'the implementation session cannot attest its own candidate');
     sqlite.prepare('DELETE FROM verifier_reviews WHERE rowid=?').run(shared.lastInsertRowid);
+    if(staged) {
+      addReview(5,candidate,null,independent,'full',null);
+      assert.equal((await tick()).body.step,null,'an early unrelated full review cannot skip the scoped publication stage');
+    }
     addReview(5);
     assert.equal((await run({op:'delivery_tick',operation_id:crypto.randomUUID()}, {worker:true,deliveryWorker:true,
       access:{...access,automatic_delivery_verifier_grant:{...access.automatic_delivery_verifier_grant,spec_version:2}}})).body.step,null);
@@ -194,6 +245,11 @@ for (const mode of ['accepted Task','explicit verifier grant with UUIDv4 session
   assert.equal((await tick()).body.step,null);
   assert.equal(merges,0);
   assert.equal((await run({op:'save_delivery_policy',expected_version:3,settings:all})).status,200);
+  if(staged) {
+    assert.equal((await tick()).body.step,null,'a pre-publication receipt and green CI cannot merge without a fresh full review');
+    assert.equal(merges,0);
+    addReview(5,candidate,null,crypto.randomUUID(),'full');
+  }
   const landed=await tick();
   assert.equal(landed.body.step,'merge');
   assert.equal(landed.body.run.state,'merged');
