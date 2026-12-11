@@ -74,10 +74,15 @@ export function isWorkspaceOverview(question) {
   return /^(?:(?:please|(?:can|could|would) you|(?:give|show) me|provide)\s+)*(?:(?:a|an|the)\s+)?(?:(?:quick|brief|short|workspace)\s+)?(?:overview|summary)(?:\s+of\s+(?:(?:this|the|my|our)\s+)?(?:current\s+)?workspace)?[?.!]?$/i.test(question.trim());
 }
 
+export function asksAboutReadiness(question) {
+  return /\b(?:prerequisites?|what (?:are|would be) the (?:requirements|dependencies|acceptance gates))\b/i.test(question)||
+    /\b(?:what|which)\b[^?.!]{0,85}\b(?:should|must|need(?:s|ed)?|has to|required)\b[^?.!]{0,85}\bbefore\b/i.test(question);
+}
+
 export function answerDepth(question) {
   question=question.replaceAll('’',"'");
   if (/\b(?:brief(?:ly)?|in (?:one|a single) sentence|just the (?:count|number|answer)|tl;?dr|short answer|keep it (?:short|brief))\b/i.test(question)) return 'brief';
-  if (/\b(?:what(?:'s| is| comes) next|next steps?|what should (?:i|we) (?:do|tackle|work on) next|what (?:do|should) (?:i|we) (?:do|tackle) next|what next)\b/i.test(question)) return 'planning';
+  if (asksAboutReadiness(question)||/\b(?:what(?:'s| is| comes) next|next steps?|what should (?:i|we) (?:do|tackle|work on) next|what (?:do|should) (?:i|we) (?:do|tackle) next|what next)\b/i.test(question)) return 'planning';
   if (/\b(?:all (?:the )?details|(?:full|complete) (?:details|breakdown|plan|context)|deep dive|in[- ]depth|walk me through|detailed|in (?:more )?detail|more details|tell me more|elaborate|expand on|everything (?:about|on))\b/i.test(question)||/\bwhat does\b[^?!]{0,90}\b(?:phase|project|program)\b[^?!]{0,90}\b(?:involve|cover|include)\b/i.test(question)) return 'detailed';
   return 'brief';
 }
@@ -86,7 +91,7 @@ export function wantsPlanningDocuments(question,depth,context={}) {
   if (/\b(?:docs?|documents?|documentation|roadmaps?|phase plans?|project plans?)\b/i.test(question)) return true;
   if(/\b(?:failure|failed|error|problem|blocker)\b/i.test(question)&&
     !/\b(?:phase|roadmap|planning|plan)\b/i.test(question)) return false;
-  if(/\bphase[\s_-]+(?:\d{1,3}|zero|one|two|three|four|five|six|seven|eight|nine|ten)\b/i.test(question)&&/\b(?:gates?|ready|requirements?|scope)\b/i.test(question)) return true;
+  if(/\bphases?\b/i.test(question)&&(asksAboutReadiness(question)||/\b(?:gates?|ready|requirements?|scope)\b/i.test(question))) return true;
   return depth!=='brief'&&(/\b(?:projects?|phases?|programs?|milestones?|planning|deliverables?)\b/i.test(question)||
     Boolean(context.projectId)||depth==='planning'&&/\bnext\s+(?:for|in|on)\s+\S/i.test(question)||depth==='detailed'&&!context.taskId);
 }

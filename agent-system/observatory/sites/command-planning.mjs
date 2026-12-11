@@ -135,8 +135,11 @@ async function selectDocuments(reader,question,priorPlanningQuestion,labels,comm
       break;
     }
   }
-  const query=[question,context].filter(Boolean).join(' ').slice(0,2400);
-  const phase=phaseNumber(query);
+  const requestedPhase=phaseNumber(question);
+  const inheritedPhase=!requestedPhase&&context&&priorPlanningQuestion?phaseNumber(priorPlanningQuestion):null;
+  const phase=requestedPhase??inheritedPhase??phaseNumber(context);
+  const query=[question,context!==priorPlanningQuestion&&inheritedPhase?priorPlanningQuestion:null,context]
+    .filter(Boolean).join(' ').slice(0,2400);
   const entries=(await Promise.all(folders.map(async folder=>{
     const {data}=await reader.get('/git/trees/'+folder.sha+'?recursive=1',384*1024).catch(()=>({data:null}));
     return data?.sha===folder.sha&&!data.truncated&&Array.isArray(data.tree)?data.tree

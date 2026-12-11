@@ -563,16 +563,20 @@ test('Ask on a Project uses the governing PDF’s exact phase instead of adjacen
     if(path==='/git/blobs/'+sha)return blob(sha,pdf);
     return new Response(null,{status:404});
   };
+  const opening='Can you give me all the details on phase 4?';
+  const depths=[];
   const provider=createMockProvider(({input})=>{
+    depths.push(input.responseDepth);
     const governing=input.evidence.find(({type})=>type==='planning-document');
-    assert.equal(input.responseDepth,'detailed');
+    assert.equal(input.responseDepth,input.question===opening?'detailed':input.question==='Is this phase ready?'?'brief':'planning');
     assert.equal(governing.record.phase,'4');
     assert.equal(governing.record.page,2);
     assert.match(governing.record.excerpt,/Phase 4 Work stream Four Adds the dormant maintenance controls/);
     assert.doesNotMatch(governing.record.excerpt,/Future work|Prior work|See the governing roadmap/);
     assert.ok(input.evidence.some(item=>item.type==='project'));
     return {output:{data:{title:'Phase 4 work stream',answer:'Phase 4 adds the maintenance work stream.',
-      sections:[{heading:'Planned scope',body:'The governing plan lists the maintenance controls.',points:[]}],
+      sections:[{heading:'Planned scope',body:'The governing plan lists the maintenance controls.',
+        points:['Record the authorization. '+('The owner review includes evidence for the next control '.repeat(10)).slice(0,274)]}],
       keyPoints:[],metricIds:[],nextStep:'',limitation:''},refs:[governing.id]}};
   });
   const stage=await startStage(part,{applicationId,applicationRepository:repository,githubToken:'synthetic-planning-read',
@@ -582,7 +586,7 @@ test('Ask on a Project uses the governing PDF’s exact phase instead of adjacen
   assert.equal((await stage.run('/api/intelligence',{op:'update_settings',revision:0,settings:{...DEFAULT_SETTINGS,
     enabled:true,consent:true,enabledGroups:{command:true},enabledCapabilities:{'INT-08':true}}})).status,200);
   const result=(await stage.run('/api/intelligence',{op:'analyze',capability:'INT-08',operationId:crypto.randomUUID(),
-    subject:{projectId,question:'Can you give me all the details on phase 4?'}})).body;
+    subject:{projectId,question:opening}})).body;
   assert.equal(result.state,'READY',JSON.stringify(result));
   const [cited]=result.sources;
   const metadata=result.presentation.sources.find(source=>source.id===cited.id);
@@ -591,6 +595,16 @@ test('Ask on a Project uses the governing PDF’s exact phase instead of adjacen
     'https://github.com/'+repository+'/blob/'+commit+'/'+prefix+'/'+file+'#page=2');
   assert.ok(!reads.includes('/git/blobs/'+pilot));
   assert.equal(reads.filter(route=>route==='/git/blobs/'+sha).length,1,'reuse exact parsed text during source revalidation');
+  for(const question of ['What should happen before we start Phase 4?','What are the prerequisites?','What are the prerequisites for this phase?','Is this phase ready?']){
+    const follow=(await stage.run('/api/intelligence',{op:'analyze',capability:'INT-08',operationId:crypto.randomUUID(),
+      subject:{projectId,question,history:[{question:opening,reply:'Phase 4 is outlined in the governing PDF.'}]}})).body;
+    assert.equal(follow.state,'READY',JSON.stringify(follow));
+    assert.equal(follow.sources[0].canonicalId,prefix+'/'+file);
+    if(question==='Is this phase ready?') assert.equal(follow.presentation.reply.sections,undefined);
+    else assert.deepEqual(follow.presentation.reply.sections[0].points,['Record the authorization.']);
+  }
+  assert.deepEqual(depths,['detailed','planning','planning','planning','brief']);
+  assert.equal(answerDepth('What happened before Phase 4?'),'brief');
 });
 
 test('a planning follow-up fits the model envelope and retains its highest-priority sources',async t=>{
