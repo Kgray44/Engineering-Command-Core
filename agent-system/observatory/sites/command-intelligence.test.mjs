@@ -8,6 +8,7 @@ import { briefingWindow, groupAttention, summarizeEvents, projectRecommendations
 import { registerCommandIntelligence, validateCommandRequest } from './command-intelligence.mjs';
 import { validateMergedRange } from './command-changes.mjs';
 import { createCommandCore } from './command-core.mjs';
+import { commandReads } from './command-projections.mjs';
 import { applyMigrations, openPartition } from './sqlite-runtime.mjs';
 import { prepareCommand } from './command-intelligence.mjs';
 import { createChangeReader } from './command-changes.mjs';
@@ -215,6 +216,44 @@ test('Ask ignores refreshed heartbeats but rejects changed worker state', async 
   changed=true;
   const updated=(await ask('Which workers currently have a recent heartbeat?')).body;
   assert.equal(updated.state,'STALE');
+});
+
+test('workspace activity reads task execution, active Verifier runs, PR publication and live GitHub CI',async t=>{
+  const part=openPartition(':memory:');
+  t.after(()=>part.sqlite.close());
+  applyMigrations(part.sqlite);
+  const owner='activity-fixture',repository='synthetic/observatory',namespace='live',now=Date.now();
+  const scope=bindIntelligenceScope({applicationId:'aetherwake',repository,owner,namespace});
+  const task='task_'+crypto.randomUUID(),revision='a'.repeat(40),runId=crypto.randomUUID(),at=new Date(now).toISOString();
+  const proposal=part.sqlite.prepare('INSERT INTO proposals (owner_id,namespace,task_id,created_at,record,engine) VALUES (?,?,?,?,?,?)');
+  const taskRecord=JSON.stringify({title:'Fixture build',objective:'Build the current candidate',repository,state:'running'});
+  const engine=lease_until=>JSON.stringify({state:'running',attempts:[{id:'attempt-active',state:'running',lease_until}],
+    event:{operation_id:crypto.randomUUID(),at,kind:'started',state:'running'}});
+  proposal.run(owner,namespace,task,at,taskRecord,engine(now+60_000));
+  proposal.run(owner,namespace,'task_'+crypto.randomUUID(),at,taskRecord,
+    engine(now-1000));
+  part.sqlite.prepare(`INSERT INTO verifier_reviews
+    (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,state,snapshot,updated_at,requested_at,lease_until)
+    VALUES (?,?,?,?,?,1,?,?,'active',?,?,?,?)`)
+    .run(owner,namespace,repository,runId,task,'attempt-active',revision,JSON.stringify({title:'Fixture verification',criteria:[]}),now,now,now+60_000);
+  const delivery=part.sqlite.prepare(`INSERT INTO integration_runs
+    (owner_id,namespace,id,task_id,head_sha,state,version,updated_at,record,event) VALUES (?,?,?,?,?,'awaiting_pr',1,?,?,?)`);
+  const integration=()=>crypto.randomUUID();
+  const activity=(status,time)=>JSON.stringify({repository,state:'awaiting_pr',publication:{status,at:new Date(time).toISOString()}});
+  delivery.run(owner,namespace,integration(),task,revision,at,activity('reserved',now-500),JSON.stringify({operation_id:crypto.randomUUID()}));
+  delivery.run(owner,namespace,integration(),task,revision,at,activity('reserved',now-120000),JSON.stringify({operation_id:crypto.randomUUID()}));
+  part.sqlite.prepare("INSERT INTO github_snapshot (id,auth_mode,retry_at,lease_until,snapshot) VALUES (1,'anonymous',?,0,?)")
+    .run(now+60_000,JSON.stringify({repository,checked_at:at,api:{authentication:'anonymous'},
+      ci:{status:'available',observed_at:at,items:[{id:41,revision,status:'in_progress',workflow:'Active CI'},
+        {id:42,revision,status:'queued',workflow:'Waiting CI'}]}}));
+  const reader=commandReads({db:part.DB,scope,now});
+  const active=await reader.read('running-work');
+  assert.deepEqual([active.summary.tasks,active.summary.expired_task_executions,active.summary.verifier_runs,
+    active.summary.delivery_operations,active.summary.github_ci,active.summary.github_ci_queued],[1,1,1,1,1,1]);
+  assert.equal(active.tasks[0].id,task);
+  assert.equal(active.verifierRuns[0].id,runId);
+  assert.deepEqual(active.delivery[0].steps,['Opening a pull request']);
+  assert.equal(active.ci[0].id,41);
 });
 
 test('latest pull request answers survive unrelated GitHub refreshes and revalidate actual PR changes', async t=>{
@@ -556,6 +595,91 @@ test('Ask plans retrieval before reading and answering with exact VoyageWright e
   assert.equal(answerDepth('How many tasks are blocked?'),'brief');
   assert.equal(answerDepth('Tell me more.'),'detailed');
   assert.equal(planningDocumentHref('Development_Docs/Projects/../other.md',location),null);
+});
+
+test('Ask cites an exact linked draft design and folds repeated task destinations',async t=>{
+  const part=openPartition(':memory:');
+  t.after(()=>part.sqlite.close());
+  applyMigrations(part.sqlite);
+  const repository='Kgray44/treasurehuntSoT',applicationId='voyagewright';
+  part.sqlite.prepare('INSERT INTO application_partition VALUES (1,?,?,?)').run(applicationId,repository,'engineering');
+  const main='a'.repeat(40),head='b'.repeat(40),folder='c'.repeat(40),blob='d'.repeat(40);
+  const directory='Development_Docs/Projects/Project_Watchglass';
+  const filename='Phase_2_Design_Record.md',path=directory+'/'+filename;
+  const bytes=Buffer.from('# Watchglass Phase 2 — Open the Glass\n\n## Exit criteria\n\nRecord independently reviewed camera and window capture evidence.\n');
+  const statusBytes=Buffer.from('# Phase 2 Preparation Status\n\nThe preparation checklist tracks open questions and does not define the capture design.\n');
+  const statusBlob='6'.repeat(40);
+  let headRepository=repository;
+  let liveHead=head;
+  const reads=[];
+  const fetcher=async(url)=>{
+    const value=new URL(url),endpoint=value.pathname.replace('/repos/'+repository,'');
+    reads.push([endpoint,value.searchParams.get('ref')]);
+    if(endpoint==='/git/ref/heads/main') return Response.json({ref:'refs/heads/main',object:{type:'commit',sha:main}});
+    if(endpoint==='/contents/Development_Docs/Projects') return Response.json([{type:'dir',name:'Project_Watchglass',path:directory,sha:folder}]);
+    if(['/contents/Development_Docs/Programs','/contents/Development_Docs/Governing'].includes(endpoint)) return Response.json([]);
+    if(endpoint==='/git/trees/'+folder) return Response.json({sha:folder,truncated:false,tree:[
+      {type:'blob',mode:'100644',path:'Phase_2_Preparation_Status.md',sha:statusBlob,size:statusBytes.length},
+    ]});
+    if(endpoint==='/git/blobs/'+statusBlob) return Response.json({sha:statusBlob,size:statusBytes.length,
+      encoding:'base64',content:statusBytes.toString('base64')});
+    if(endpoint==='/pulls/42') return Response.json({number:42,state:'open',draft:true,merged:false,
+      head:{sha:liveHead,repo:{full_name:headRepository}},base:{repo:{full_name:repository}}});
+    if(endpoint==='/contents/'+directory&&value.searchParams.get('ref')===head) return Response.json([
+      {type:'file',name:filename,path,sha:blob,size:bytes.length},
+      {type:'file',name:'Phase_1_Design_Record.md',path:directory+'/Phase_1_Design_Record.md',sha:'e'.repeat(40),size:40},
+    ]);
+    if(endpoint==='/git/blobs/'+blob) return Response.json({sha:blob,size:bytes.length,encoding:'base64',content:bytes.toString('base64')});
+    return new Response(null,{status:404});
+  };
+  const operations=['planning-docs','project','task-search'].map(view=>({
+    view,scope:'context',project:'Watchglass',target:'',phase:2,query:'Open the Glass design',
+  }));
+  let answerInput;
+  const provider=createMockProvider(({schemaName,input})=>{
+    if(schemaName==='INT_08_plan') return {output:{data:{depth:'detailed',cards:false,clarification:'none',
+      clarificationOptions:[],reads:operations},refs:[]}};
+    answerInput=input;
+    return {output:{data:{title:'Phase 2',answer:'The project tracks the capture qualification.',keyPoints:[],
+      sections:[],metricIds:[],nextStep:'',limitation:''},refs:input.evidence.filter(({type})=>type==='task').map(({id})=>id)}};
+  });
+  const stage=await startStage(part,{applicationId,applicationRepository:repository,githubToken:'fixture-read',fetcher,intelligenceProvider:provider});
+  t.after(()=>stage.close());
+  assert.equal((await stage.run('/api/projects',{op:'create',id:projectId,fields:{name:'Watchglass',objective:'Capture qualification'}})).status,201);
+  const registration=await stage.run('/api/projects',{op:'register_task',id:projectId,operation_id:crypto.randomUUID(),
+    fields:{title:'Watchglass Phase 2 qualification',objective:'Verify capture and evidence',primary:'backend',
+      profile_id:'backend',criteria:['Review the evidence.'],requirements:[
+        {kind:'pull_request',uri:'https://github.com/'+repository+'/pull/42',revision:head},
+        {kind:'pull_request',uri:'https://github.com/elsewhere/other/pull/99',revision:head},
+      ]}});
+  assert.equal(registration.status,201,JSON.stringify(registration.body));
+  const task=registration.body.task.id;
+  const api='/api/intelligence';
+  assert.equal((await stage.run(api,{op:'update_settings',revision:0,settings:{...DEFAULT_SETTINGS,
+    enabled:true,consent:true,enabledGroups:{command:true},enabledCapabilities:{'INT-08':true}}})).status,200);
+  const ask=question=>stage.run(api,{op:'analyze',capability:'INT-08',subject:{question,projectId},operationId:crypto.randomUUID()});
+  const result=(await ask('Where did the Open the Glass design end up?')).body;
+  assert.equal(result.state,'READY',JSON.stringify(result));
+  assert.equal(answerInput.evidence.filter(source=>source.record.id===task).length,2,'both task evidence packets reach the answer model');
+  assert.equal(result.sources.filter(source=>source.canonicalId===task).length,1);
+  const cited=result.sources.find(source=>source.canonicalId===path);
+  assert.ok(cited);
+  const metadata=result.presentation.sources.find(source=>source.id===cited.id);
+  assert.match(metadata.title,/^Draft PR #42/);
+  assert.ok(planningDocumentHref(path,metadata.document).includes('/blob/'+head+'/'+path));
+  assert.equal(reads.filter(([endpoint])=>endpoint==='/pulls/42').length,2);
+  assert.ok(!reads.some(([endpoint])=>endpoint==='/pulls/99'));
+  assert.equal(reads.filter(([endpoint])=>endpoint==='/git/blobs/'+blob).length,1);
+  liveHead='f'.repeat(40);
+  const moved=(await ask('Can you locate the design for that capture phase?')).body;
+  assert.equal(moved.state,'READY');
+  assert.ok(!moved.sources.some(source=>source.canonicalId===path));
+  liveHead=head;
+  headRepository='elsewhere/other';
+  const fork=(await ask('Show the approved sources for the camera milestone.')).body;
+  assert.equal(fork.state,'READY');
+  assert.ok(!fork.sources.some(source=>source.canonicalId===path));
+  assert.equal(reads.filter(([endpoint])=>endpoint==='/git/blobs/'+blob).length,1,'stale and forked heads must not be read');
 });
 
 test('Ask restricts planner targets to the scoped reads and decides when to show number cards',async t=>{
