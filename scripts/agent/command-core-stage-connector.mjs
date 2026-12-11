@@ -17,10 +17,15 @@ export function openCommandCoreStageConnector({ endpoint, application, workerKey
       signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
     });
     if (!response.ok) throw Object.assign(Error('Staged Command Core connection rejected'), { status: response.status });
-    const reply = await response.json();
-    if (reply.jsonrpc !== '2.0' || reply.id !== id || !reply.result || reply.error) {
-      throw Error('Invalid staged Command Core reply');
+    let reply;
+    try {reply=await response.json();} catch(error) {
+      if(!(error instanceof SyntaxError))throw error;
+      throw Object.assign(Error('Invalid staged Command Core reply JSON'),{code:'ecc_invalid_rpc_envelope'});
     }
+    if(reply?.jsonrpc!=='2.0'||reply.id!==id)
+      throw Object.assign(Error('Invalid staged Command Core reply envelope'),{code:'ecc_invalid_rpc_envelope'});
+    if(reply.error)throw Object.assign(Error('Staged Command Core RPC was rejected'),{code:'ecc_rpc_denied'});
+    if(!reply.result)throw Object.assign(Error('Staged Command Core result was missing'),{code:'ecc_invalid_rpc_envelope'});
     return reply.result;
   }
   return {
