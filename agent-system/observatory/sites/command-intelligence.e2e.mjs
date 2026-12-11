@@ -38,10 +38,10 @@ test('Command Center navigation and owner Memory controls work through a real de
     const followUp=input.question==='Which one should I open first?';
     if(followUp) {
       assert.equal(input.history.at(-1).question,'Show projects');
-      assert.match(input.history.at(-1).reply,/Synthetic delivery/);
+      assert.equal(input.history.at(-1).reply,'Synthetic delivery is in the current application.');
     }
-    return {output:{data:{title:followUp?'Start with Synthetic delivery':'Project found',
-      answer:followUp?'Open Synthetic delivery first to see its tracked dependencies.':'Synthetic delivery is in the current application.',
+    return {output:{data:{title:followUp?'Start with Synthetic delivery':'Project found ['+sources[0]+']',
+      answer:followUp?'Open Synthetic delivery first to see its tracked dependencies.':'Synthetic delivery is in the current application ['+sources[0]+'].',
       keyPoints:[],metricIds:[],nextStep:'Open the scoped Project record.',limitation:''},refs:[sources[0]]}};
   });
   const older='a'.repeat(40),tip='b'.repeat(40);
@@ -271,6 +271,7 @@ test('Command Center navigation and owner Memory controls work through a real de
   await capture('ask-ecc-thinking');
   const firstReply=dialog.getByRole('article',{name:'Synthetic answer',exact:true}).first();
   await firstReply.getByRole('heading',{name:'Project found',exact:true}).waitFor();
+  await firstReply.getByText('Synthetic delivery is in the current application.',{exact:true}).waitFor();
   await firstReply.getByText('Sources (1)',{exact:true}).click();
   assert.ok(await firstReply.getByRole('link',{name:'Synthetic delivery',exact:true}).isVisible());
   await page.getByLabel('Engineering question').fill('Which one should I open first?');

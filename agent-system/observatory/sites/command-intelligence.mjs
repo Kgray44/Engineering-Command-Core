@@ -5,7 +5,7 @@ import { commandReads } from './command-projections.mjs';
 import { briefingWindow } from './command-facts.mjs';
 import { compileSchema } from './intelligence/schema.mjs';
 import { redactText } from './intelligence/security.mjs';
-import { acceptChat, chatHistory, chatMetrics, chatOutput, chatPrompt, presentChat, pullChatHeading, safeChatHistory, selectChatReads } from './ask-chat.mjs';
+import { acceptChat, chatHistory, chatMetrics, chatOutput, chatPrompt, presentChat, pullChatHeading, safeChatHistory, selectChatReads, summarizeRecentPulls } from './ask-chat.mjs';
 import { sha256 } from './task-telemetry.mjs';
 
 export const commandPath='/api/command-intelligence/v1';
@@ -119,8 +119,10 @@ export async function prepareCommand({kind,reads,subject}) {
   const missing=packets.filter(packet=>!packet.sources.length).map(packet=>packet.kind);
   if (!sources.length) return null;
   const recentPulls=packets.some(packet=>packet.kind==='recent-pulls'&&packet.sources.length>0);
-  return {input:{ ...(chat?{...conversation,metrics:chatMetrics(evidence)}:{}), evidence, missing },
-    ...(recentPulls?{heading:pullChatHeading(conversation.question)}:{}),
+  const pullSummary=recentPulls?summarizeRecentPulls(conversation.question,evidence):null;
+  return {input:{ ...(chat?{...conversation,metrics:chatMetrics(evidence)}:{}), evidence, missing,
+      ...(pullSummary?{pullRequestCounts:pullSummary.counts}:{}) },
+    ...(recentPulls?{heading:pullChatHeading(conversation.question),pullSummary}:{}),
     coverage:missing.length?'Partial application coverage. Missing '+missing.join(', ')+'.'
       :recentPulls?'Up to five pull requests from the scoped GitHub list. Changes are represented by PR titles. Requested checks cover only linked runs in the snapshot.'
       :'Scoped application records. Coverage and limits are in the observations.',
@@ -130,10 +132,10 @@ export async function prepareCommand({kind,reads,subject}) {
 export function registerCommandIntelligence(registry,{readOptions=()=>({})}={}) {
   for(const [id,[label,tier,kind,subjectSchema,prompt]] of Object.entries(definitions)) {
     const chat=id==='INT-08';
-    registry.register({id,label,tier,group:'command',promptVersion:chat?4:1,schemaVersion:chat?3:1,subjectSchema,
+    registry.register({id,label,tier,group:'command',promptVersion:chat?5:1,schemaVersion:chat?3:1,subjectSchema,
       prompt:factsPrompt+' '+prompt,outputSchema:chat?chatOutput:id==='INT-17'?changelog:advice,
       acceptOutput(value,prepared,refs) {return Array.isArray(refs)&&refs.length>0&&(!chat||acceptChat(value,prepared,refs));},
-      ...(chat?{present:presentChat}:{}),
+      ...(chat?{present:presentChat,referenceIds:(_value,prepared)=>prepared.pullSummary?.refs??[]}:{}),
       async prepare(context) {
         const {db,scope,subject,signal}=context;
         if (kind==='ask'&&!subject.question.trim()) return null;

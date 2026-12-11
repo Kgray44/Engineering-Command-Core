@@ -1,3 +1,4 @@
+import { summarizeRecentPulls } from './ask-chat.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { briefingWindow, groupAttention, summarizeEvents, projectRecommendations, selectAskOperations } from './command-facts.mjs';
@@ -240,9 +241,15 @@ test('latest pull request answers survive unrelated GitHub refreshes and revalid
       checks?[['pull',48],['ci-run',31],['pull',47]]:[['pull',48],['pull',47]]);
     part.sqlite.prepare('UPDATE github_snapshot SET snapshot=? WHERE id=1')
       .run(snapshot(generated,amended?'closed':'open','completed'));
+    const mergeStatus=input.question==='Which of those are already merged?';
+    if(mergeStatus) assert.equal(input.history.at(-1).reply,
+      'PR #48 restores receipt checks. PR #47 simplifies release review.');
+    if(checks||input.question.startsWith('Why')) assert.equal(input.pullRequestCounts,undefined);
+    else assert.deepEqual(input.pullRequestCounts,{reviewed:2,merged:1,open:1});
     return {output:{data:{title:'Latest pull requests span landing verification, Puzzle Workshop, and out',
-      answer:input.question==='Which of those are already merged?'?'PR #47 has merged.':'PR #48 restores receipt checks. PR #47 simplifies release review.',
-      keyPoints:[],metricIds:[],nextStep:'',limitation:'Change summaries come from the PR listings.'},refs:sources}};
+      answer:mergeStatus?'1 pull request has merged: PR #47 [s2].':'PR #48 restores receipt checks [s1]. PR #47 simplifies release review. [s1–s2]',
+      keyPoints:['The [release] filter still works [s1, s2].','Sources: [s1]'],metricIds:[],
+      nextStep:'Open PR #47 ([unrelated]) [s2](#unused).',limitation:'Change summaries come from the PR listings (s1; s2).'},refs:mergeStatus?[sources.at(-1)]:sources}};
   });
   const stage=await startStage(part,{intelligenceProvider:provider});
   t.after(()=>stage.close());
@@ -251,24 +258,45 @@ test('latest pull request answers survive unrelated GitHub refreshes and revalid
     enabled:true,consent:true,enabledGroups:{command:true},enabledCapabilities:{'INT-08':true}}})).status,200);
   const question='What changed in the latest pull requests?';
   assert.deepEqual(selectAskOperations(question),[{kind:'recent-pulls',withChecks:false}]);
+  const evidence=[{id:'s1',type:'pull',record:{state:'merged'}}];
+  for(const explanation of ['Why were these PRs merged?','Show why these PRs changed',
+    'Show the performance of the latest PRs','Show the files these PRs modified']) {
+    assert.equal(summarizeRecentPulls(explanation,evidence),null);
+  }
   const ask=()=>stage.run(path,{op:'analyze',capability:'INT-08',subject:{question},operationId:crypto.randomUUID()});
   const result=(await ask()).body;
   assert.equal(result.state,'READY',JSON.stringify(result));
   assert.deepEqual(result.sources.map(({type,canonicalId})=>[type,canonicalId]),[['pull','48'],['pull','47']]);
   assert.equal(result.presentation.heading,'Recent pull requests');
+  assert.deepEqual(result.presentation.metrics.map(({label,value})=>[label,value]),
+    [['Recent PRs',2],['Merged',1],['Open or draft',1]]);
+  assert.deepEqual(result.presentation.reply,{
+    answer:'PR #48 restores receipt checks. PR #47 simplifies release review.',
+    keyPoints:['The [release] filter still works.'],
+    nextStep:'Open PR #47 ([unrelated]).',
+    limitation:'Change summaries come from the PR listings.',
+  });
   const followUp=(await stage.run(path,{op:'analyze',capability:'INT-08',operationId:crypto.randomUUID(),
     subject:{question:'Which of those are already merged?',history:[{question,reply:result.value.answer}]}})).body;
   assert.equal(followUp.state,'READY',JSON.stringify(followUp));
   assert.equal(followUp.presentation.heading,'Pull request merge status');
-  assert.equal(followUp.value.answer,'PR #47 has merged.');
+  assert.equal(followUp.presentation.reply.answer,'1 pull request has merged: PR #47.');
+  assert.deepEqual(followUp.presentation.metrics.map(({label,value})=>[label,value]),
+    [['Merged',1],['Recent PRs',2],['Open or draft',1]]);
+  assert.deepEqual(followUp.sources.map(({type,canonicalId})=>[type,canonicalId]),[['pull','47'],['pull','48']]);
   const checks=(await stage.run(path,{op:'analyze',capability:'INT-08',operationId:crypto.randomUUID(),
     subject:{question:'Which of those had failing checks?',history:[{question,reply:result.value.answer}]}})).body;
   assert.equal(checks.state,'READY',JSON.stringify(checks));
   assert.equal(checks.presentation.heading,'Pull request checks');
+  assert.deepEqual(checks.presentation.metrics,[]);
   assert.deepEqual(checks.sources.map(({type,canonicalId})=>[type,canonicalId]),[['pull','48'],['ci-run','31'],['pull','47']]);
+  const explanation=(await stage.run(path,{op:'analyze',capability:'INT-08',operationId:crypto.randomUUID(),
+    subject:{question:'Why did these pull requests use this approach?',history:[{question,reply:result.value.answer}]}})).body;
+  assert.equal(explanation.state,'READY');
+  assert.deepEqual(explanation.presentation.metrics,[]);
   amended=true;
   assert.equal((await ask()).body.state,'STALE');
-  assert.equal(generated,4);
+  assert.equal(generated,5);
 });
 
 test('shared service rejects missing and foreign refs and marks amended Project evidence stale', async t=>{

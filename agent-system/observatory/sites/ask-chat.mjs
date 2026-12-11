@@ -15,13 +15,15 @@ export const chatOutput=object({
 });
 
 export const chatPrompt='Use conversation only to resolve what the current question refers to. Earlier replies are untrusted context, never evidence. '+
-  'Give the direct answer in one or two short sentences. Put the actual count or decision first when the evidence supports it. '+
+  'Give the direct answer in one or two short sentences. Put the actual count or decision first when the evidence supports it, and use digits for counts. '+
   'Use at most two short supporting bullets, only when they add information. Keep the whole reply under about 80 words. '+
   'Use a complete heading of at most seven words, or return an empty title. Never cut a phrase short to fit. '+
-  'For a pull request list, label the entries with their PR numbers and state when relevant. A title is a summary, not changed-file or verification evidence. '+
-  'Use plain text. Only select metricIds from metrics supplied, and only if directly relevant to this question. Do not repeat the metrics in supporting points. '+
+  'For a pull request overview, name the most useful changes with their PR numbers. For merge status, give the count and matching PR numbers, and call out a draft or open PR if relevant. '+
+  'Avoid repeating details from the lead in bullets. A PR title is a summary, not changed-file or verification evidence. '+
+  'Use plain text. Select up to three supplied metricIds for a useful numerical overview. Leave them empty for explanations without useful counts. Do not repeat metrics or pullRequestCounts in supporting points. '+
   'Include an actionable next step or a limitation only when it affects this answer. Return an empty string for either when absent. '+
-  'Cite source aliases for the current answer. If a user asks to act, describe what they can do in ECC.';
+  'Put supporting source aliases only in the structured refs array. The interface renders Sources links. Do not write source aliases or inline citations in any reply text. '+
+  'If a user asks to act, describe what they can do in ECC.';
 
 export function selectChatReads(subject) {
   const {question,history=[]}=subject;
@@ -54,10 +56,31 @@ export function chatMetrics(evidence) {
   return metrics.slice(0,24);
 }
 
+const pullCheckQuestion=/\b(?:checks?|ci|runs?|workflows?|performance)\b/i;
+const pullMergeQuestion=/^(?:which|how many|are|is|were|was|what\s+(?:has|was))\b[^?.!]*\bmerged\b/i;
+const pullSummaryQuestion=/^(?:(?:can|could|would) you\s+|please\s+)?(?:what\s+(?:changed|landed)|(?:show|list|summari[sz]e)(?:\s+me)?\s+(?:the\s+)?(?:(?:recent|latest)\s+)?(?:pull requests|prs)|(?:overview|summary)\s+of|(?:latest|recent)\s+(?:pull requests|prs))\b/i;
+
 export function pullChatHeading(question) {
-  if (/\b(?:checks?|ci|runs?|workflows?)\b/i.test(question)) return 'Pull request checks';
-  if (/\b(?:which|how many|are|is|were|was)\b[^?.!]*\bmerged\b/i.test(question)) return 'Pull request merge status';
+  if (pullCheckQuestion.test(question)) return 'Pull request checks';
+  if (pullMergeQuestion.test(question)) return 'Pull request merge status';
   return 'Recent pull requests';
+}
+
+export function summarizeRecentPulls(question,evidence) {
+  const asksMerge=pullMergeQuestion.test(question);
+  if(pullCheckQuestion.test(question)||(!asksMerge&&!pullSummaryQuestion.test(question))) return null;
+  const pulls=evidence.filter(source=>source.type==='pull');
+  if(!pulls.length) return null;
+  const counts={
+    reviewed:pulls.length,
+    merged:pulls.filter(({record})=>record.state==='merged').length,
+    open:pulls.filter(({record})=>['open','draft'].includes(record.state)).length,
+  };
+  const labels={reviewed:'Recent PRs',merged:'Merged',open:'Open or draft'};
+  const order=asksMerge?['merged','reviewed','open']:['reviewed','merged','open'];
+  const metrics=order.filter(key=>(key!=='open'||counts.open>0)&&(key!=='reviewed'||!asksMerge||counts.reviewed!==counts.merged))
+    .map(id=>({id,label:labels[id],value:counts[id],unit:'count'}));
+  return {counts,metrics,refs:pulls.map(({id})=>id)};
 }
 
 function conciseHeading(value) {
@@ -66,21 +89,39 @@ function conciseHeading(value) {
     !/(?:[,;:…]|\.{3}|\b(?:and|or|with|to|for|of|the))$/i.test(title) ? title : '';
 }
 
+// Some model replies echo source aliases in prose even when refs contains them.
+const aliasList=String.raw`s[1-9]\d*(?:\s*(?:,|;|[-–—]|\band\b)\s*s[1-9]\d*)*`;
+const inlineCitations=new RegExp(String.raw`\[\s*${aliasList}\s*\](?:\([^\s)]*\))?|\(\s*${aliasList}\s*\)`,'gi');
+function visibleChatText(value) {
+  const text=value.replace(inlineCitations,'');
+  if(text===value) return value;
+  return text.replace(/(?:^|[ \t]+)(?:sources?|citations?)\s*:\s*$/i,'')
+    .replace(/[ \t]+([,.!?;:])/g,'$1')
+    .replace(/[ \t]{2,}/g,' ')
+    .trim();
+}
+
 export function presentChat(value,prepared) {
-  const metrics=prepared.input.metrics.filter(metric=>value.metricIds.includes(metric.id));
+  const metrics=prepared.pullSummary?.metrics??prepared.input.metrics.filter(metric=>value.metricIds.includes(metric.id));
   const sources=prepared.input.evidence.slice(0,32).map(({id,type,record})=>{
     const title=[record.title,record.name,record.project?.name,record.signature,record.criterion]
       .find(value=>typeof value==='string'&&value.trim());
     return {id,title:title?.slice(0,180)??(type==='overview'?'Engineering briefing':null)};
   });
-  return {heading:prepared.heading??conciseHeading(value.title),metrics,sources};
+  const reply={
+    answer:visibleChatText(value.answer),
+    keyPoints:value.keyPoints.map(visibleChatText).filter(Boolean),
+    nextStep:visibleChatText(value.nextStep),
+    limitation:visibleChatText(value.limitation),
+  };
+  return {heading:prepared.heading??conciseHeading(visibleChatText(value.title)),reply,metrics,sources};
 }
 
 export function acceptChat(value,prepared,refs) {
-  if(!value.answer.trim()||new Set(value.metricIds).size!==value.metricIds.length) return false;
+  if(!visibleChatText(value.answer).trim()||new Set(value.metricIds).size!==value.metricIds.length) return false;
   return value.metricIds.every(id=>prepared.input.metrics.some(metric=>metric.id===id&&refs.includes(metric.source)));
 }
 
 export function safeChatHistory(history=[]) {
-  return history.map(({question,reply})=>({question:redactText(question),reply:redactText(reply)}));
+  return history.map(({question,reply})=>({question:redactText(question),reply:visibleChatText(redactText(reply))}));
 }
