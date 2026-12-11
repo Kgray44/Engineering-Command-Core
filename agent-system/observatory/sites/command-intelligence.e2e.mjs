@@ -153,6 +153,24 @@ test('Command Center navigation and owner Memory controls work through a real de
   assert.equal(inference,0);
 
   const dialog=page.getByRole('dialog',{name:'Ask ECC'});
+  const dialogDOM=page.locator('.ecc-ask-dialog');
+  const observeClose=()=>dialogDOM.evaluate(element=>{
+    delete element.dataset.closeFlight;
+    const observer=new MutationObserver(()=>{
+      const flight=element.querySelector('.ecc-chat-portal-flight[data-direction="closing"]');
+      if(!flight)return;
+      element.dataset.closeFlight=JSON.stringify({
+        reversed:flight.getAnimations()[0]?.playbackRate<0,
+        inert:element.querySelector('.ecc-chat-surface')?.inert===true,
+      });
+      observer.disconnect();
+    });
+    observer.observe(element,{childList:true,attributes:true,subtree:true});
+  });
+  const closeEvidence=async()=>{
+    await page.waitForFunction(()=>document.querySelector('.ecc-ask-dialog')?.hasAttribute('data-close-flight'));
+    return JSON.parse(await dialogDOM.getAttribute('data-close-flight'));
+  };
   await page.emulateMedia({reducedMotion:'no-preference'});
   const outward=dialog.locator('.ecc-chat-portal-flight[data-direction="opening"]');
   const aperture=dialog.locator('.ecc-chat-aperture .preloader-circle');
@@ -168,10 +186,10 @@ test('Command Center navigation and owner Memory controls work through a real de
     assert.equal(await askTrigger.locator('canvas').count(),0);
     await capture('ask-ecc-cloud');
   }
+  await observeClose();
   await page.getByLabel('Engineering question').press('Escape');
-  const inward=dialog.locator('.ecc-chat-portal-flight[data-direction="closing"]');
-  await inward.waitFor({state:'attached'});
-  assert.ok(await inward.evaluate(node=>node.getAnimations()[0]?.playbackRate<0));
+  const inward=dialogDOM.locator('.ecc-chat-portal-flight[data-direction="closing"]');
+  assert.deepEqual(await closeEvidence(),{reversed:true,inert:true});
   await dialog.waitFor({state:'hidden'});
 
   await askTrigger.and(page.locator(':focus')).waitFor();
@@ -217,17 +235,9 @@ test('Command Center navigation and owner Memory controls work through a real de
   // The labelled heading becomes inert as closing starts. Sample by DOM
   // identity before the transition so accessibility lookup and close timing
   // cannot hide a regression in the inert state.
-  await dialog.evaluate(element=>{
-    const observer=new MutationObserver(()=>{
-      if(!element.querySelector('.ecc-chat-portal-flight[data-direction="closing"]'))return;
-      element.dataset.closingSurfaceInert=String(element.querySelector('.ecc-chat-surface')?.inert===true);
-      observer.disconnect();
-    });
-    observer.observe(element,{childList:true,attributes:true,subtree:true});
-  });
+  await observeClose();
   await source.click();
-  await page.waitForFunction(()=>document.querySelector('.ecc-ask-dialog')?.hasAttribute('data-closing-surface-inert'));
-  assert.equal(await page.locator('.ecc-ask-dialog').getAttribute('data-closing-surface-inert'),'true');
+  assert.deepEqual(await closeEvidence(),{reversed:true,inert:true});
   await dialog.waitFor({state:'hidden'});
   await page.locator('main h1').and(page.locator(':focus')).waitFor();
   await page.emulateMedia({reducedMotion:'reduce'});
