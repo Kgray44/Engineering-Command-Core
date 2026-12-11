@@ -21,6 +21,8 @@ const validator = standalone(ajv, ajv.compile(schema));
 const traceSchema = JSON.parse(await readFile(join(project, '../contracts/trace-v1.schema.json'), 'utf8'));
 const eventValidator = standalone(ajv, ajv.compile(traceSchema));
 
+const intelligencePriceCard = process.env.COMMAND_CORE_INTELLIGENCE_PRICING
+  ? JSON.parse(process.env.COMMAND_CORE_INTELLIGENCE_PRICING) : undefined;
 const configuration = process.env.COMMAND_CORE_APPLICATIONS;
 const config = configuration ? JSON.parse(configuration) : null;
 if (config && !Array.isArray(config.applications)) throw Error('Command Core application configuration required');
@@ -58,7 +60,7 @@ try {
         import validateEvent from ${JSON.stringify(join(temporary, 'event-validator.mjs'))};
         import { createCommandCore } from './sites/command-core.mjs';
         import { createSitesStage } from './sites/sites-stage.mjs';
-        const options = { validate, validateEvent, assets: ${JSON.stringify(assets)}, sourceRevision: ${JSON.stringify(sourceRevision)} };
+        const options = { validate, validateEvent, assets: ${JSON.stringify(assets)}, sourceRevision: ${JSON.stringify(sourceRevision)}, intelligencePriceCard: ${JSON.stringify(intelligencePriceCard)} };
         const configured = ${JSON.stringify(commandCore)};
         export default ${host === 'sites-stage' ? 'createSitesStage({ ...options, ...configured, role: ' +
           JSON.stringify(stageRole) + ' })' : commandCore ?

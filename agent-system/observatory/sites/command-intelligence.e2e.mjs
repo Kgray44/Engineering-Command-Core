@@ -4,6 +4,8 @@ import {join} from 'node:path';
 import test from 'node:test';
 import {chromium} from 'playwright';
 import {applyMigrations,openPartition} from './sqlite-runtime.mjs';
+import {createMockProvider} from './intelligence/index.mjs';
+import {DEFAULT_SETTINGS} from './intelligence/store.mjs';
 import {startStage} from './staging-fixture.mjs';
 
 const firstLesson='lesson_'+'a'.repeat(32);
@@ -23,7 +25,14 @@ test('Command Center navigation and owner Memory controls work through a real de
   }
   const browser=await chromium.launch({headless:true,executablePath:process.env.OBSERVATORY_BROWSER_EXECUTABLE});
   t.after(()=>browser.close());
-  const stage=await startStage(part,{assets});
+  let generated=0;
+  const provider=createMockProvider(({sources,input})=>{
+    generated++;
+    assert.equal(input.evidence[0].type,'project');
+    return {output:{data:{observations:['Synthetic delivery is in the current application.'],interpretation:[],
+      suggestedActions:['Open the scoped Project record.'],missingEvidence:[],uncertainty:'Coverage applies to this application.'},refs:[sources[0]]}};
+  });
+  const stage=await startStage(part,{assets,intelligenceProvider:provider});
   t.after(()=>stage.close());
   const created=await stage.run('/api/projects',{op:'create',id:projectId,fields:{name:'Synthetic delivery',objective:'Prove scoped command center evidence'}});
   assert.equal(created.status,201);
@@ -54,9 +63,8 @@ test('Command Center navigation and owner Memory controls work through a real de
   const pageErrors=[];
   page.on('pageerror',error=>pageErrors.push(error.message));
   let inference=0;
-  await page.route('**/api/intelligence',route=>{
-    inference++;
-    return route.fulfill({json:{state:'NOT_CONFIGURED'}});
+  page.on('request',request=>{
+    if(new URL(request.url()).pathname==='/api/intelligence'&&request.method()==='POST')inference++;
   });
   const mutations=[];
   const lessons=[
@@ -123,6 +131,18 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.getByRole('heading',{name:'Synthetic delivery',exact:true}).scrollIntoViewIfNeeded();
   await capture('project-desktop');
   assert.equal(inference,1);
+  assert.equal(generated,0);
+  const policy=await stage.run('/api/intelligence',{op:'update_settings',revision:0,settings:{...DEFAULT_SETTINGS,
+    enabled:true,consent:true,enabledGroups:{command:true},enabledCapabilities:{'INT-08':true}}});
+  assert.equal(policy.status,200,JSON.stringify(policy.body));
+  await page.keyboard.press('Alt+k');
+  await page.getByLabel('Engineering question').fill('Show projects');
+  await dialog.getByRole('button',{name:'Ask',exact:true}).click();
+  await dialog.getByText('Synthetic delivery is in the current application.',{exact:true}).waitFor();
+  await dialog.getByText('Sources (1)',{exact:true}).click();
+  assert.ok(await dialog.getByRole('link',{name:/project/}).isVisible());
+  assert.equal(generated,1);
+  await page.keyboard.press('Escape');
 
   await page.setViewportSize({width:390,height:844});
   await page.getByRole('button',{name:'Engineering Memory',exact:true}).click();

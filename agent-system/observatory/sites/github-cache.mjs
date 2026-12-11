@@ -52,6 +52,24 @@ function pending(row, key, now, repository) {
   return result;
 }
 
+// Shortlist input uses the already-cached projection and its credential fence.
+export async function readIntelligenceTaskTitles(db, token, repository, now = Date.now()) {
+  const key = await credentialKey(token);
+  const { results } = await db.prepare(`
+    SELECT json_extract(item.value, '$.record.id') AS id, json_extract(item.value, '$.record.title') AS name,
+      substr(json_extract(item.value, '$.record.objective'),1,300) AS objective,
+      json_extract(item.value, '$.record.state') AS state, json_extract(item.value, '$.sha') AS version
+    FROM github_snapshot cached, json_each(cached.snapshot, '$.records.items') item
+    WHERE cached.id = 1 AND cached.credential_key IS ?
+      AND (cached.auth_mode <> 'authenticated' OR ? IS NOT NULL)
+      AND (cached.read_reject_key IS NOT ? OR cached.read_reject_until <= ?)
+      AND json_extract(cached.snapshot, '$.repository') = ?
+      AND json_extract(item.value, '$.record.record_type') = 'task'
+    ORDER BY json_extract(item.value, '$.record.created_at') DESC LIMIT 100`)
+    .bind(key, key, key, now, repository).all();
+  return results.filter(item => item.version).map(item => ({ ...item, registered: false, origin: 'GitHub snapshot' }));
+}
+
 export async function peekGitHub(db, token, now = Date.now(), repository = REPO) {
   const key = await credentialKey(token);
   const row = await db.prepare(`

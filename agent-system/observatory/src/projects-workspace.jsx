@@ -1,3 +1,4 @@
+import { IconIntelligence } from './task-intelligence.jsx';
 import { CategoryIconPicker, WorkspaceIcon, WorkspaceIconPicker } from './category-icon-picker.jsx';
 import { loadedWorkspaceIcons } from './workspace-icon-manifest.mjs';
 import { LandedCIEvidence } from './landed-ci-evidence.jsx';
@@ -32,7 +33,7 @@ function Options({ values }) {
   return values.map(value => <option key={value} value={value}>{value}</option>);
 }
 
-function ProjectForm({ project = {}, projects = [], categories = [], onSave, busy, fixedParent, hierarchyReady = true }) {
+function ProjectForm({ project = {}, projects = [], categories = [], onSave, busy, fixedParent, hierarchyReady = true, headers }) {
   const [parent, setParent] = useState(project.parent_project_id ?? '');
   const [category, setCategory] = useState(project.category_id ?? '');
   const excluded = new Set(project.id ? [project.id] : []);
@@ -51,7 +52,7 @@ function ProjectForm({ project = {}, projects = [], categories = [], onSave, bus
     onSave({ ...fields, participants: participants.split(',').map(value => value.trim()).filter(Boolean),
       parent_project_id: parentId || null, category_id: parentId ? null : category || null });
   }}>
-    <WorkspaceIconPicker type="project" defaultValue={project.icon ?? (project.id ? '' : 'boxes')} preserve={Boolean(project.id)} workspaceIcons={loadedWorkspaceIcons(projects,categories)}/>
+    <WorkspaceIconPicker type="project" defaultValue={project.icon ?? (project.id ? '' : 'boxes')} preserve={Boolean(project.id)} workspaceIcons={loadedWorkspaceIcons(projects,categories)} assist={onApply => <IconIntelligence type="project" headers={headers} onApply={onApply}/>}/>
     <label>Name <input name="name" defaultValue={project.name} required maxLength={150}/></label>
     {fixedParent ? <p className="project-category-description">Under {fixedParent.name}</p> : <div className="form-grid">
       <label>Parent project <select aria-label="Parent project" value={parent} onChange={event => setParent(event.target.value)}>
@@ -112,7 +113,7 @@ const rootCategory = item => item.category_id ?? uncategorized;
 const byPosition = (a, b) => (a.position ?? 0) - (b.position ?? 0) || a.id.localeCompare(b.id);
 const progressTitle = progress => progress?.tasks ? progress.tasks.completed + '/' + progress.tasks.total + ' Tasks complete' : '';
 
-function CategoryForm({ category, onSave, busy, workspaceIcons }) {
+function CategoryForm({ category, onSave, busy, workspaceIcons, headers }) {
   const createId = useRef(crypto.randomUUID());
   return <form className="form project-category-form" onSubmit={event => {
     event.preventDefault();
@@ -122,7 +123,7 @@ function CategoryForm({ category, onSave, busy, workspaceIcons }) {
   }}>
     <div className="form-grid">
       <label>Category name <input name="name" required maxLength={100} defaultValue={category?.name}/></label>
-      <CategoryIconPicker key={category?.id ?? 'new-category'} defaultValue={category?.icon} preserve={Boolean(category)} workspaceIcons={workspaceIcons}/>
+      <CategoryIconPicker key={category?.id ?? 'new-category'} defaultValue={category?.icon} preserve={Boolean(category)} workspaceIcons={workspaceIcons} assist={onApply => <IconIntelligence type="category" headers={headers} onApply={onApply}/>}/>
       <label>Category color <input type="color" name="color" defaultValue={category?.color || '#83d6dc'}/></label>
     </div>
     <label>Category description <textarea name="description" maxLength={2000} defaultValue={category?.description}/></label>
@@ -130,7 +131,7 @@ function CategoryForm({ category, onSave, busy, workspaceIcons }) {
   </form>;
 }
 
-function ProjectExplorer({ application, projects, categories, unassigned, filters, setFilters, Panel, Status, Metric, editing, onEdit, children, busy, submit }) {
+function ProjectExplorer({ application, projects, categories, unassigned, filters, setFilters, Panel, Status, Metric, editing, onEdit, children, busy, submit, headers }) {
   const interaction = useCardMotion(true);
   const [categoryEdit, setCategoryEdit] = useState(null);
   const [collapsed, setCollapsed] = useState(new Set());
@@ -253,7 +254,7 @@ function ProjectExplorer({ application, projects, categories, unassigned, filter
         <Plus size={16} aria-hidden="true"/>{editing ? 'Close form' : 'New project'}
       </button>
     </div>}>
-      {categoryEdit === 'new' && <CategoryForm workspaceIcons={loadedWorkspaceIcons(projects,categories)} busy={busy} onSave={request => submit(request, () => setCategoryEdit(null))}/>}
+      {categoryEdit === 'new' && <CategoryForm headers={headers} workspaceIcons={loadedWorkspaceIcons(projects,categories)} busy={busy} onSave={request => submit(request, () => setCategoryEdit(null))}/>}
       {children}
       <nav className="task-work-filters" aria-label="Project activity views">
         {views.map(([id, label, rows]) => <motion.button type="button" key={id} className="quiet-button task-work-filter"
@@ -313,7 +314,7 @@ function ProjectExplorer({ application, projects, categories, unassigned, filter
             </div>}
             {!synthetic && controls.grip}
           </div>
-          {categoryEdit === id && <CategoryForm workspaceIcons={loadedWorkspaceIcons(projects,categories)} key={id + ':' + category.version} category={category} busy={busy} onSave={request => submit(request, () => setCategoryEdit(null))}/>}
+          {categoryEdit === id && <CategoryForm headers={headers} workspaceIcons={loadedWorkspaceIcons(projects,categories)} key={id + ':' + category.version} category={category} busy={busy} onSave={request => submit(request, () => setCategoryEdit(null))}/>}
           {!closed && <>
             {category.description && <p className="project-category-description">{category.description}</p>}
             {renderRows(siblings, null, synthetic ? null : id) ?? <p className="project-category-description">No Projects here yet.</p>}
@@ -401,9 +402,9 @@ export function ProjectsWorkspace({ projectId, headers, Panel, Status, Metric, D
   return <div className="projects-workspace">
     {error && <p className="notice error" role="alert">{error}</p>}
     {!data && !error && <p role="status">Loading Projects…</p>}
-    {application && !projectId && <ProjectExplorer application={application} projects={projects} categories={categories} unassigned={data.unassigned_tasks}
+    {application && !projectId && <ProjectExplorer headers={headers} application={application} projects={projects} categories={categories} unassigned={data.unassigned_tasks}
       filters={filters} setFilters={setFilters} Panel={Panel} Status={Status} Metric={Metric} editing={edit} onEdit={() => setEdit(!edit)} busy={busy} submit={submit}>
-      {edit && <div className="project-create"><ProjectForm busy={busy} projects={projects} categories={categories} onSave={createProject}/></div>}
+      {edit && <div className="project-create"><ProjectForm headers={headers} busy={busy} projects={projects} categories={categories} onSave={createProject}/></div>}
     </ProjectExplorer>}
     {project && <>
       <div className="task-detail-toolbar">
@@ -440,7 +441,7 @@ export function ProjectsWorkspace({ projectId, headers, Panel, Status, Metric, D
                   {{active:'Activate', paused:'Pause', archived:'Archive'}[stage]}
                 </button>)}
             </div>
-            {edit && <ProjectForm key={project.version} project={project} busy={busy} hierarchyReady={Boolean(taskList)}
+            {edit && <ProjectForm headers={headers} key={project.version} project={project} busy={busy} hierarchyReady={Boolean(taskList)}
               projects={taskList?.projects} categories={taskList?.categories} onSave={fields => submit({ op: 'update', expected_version: project.version, fields }, () => setEdit(false))}/>}
           </Panel>
           <Panel title="Acceptance requirements" kicker="REQUIRED OUTCOMES">
@@ -472,7 +473,7 @@ export function ProjectsWorkspace({ projectId, headers, Panel, Status, Metric, D
         </li>)}</ul>}
         {children.length > 0 && aggregate_progress && <p>Including this project and its descendants: {progressTitle(aggregate_progress)}.</p>}
         {!children.length && taskList && <p>No subprojects yet.</p>}
-        {addingSubproject && <ProjectForm busy={busy} fixedParent={project} projects={taskList?.projects} categories={taskList?.categories} onSave={createProject}/>}
+        {addingSubproject && <ProjectForm headers={headers} busy={busy} fixedParent={project} projects={taskList?.projects} categories={taskList?.categories} onSave={createProject}/>}
       </Panel>
       <Panel id="project-tasks" title="Tasks">
         <ul className="project-list">{tasks.map(task => <li key={task.id}>
