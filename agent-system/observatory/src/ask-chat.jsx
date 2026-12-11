@@ -146,11 +146,31 @@ export function AskChatPanel({id,dialog,input,phase,onClose,close,onTravelEnd,de
   useLayoutEffect(()=>{
     const el=log.current;
     if(!expanded||!scrollLatest.current||!el) return;
-    const latest=el.lastElementChild?.querySelector('.ecc-chat-response');
-    const overflows=latest&&latest.offsetHeight>el.clientHeight-32;
-    const top=overflows?el.scrollTop+latest.getBoundingClientRect().top-el.getBoundingClientRect().top-12:el.scrollHeight;
-    scrollTo(el,top,reduced||phase==='opening'?'instant':'smooth');
-  },[expanded,turns,reduced]);
+    const reply=el.lastElementChild?.querySelector('.ecc-chat-turn-reply');
+    const response=reply?.querySelector('.ecc-chat-response');
+    const follow=behavior=>{
+      if(!scrollLatest.current) return;
+      const overflows=response&&response.offsetHeight>el.clientHeight-32;
+      const top=overflows?el.scrollTop+reply.getBoundingClientRect().top-el.getBoundingClientRect().top-12:el.scrollHeight;
+      scrollTo(el,top,behavior);
+    };
+    if(!response||reduced||phase==='opening'){
+      follow(reduced||phase==='opening'?'instant':'smooth');
+      return;
+    }
+    // Follow the expanding card without queuing a second scroll animation.
+    const viewport=reply.querySelector('.ecc-chat-reply-viewport');
+    const observer=new ResizeObserver(()=>follow('instant'));
+    const settled=event=>{
+      if(event.target===viewport&&event.propertyName==='grid-template-rows') observer.disconnect();
+    };
+    observer.observe(reply);
+    viewport.addEventListener('transitionend',settled);
+    return ()=>{
+      observer.disconnect();
+      viewport.removeEventListener('transitionend',settled);
+    };
+  },[expanded,phase,turns,reduced]);
   const submit=event=>{
     event.preventDefault();
     scrollLatest.current=true;
@@ -210,13 +230,16 @@ export function AskChatPanel({id,dialog,input,phase,onClose,close,onTravelEnd,de
           {turns.map((turn,index)=><div key={turn.id} className="ecc-chat-turn">
             <motion.p className="ecc-chat-question" aria-label="You" initial={reduced?false:{opacity:0,y:7,scale:.985}}
               animate={{opacity:1,y:0,scale:1}} transition={enter}>{turn.question}</motion.p>
-            <div className="ecc-chat-turn-reply">
-              <AnimatePresence mode="popLayout">
-                {turn.analysis?<motion.div key="answer" className="ecc-chat-response" initial={reduced?false:{opacity:0,y:5}}
-                  animate={{opacity:1,y:0}} transition={enter}>
+            <div className="ecc-chat-turn-reply" data-reply={turn.analysis?'answer':'thinking'}>
+              <div className="ecc-chat-reply-viewport"><div className="ecc-chat-reply-body">
+                {turn.analysis&&<div className="ecc-chat-response">
                   <Answer turn={turn} renderSources={renderSources} onRetry={!busy&&index===turns.length-1?onRetry:null} onHelpful={onHelpful}/>
-                </motion.div>:<motion.div key="thinking" initial={reduced?false:{opacity:0,y:3}}
-                  animate={{opacity:1,y:0}} exit={reduced?undefined:{opacity:0,y:-3,transition:{duration:.13}}}
+                </div>}
+              </div></div>
+              <AnimatePresence>
+                {!turn.analysis&&<motion.div key="thinking" className="ecc-chat-thinking-layer"
+                  initial={reduced?false:{opacity:0}} animate={{opacity:1}}
+                  exit={reduced?undefined:{opacity:0,x:7,transition:{duration:.18,ease:'easeOut'}}}
                   transition={enter}><Thinking/></motion.div>}
               </AnimatePresence>
             </div>

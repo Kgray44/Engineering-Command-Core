@@ -187,14 +187,44 @@
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
-.ecc-chat-turn-reply { position: relative; }
-.ecc-chat-response { overflow-wrap: anywhere; }
-.ecc-chat-reply,.ecc-chat-fallback {
-  padding: .85rem .9rem;
-  border: 1px solid #9bcbd433;
+.ecc-chat-turn-reply {
+  position: relative;
+  min-block-size: 2.3rem;
+  --ecc-reply-ease: cubic-bezier(.23,.77,.2,1);
+}
+.ecc-chat-turn-reply::before {
+  content: "";
+  position: absolute;
+  inset: 0 auto 0 0;
+  inline-size: min(7.2rem,100%);
+  border: 1px solid #aa82cf55;
   border-radius: .3rem 1rem 1rem 1rem;
+  background: #21172d;
+  pointer-events: none;
+  transition: inline-size .34s var(--ecc-reply-ease), background .3s ease, border-color .3s ease;
+}
+.ecc-chat-turn-reply[data-reply="answer"]::before {
+  inline-size: 100%;
+  border-color: #9bcbd433;
   background: #181326dd;
 }
+.ecc-chat-reply-viewport {
+  position: relative;
+  display: grid;
+  grid-template-rows: 0fr;
+  transition: grid-template-rows .36s var(--ecc-reply-ease);
+}
+.ecc-chat-turn-reply[data-reply="answer"] .ecc-chat-reply-viewport { grid-template-rows: 1fr; }
+.ecc-chat-reply-body { min-block-size: 0; overflow: hidden; }
+.ecc-chat-response {
+  overflow-wrap: anywhere;
+  animation: ecc-chat-answer-in .3s .06s var(--ecc-reply-ease) both;
+}
+@keyframes ecc-chat-answer-in {
+  from { opacity: 0; transform: translateY(.38rem); }
+  to { opacity: 1; transform: none; }
+}
+.ecc-chat-reply,.ecc-chat-fallback { padding: .85rem .9rem; }
 .ecc-chat-answer-title { margin: 0; font-size: 1.08rem; color: #f5fbff; line-height: 1.35; text-wrap: balance; }
 .ecc-chat-answer-copy { margin: 0; line-height: 1.5; }
 .ecc-chat-answer-title + .ecc-chat-answer-copy { margin-top: .4rem; }
@@ -242,15 +272,14 @@
 .ecc-chat-action:hover { color: var(--chat-accent); text-decoration: underline; }
 .ecc-chat-fallback > p { margin: 0 0 .4rem; color: #c9dce5; }
 .ecc-chat-fallback .ecc-command-sources { margin: .5rem 0; }
+.ecc-chat-thinking-layer { position: absolute; inset: 0 auto auto 0; pointer-events: none; }
 .ecc-chat-thinking {
   display: flex;
   align-items: center;
   gap: .53rem;
   width: fit-content;
   padding: .43rem .66rem;
-  border: 1px solid #aa82cf55;
-  border-radius: .3rem .9rem .9rem .9rem;
-  background: #21172d;
+  min-block-size: 2.3rem;
   color: #ead9ff;
   font-size: .84rem;
 }
@@ -356,5 +385,6 @@
   .ecc-chat-response .ecc-chat-reply { padding: .65rem .7rem; }
 }
 @media (prefers-reduced-motion: reduce) {
+  .ecc-chat-turn-reply::before,.ecc-chat-reply-viewport { transition: none; }
   .ecc-chat-surface *, .ecc-ask-dialog::backdrop { animation: none; transition: none; }
 }

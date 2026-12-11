@@ -273,12 +273,31 @@ test('Command Center navigation and owner Memory controls work through a real de
     enabled:true,consent:true,enabledGroups:{command:true},enabledCapabilities:{'INT-08':true,'INT-09':true}}});
   assert.equal(policy.status,200,JSON.stringify(policy.body));
   await page.keyboard.press('Alt+k');
+  await page.emulateMedia({reducedMotion:'no-preference'});
   await page.getByLabel('Engineering question').fill('Show projects');
   await dialog.getByRole('button',{name:'Ask',exact:true}).click();
 
 
   await dialog.getByRole('status',{name:'Thinking',exact:true}).waitFor();
-  await capture('ask-ecc-thinking');
+  const handoff=await dialog.locator('.ecc-chat-turn-reply').last().evaluate(card=>new Promise(resolve=>{
+    const frames=[];
+    let arrived;
+    const start=performance.now();
+    function frame(now) {
+      if(card.dataset.reply==='answer') arrived??=now;
+      frames.push({height:card.getBoundingClientRect().height,width:parseFloat(getComputedStyle(card,'::before').width),
+        opacity:Number(getComputedStyle(card.querySelector('.ecc-chat-response')??card).opacity)});
+      if((arrived!==undefined&&now-arrived>420)||now-start>2500) resolve({frames,connected:card.isConnected});
+      else requestAnimationFrame(frame);
+    }
+    requestAnimationFrame(frame);
+  }));
+  assert.ok(handoff.connected,'the reply grows from the same thinking card');
+  const {frames}=handoff, pendingFrame=frames[0], finalFrame=frames.at(-1);
+  assert.ok(frames.some(frame=>frame.height>pendingFrame.height+4&&frame.height<finalFrame.height-4),'card grows over several frames');
+  assert.ok(frames.some(frame=>frame.width>pendingFrame.width+4&&frame.width<finalFrame.width-4),'shell opens outward without a hard swap');
+  assert.ok(frames.some(frame=>frame.opacity>0&&frame.opacity<.96),'answer fades in while the shell opens');
+  await capture('ask-ecc-response-handoff');
   const firstReply=dialog.getByRole('article',{name:'Synthetic answer',exact:true}).first();
   await firstReply.getByRole('heading',{name:'Project found',exact:true}).waitFor();
   await firstReply.getByText('Synthetic delivery is in the current application.',{exact:true}).waitFor();
@@ -409,6 +428,7 @@ test('Command Center navigation and owner Memory controls work through a real de
   await capture('ask-failure-clarification');
   await dialog.getByRole('button',{name:'Close Ask ECC',exact:true}).click();
   await dialog.waitFor({state:'hidden'});
+  await page.emulateMedia({reducedMotion:'reduce'});
   await page.goto(stage.origin+'/#projects/'+projectId);
   await page.getByRole('heading',{name:'Synthetic delivery',exact:true}).waitFor();
   await askTrigger.click();
@@ -420,6 +440,7 @@ test('Command Center navigation and owner Memory controls work through a real de
   const detail=dialog.getByRole('article',{name:'Synthetic answer'}).last();
   await detail.getByRole('heading',{name:'Current scope',exact:true}).waitFor();
   await detail.getByRole('heading',{name:'What to verify next',exact:true}).waitFor();
+  assert.equal(await detail.locator('..').evaluate(response=>getComputedStyle(response).animationName),'none');
   await capture('ask-detailed-desktop');
   await input.fill('In one sentence, which project is this?');
   await input.press('Enter');
