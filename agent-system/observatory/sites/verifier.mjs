@@ -36,7 +36,9 @@ function validatedEvidence(items, required) {
   for (const proof of items) {
     if (!proof || !['source','test','native','artifact'].includes(proof.type) || !bounded(proof.detail,700) ||
         !bounded(proof.path,300) || !/^[A-Za-z0-9_./@+:-]+$/.test(proof.path) ||
-        (!(proof.type==='source'&&proof.path==='.') && !proof.path.split('/').every(s=>s.length&&s!=='.'&&s!=='..')) || proof.path.startsWith('/')) return null;
+        (!(['source','artifact'].includes(proof.type)&&proof.path==='.') &&
+          !proof.path.split('/').every(s=>s.length&&s!=='.'&&s!=='..')) ||
+        proof.path.startsWith('/') || /^[A-Za-z]:(?!\d+(?::\d+)?$)/.test(proof.path)) return null;
     evidence.push({type:proof.type,path:proof.path,detail:proof.detail});
   }
   return evidence;
