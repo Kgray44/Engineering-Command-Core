@@ -320,6 +320,10 @@
 .ecc-chat-send > span { position: absolute; inset: 0; display: grid; place-items: center; }
 .ecc-chat-send:disabled { opacity: .36; cursor: default; }
 .ecc-chat-send:active:not(:disabled) { transform: scale(.9); }
+.ecc-chat-sections { display: grid; gap: .8rem; margin: .9rem 0; }
+.ecc-chat-sections section { border-top: 1px solid var(--chat-line,rgba(160,180,220,.18)); padding-top: .65rem; }
+.ecc-chat-sections h4 { margin: 0 0 .25rem; font-size: 1rem; color: #f5fbff; }
+.ecc-chat-sections p { margin: 0; line-height: 1.5; }
 .ecc-chat-latest {
   position: absolute;
   right: 1.2rem;

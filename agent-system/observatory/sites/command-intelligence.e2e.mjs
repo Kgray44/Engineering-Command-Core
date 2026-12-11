@@ -37,18 +37,22 @@ test('Command Center navigation and owner Memory controls work through a real de
       const ref=input.evidence.find(source=>source.type==='memory');
       assert.ok(ref);
       return {output:{data:{title:'Related engineering lesson',answer:'Engineering Memory contains the recorded lesson.',
-        keyPoints:[],metricIds:[],nextStep:'',limitation:''},refs:[ref.id]}};
+        keyPoints:[],sections:[],metricIds:[],nextStep:'',limitation:''},refs:[ref.id]}};
     }
     assert.equal(input.evidence[0].type,'project');
     await new Promise(resolve=>setTimeout(resolve,400));
     const followUp=input.question==='Which one should I open first?';
+    const sections=input.responseDepth==='detailed'?[
+      {heading:'Current scope',body:'Synthetic delivery has a tracked rollout Task.',points:[]},
+      {heading:'What to verify next',body:'Check the signed release receipt and the rollout gate.',points:[]}
+    ]:[];
     if(followUp) {
       assert.equal(input.history.at(-1).question,'Show projects');
       assert.equal(input.history.at(-1).reply,'Synthetic delivery is in the current application.');
     }
     return {output:{data:{title:followUp?'Start with Synthetic delivery':'Project found ['+sources[0]+']',
       answer:followUp?'Open Synthetic delivery first to see its tracked dependencies.':'Synthetic delivery is in the current application ['+sources[0]+'].',
-      keyPoints:[],metricIds:[],nextStep:'Open the scoped Project record.',limitation:''},refs:[sources[0]]}};
+      keyPoints:[],sections,metricIds:[],nextStep:'Open the scoped Project record.',limitation:''},refs:[sources[0]]}};
   });
   const older='a'.repeat(40),tip='b'.repeat(40);
   const commit={sha:tip,commit:{message:'fix: restore receipt readback',committer:{date:new Date().toISOString()}},
@@ -403,4 +407,24 @@ test('Command Center navigation and owner Memory controls work through a real de
   assert.equal(await clarification.locator('a').count(),0);
   assert.equal(generated,openingCount);
   await capture('ask-failure-clarification');
+  await dialog.getByRole('button',{name:'Close Ask ECC',exact:true}).click();
+  await dialog.waitFor({state:'hidden'});
+  await page.goto(stage.origin+'/#projects/'+projectId);
+  await page.getByRole('heading',{name:'Synthetic delivery',exact:true}).waitFor();
+  await askTrigger.click();
+  const reset=dialog.getByRole('button',{name:'New chat',exact:true});
+  if(await reset.isVisible()) await reset.click();
+  const input=page.getByLabel('Engineering question');
+  await input.fill('Give me all the details on this project');
+  await input.press('Enter');
+  const detail=dialog.getByRole('article',{name:'Synthetic answer'}).last();
+  await detail.getByRole('heading',{name:'Current scope',exact:true}).waitFor();
+  await detail.getByRole('heading',{name:'What to verify next',exact:true}).waitFor();
+  await capture('ask-detailed-desktop');
+  await input.fill('In one sentence, which project is this?');
+  await input.press('Enter');
+  await dialog.getByRole('article',{name:'Synthetic answer'}).nth(1).waitFor();
+  assert.equal(await dialog.getByRole('article',{name:'Synthetic answer'}).last().locator('.ecc-chat-sections').count(),0);
+  assert.equal(await dialog.getByRole('article',{name:'Synthetic answer'}).last().getByText('Open the scoped Project record.',{exact:true}).count(),0);
+  await capture('ask-brief-desktop');
 });

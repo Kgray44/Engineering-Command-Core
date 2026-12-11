@@ -74,10 +74,27 @@ export function isWorkspaceOverview(question) {
   return /^(?:(?:please|(?:can|could|would) you|(?:give|show) me|provide)\s+)*(?:(?:a|an|the)\s+)?(?:(?:quick|brief|short|workspace)\s+)?(?:overview|summary)(?:\s+of\s+(?:(?:this|the|my|our)\s+)?(?:current\s+)?workspace)?[?.!]?$/i.test(question.trim());
 }
 
+export function answerDepth(question) {
+  question=question.replaceAll('’',"'");
+  if (/\b(?:brief(?:ly)?|in (?:one|a single) sentence|just the (?:count|number|answer)|tl;?dr|short answer|keep it (?:short|brief))\b/i.test(question)) return 'brief';
+  if (/\b(?:what(?:'s| is| comes) next|next steps?|what should (?:i|we) (?:do|tackle|work on) next|what (?:do|should) (?:i|we) (?:do|tackle) next|what next)\b/i.test(question)) return 'planning';
+  if (/\b(?:all (?:the )?details|(?:full|complete) (?:details|breakdown|plan|context)|deep dive|in[- ]depth|walk me through|detailed|in (?:more )?detail|more details|tell me more|elaborate|expand on|everything (?:about|on))\b/i.test(question)||/\bwhat does\b[^?!]{0,90}\b(?:phase|project|program)\b[^?!]{0,90}\b(?:involve|cover|include)\b/i.test(question)) return 'detailed';
+  return 'brief';
+}
+
+export function wantsPlanningDocuments(question,depth,context={}) {
+  if (/\b(?:docs?|documents?|documentation|roadmaps?|phase plans?|project plans?)\b/i.test(question)) return true;
+  if(/\b(?:failure|failed|error|problem|blocker)\b/i.test(question)&&
+    !/\b(?:phase|roadmap|planning|plan)\b/i.test(question)) return false;
+  if(/\bphase[\s_-]+(?:\d{1,3}|zero|one|two|three|four|five|six|seven|eight|nine|ten)\b/i.test(question)&&/\b(?:gates?|ready|requirements?|scope)\b/i.test(question)) return true;
+  return depth!=='brief'&&(/\b(?:projects?|phases?|programs?|milestones?|planning|deliverables?)\b/i.test(question)||
+    Boolean(context.projectId)||depth==='planning'&&/\bnext\s+(?:for|in|on)\s+\S/i.test(question)||depth==='detailed'&&!context.taskId);
+}
+
 const generalProblems=/^(?:what(?:'s| is) the problem|what are (?:the )?problems|(?:are there )?any (?:problems|issues))(?:\s+(?:here|right now))?[?.!]?$/i;
 const projectBlockers=/^(?:what(?:'s| is) blocking|what blockers affect)\s+(?:this|the|my|our)\s+project[?.!]?$/i;
 
-export function selectAskOperations(question, context={}) {
+export function selectAskOperations(question, context={}, depth=answerDepth(question)) {
   if (isWorkspaceOverview(question)) return [{kind:'overview'}];
   if (projectBlockers.test(question.trim())) return [{kind:'blockers'}];
   if (!context.taskId&&generalProblems.test(question.trim())) {
@@ -88,7 +105,18 @@ export function selectAskOperations(question, context={}) {
   const tasks = [...new Set(question.toLowerCase().match(new RegExp('\\b'+taskPattern+'\\b','g'))??[])].slice(0,2);
   if (!tasks.length && new RegExp('^'+taskPattern+'$').test(context.taskId??'')) tasks.push(context.taskId);
   for (const task of tasks) for (const kind of ['task','verification','delivery']) add(kind,task);
+  if (wantsPlanningDocuments(question,depth,context)) add('planning-docs');
   if (context.projectId) add('project',context.projectId);
+  if (depth==='planning'&&!context.projectId&&!tasks.length) {
+    add('projects');
+    add('overview');
+    add('attention');
+    if(/\b(?:next\s+(?:for|in|on)|phase|project)\b/i.test(question)) add('task-search');
+  }
+  if (depth==='detailed'&&!context.projectId&&!tasks.length) {
+    add('projects');
+    add('task-search');
+  }
   const exactRun = /\b(?:ci\s+run|run)\s+#?([1-9]\d{0,14})\b/i.exec(question)?.[1];
   if (exactRun) add('run',exactRun);
   const exactPull = /\b(?:pr|pull request)\s+#?([1-9]\d{0,14})\b/i.exec(question)?.[1];

@@ -1,3 +1,5 @@
+import { planningDocumentHref } from '../src/planning-source.mjs';
+import { answerDepth } from './command-facts.mjs';
 import { needsFailureContext, selectChatReads, summarizeRecentPulls } from './ask-chat.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -192,7 +194,7 @@ test('Ask ignores refreshed heartbeats but rejects changed worker state', async 
     part.sqlite.prepare('UPDATE task_worker_liveness SET seen_at=?,state=? WHERE worker_id=?')
       .run(now+(changed?100:50),changed?'running':'idle','fixture-worker');
     return {output:{data:{title:'Worker heartbeat',answer:'One worker reported a recent heartbeat.',
-      keyPoints:[],metricIds:[metric.id],nextStep:'',limitation:''},refs:[sources[0]]}};
+      keyPoints:[],sections:[],metricIds:[metric.id],nextStep:'',limitation:''},refs:[sources[0]]}};
   });
   const stage=await startStage(part,{intelligenceProvider:provider});
   t.after(()=>stage.close());
@@ -248,7 +250,7 @@ test('latest pull request answers survive unrelated GitHub refreshes and revalid
     else assert.deepEqual(input.pullRequestCounts,{reviewed:2,merged:1,open:1});
     return {output:{data:{title:'Latest pull requests span landing verification, Puzzle Workshop, and out',
       answer:mergeStatus?'1 pull request has merged: PR #47 [s2].':'PR #48 restores receipt checks [s1]. PR #47 simplifies release review. [s1–s2]',
-      keyPoints:['The [release] filter still works [s1, s2].','Sources: [s1]'],metricIds:[],
+      keyPoints:['The [release] filter still works [s1, s2].','Sources: [s1]'],sections:[],metricIds:[],
       nextStep:'Open PR #47 ([unrelated]) [s2](#unused).',limitation:'Change summaries come from the PR listings (s1; s2).'},refs:mergeStatus?[sources.at(-1)]:sources}};
   });
   const stage=await startStage(part,{intelligenceProvider:provider});
@@ -355,18 +357,18 @@ test('Ask scopes quick overviews, blocker fallbacks and unresolved failure refer
   const provider=createMockProvider(({input,sources})=>{
     calls++;
     if(input.blockerScope) return {output:{data:{title:'Bad draft',answer:'An unsupported draft.',keyPoints:[],
-      metricIds:['outside'],nextStep:'',limitation:''},refs:[sources[0]]}};
+      sections:[],metricIds:['outside'],nextStep:'',limitation:''},refs:[sources[0]]}};
     if(input.question==='Have we encountered this failure before?') {
       const task=input.evidence.find(({type})=>type==='task');
       assert.equal(task.record.title,'Watchglass Parallax validation');
       assert.ok(input.missing.includes('memory'));
       return {output:{data:{title:'Watchglass Parallax validation',answer:'The records identify Watchglass Parallax validation. No historical match is available.',
-        keyPoints:[],metricIds:[],nextStep:'',limitation:''},refs:[task.id]}};
+        keyPoints:[],sections:[],metricIds:[],nextStep:'',limitation:''},refs:[task.id]}};
     }
     assert.equal(input.evidence[0].type,'overview');
     assert.ok(!input.missing.includes('task-search'));
     return {output:{data:{title:'Quick overview',answer:'No Tasks are currently active.',
-      keyPoints:[],metricIds:[],nextStep:'',limitation:''},refs:[sources[0]]}};
+      keyPoints:[],sections:[],metricIds:[],nextStep:'',limitation:''},refs:[sources[0]]}};
   });
   const stage=await startStage(part,{intelligenceProvider:provider});
   t.after(()=>stage.close());
@@ -423,6 +425,95 @@ test('Ask scopes quick overviews, blocker fallbacks and unresolved failure refer
   assert.equal(calls,3);
 });
 
+test('Ask varies depth and cites bounded, exact VoyageWright planning excerpts',async t=>{
+  const part=openPartition(':memory:');
+  t.after(()=>part.sqlite.close());
+  applyMigrations(part.sqlite);
+  const repository='Kgray44/treasurehuntSoT',applicationId='voyagewright';
+  part.sqlite.prepare('INSERT INTO application_partition VALUES (1,?,?,?)').run(applicationId,repository,'engineering');
+  const branch='a'.repeat(40),folder='b'.repeat(40),blob='c'.repeat(40),other='d'.repeat(40);
+  const base='Development_Docs/Projects/Project_Watchglass';
+  const filename='Phase_2_Plan.md';
+  const text='# Watchglass Phase 2 plan\n\n## Prerequisites\n\n' +
+    'Review the retained Phase 1 receipt and confirm the test configuration before starting the phase.\n\n'+
+    '## Acceptance gate\n\nRecord a scoped browser run that exercises the expected viewport and attach the resulting evidence.\n';
+  const file=Buffer.from(text);
+  const hits=[];
+  const fetcher=async(url,init)=>{
+    const parsed=new URL(url);
+    assert.equal(parsed.origin,'https://api.github.com');
+    assert.equal(init.redirect,'manual');
+    assert.equal(init.headers.Authorization,'Bearer synthetic-planning-read');
+    const path=parsed.pathname.replace('/repos/'+repository,'');
+    hits.push(path);
+    if(path==='/git/ref/heads/main') return Response.json({ref:'refs/heads/main',object:{type:'commit',sha:branch}});
+    if(path==='/contents/Development_Docs/Projects') {
+      assert.equal(parsed.searchParams.get('ref'),branch);
+      return Response.json([{type:'dir',name:'Project_Watchglass',path:base,sha:folder}]);
+    }
+    if(path==='/contents/Development_Docs/Programs'||path==='/contents/Development_Docs/Governing') return Response.json([]);
+    if(path==='/git/trees/'+folder) return Response.json({sha:folder,truncated:false,tree:[
+      {type:'blob',mode:'100644',path:filename,sha:blob,size:file.length},
+      {type:'blob',mode:'100644',path:'Phase_1_Plan.md',sha:other,size:42},
+      {type:'blob',mode:'100644',path:'../Phase_2_Plan.md',sha:other,size:42},
+      {type:'blob',mode:'100644',path:'Archive/Phase_2_old_plan.md',sha:other,size:42},
+    ]});
+    if(path==='/git/blobs/'+blob) return Response.json({sha:blob,size:file.length,encoding:'base64',content:file.toString('base64')});
+    return new Response(null,{status:404});
+  };
+  const depths=[];
+  const provider=createMockProvider(({input,sources})=>{
+    depths.push(input.responseDepth);
+    const doc=input.evidence.find(item=>item.type==='planning-document');
+    if(input.responseDepth!=='brief') {
+      assert.ok(doc);
+      assert.match(doc.record.excerpt,/scope|receipt|browser run/i);
+      assert.ok(input.evidence.some(item=>item.type==='project'));
+    } else {
+      assert.equal(doc,undefined);
+    }
+    const sections=[{heading:'Prerequisites',body:'Review the retained Phase 1 receipt.',points:['Confirm the test configuration.']},
+      {heading:'Acceptance gate',body:'Record the scoped browser run.',points:[]}];
+    return {output:{data:{title:'Watchglass Phase 2',answer:'Start by confirming the prerequisites.',keyPoints:[],
+      sections,metricIds:[],nextStep:'',limitation:''},refs:doc?[doc.id]:[sources[0]]}};
+  });
+  const stage=await startStage(part,{applicationId,applicationRepository:repository,githubToken:'synthetic-planning-read',
+    fetcher,intelligenceProvider:provider});
+  t.after(()=>stage.close());
+  assert.equal((await stage.run('/api/projects',{op:'create',id:projectId,
+    fields:{name:'Watchglass',objective:'Verify the project runtime'}})).status,201);
+  const path='/api/intelligence';
+  assert.equal((await stage.run(path,{op:'update_settings',revision:0,settings:{...DEFAULT_SETTINGS,
+    enabled:true,consent:true,enabledGroups:{command:true},enabledCapabilities:{'INT-08':true}}})).status,200);
+  const ask=(question,history)=>stage.run(path,{op:'analyze',capability:'INT-08',
+    subject:{question,...(history?{history}:{projectId})},operationId:crypto.randomUUID()});
+  const detailed=(await ask('Give me all the details on Watchglass Phase Two.')).body;
+  assert.equal(detailed.state,'READY',JSON.stringify(detailed));
+  assert.deepEqual(detailed.presentation.reply.sections.map(section=>section.heading),['Prerequisites','Acceptance gate']);
+  const [cited]=detailed.sources;
+  assert.equal(cited.type,'planning-document');
+  assert.equal(cited.canonicalId,base+'/'+filename);
+  const location=detailed.presentation.sources.find(item=>item.id===cited.id).document;
+  assert.match(planningDocumentHref(cited.canonicalId,location),new RegExp('/blob/'+branch+'/Development_Docs/Projects/Project_Watchglass/Phase_2_Plan[.]md#L'));
+  assert.equal(hits.filter(path=>path==='/git/blobs/'+blob).length,1,'same-revision revalidation reuses the document lookup');
+  assert.ok(!hits.some(path=>path==='/git/blobs/'+other));
+  const next=(await ask('What’s next for Watchglass Phase 2?')).body;
+  assert.equal(next.state,'READY');
+  assert.ok(next.presentation.reply.sections.length>0);
+  const follow=(await ask("What's next?",[{question:'Give me all the details on Watchglass Phase 2.',reply:'Watchglass needs a browser run.'}])).body;
+  assert.equal(follow.state,'READY',JSON.stringify(follow));
+  assert.equal(follow.sources[0].canonicalId,base+'/'+filename);
+  const beforeBrief=hits.filter(path=>path.startsWith('/git/blobs/')).length;
+  const brief=(await ask('In one sentence, what’s next for Watchglass?')).body;
+  assert.equal(brief.state,'READY');
+  assert.equal(brief.presentation.reply.sections,undefined,'brief replies discard unnecessary generated sections');
+  assert.equal(hits.filter(path=>path.startsWith('/git/blobs/')).length,beforeBrief);
+  assert.deepEqual(depths,['detailed','planning','planning','brief']);
+  assert.equal(answerDepth('How many tasks are blocked?'),'brief');
+  assert.equal(answerDepth('Tell me more.'),'detailed');
+  assert.equal(planningDocumentHref('Development_Docs/Projects/../other.md',location),null);
+});
+
 test('shared service rejects missing and foreign refs and marks amended Project evidence stale', async t=>{
   const part=openPartition(':memory:');
   t.after(()=>part.sqlite.close());
@@ -435,7 +526,7 @@ test('shared service rejects missing and foreign refs and marks amended Project 
     assert.match(instruction,/untrusted data/);
     assert.equal(JSON.stringify(input).includes('sk-proj-123456789abcdefghijk'),false);
     const data=input.question?{title:mode==='longHeading'?'A synthetic Project is currently active and in scope alongside other':mode==='noHeading'?'':'Active Project',answer:'A synthetic Project is active.',keyPoints:[],
-      metricIds:mode==='forgedMetric'?['s1.active']:[],nextStep:'',limitation:'Synthetic evidence.'}:
+      sections:[],metricIds:mode==='forgedMetric'?['s1.active']:[],nextStep:'',limitation:'Synthetic evidence.'}:
       {observations:['A synthetic Project is active.'],interpretation:[],suggestedActions:[],missingEvidence:[],uncertainty:'Synthetic evidence.'};
     return {output:{data,refs:mode==='forged'?['other-app']:mode==='missing'?[]:[sources[0]]}};
   });

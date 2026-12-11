@@ -1,6 +1,7 @@
 import React, {useEffect,useId,useRef,useState} from 'react';
 import {ArrowUpRight,AudioLines,BellDot,BookOpen,ChevronRight} from 'lucide-react';
 import {activityHref} from './github-activity.mjs';
+import {planningDocumentHref} from './planning-source.mjs';
 import {taskHref} from './task-workspace.mjs';
 import {verifierRunHref} from './verifier-routes.mjs';
 import {AskLauncher} from './ask-launcher.jsx';
@@ -72,15 +73,18 @@ function sourceDescription(record) {
 }
 function SourceList({result,projection,onNavigate,max=12,collapsed=false}) {
   const byId=new Map((projection?.input?.evidence??[]).map(evidence=>[evidence.id,evidence.record]));
-  const titles=new Map((result?.presentation?.sources??[]).map(source=>[source.id,source.title]));
+  const presentations=new Map((result?.presentation?.sources??[]).map(source=>[source.id,source]));
   if(!result?.sources?.length) return null;
   return <details className="ecc-command-sources" open={!collapsed&&!result.value||undefined}><summary>Sources ({collapsed?Math.min(max,result.sources.length):result.sources.length})</summary>
     <ul>{result.sources.slice(0,max).map(source=>{
       const record=byId.get(source.id)??{};
       const {subject,detail}=sourceDescription(record);
-      const label=subject??titles.get(source.id)??(source.type==='overview'?'Engineering briefing':source.type+' '+(source.type==='commit'?short(source.canonicalId):source.canonicalId));
-      const href=sourceLink(source,record);
-      return <li key={source.id+source.canonicalId}>{href?<a href={href} onClick={onNavigate}>{label}</a>:<strong>{label}</strong>}
+      const metadata=presentations.get(source.id);
+      const label=(source.type==='planning-document'?metadata?.title:subject??metadata?.title)??(source.type==='overview'?'Engineering briefing':source.type+' '+(source.type==='commit'?short(source.canonicalId):source.canonicalId));
+      const external=source.type==='planning-document'&&planningDocumentHref(source.canonicalId,metadata?.document);
+      const href=external||sourceLink(source,record);
+      return <li key={source.id+source.canonicalId}>{href?<a href={href}
+        {...(external?{target:'_blank',rel:'noreferrer'}:{onClick:onNavigate})}>{label}</a>:<strong>{label}</strong>}
         {detail&&<small>{detail}</small>}</li>;
     })}</ul></details>;
 }

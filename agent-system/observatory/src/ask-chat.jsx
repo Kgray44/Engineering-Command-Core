@@ -55,7 +55,7 @@ function Answer({turn,renderSources,onRetry,onHelpful}) {
     {onRetry&&<button type="button" className="ecc-chat-action" onClick={()=>onRetry(turn)}>Try again</button>}
   </div>;
   const result=live?analysis:projection;
-  const {answer,keyPoints=[],nextStep,limitation}=result.presentation?.reply??result.value;
+  const {answer,keyPoints=[],sections=[],nextStep,limitation}=result.presentation?.reply??result.value;
   const title=result.presentation?.heading??result.value?.title;
   const metrics=result.presentation?.metrics??[];
   return <article className="ecc-chat-reply" aria-label={live?(analysis.synthetic?'Synthetic answer':'OpenAI answer'):'Recorded answer'}>
@@ -66,6 +66,11 @@ function Answer({turn,renderSources,onRetry,onHelpful}) {
         <dd>{cards.format(value)}{unit==='minutes'&&<small> min</small>}</dd></div>)}
     </dl>}
     {keyPoints.length>0&&<ul className="ecc-chat-points">{keyPoints.map((line,index)=><li key={index}>{line}</li>)}</ul>}
+    {sections.length>0&&<div className="ecc-chat-sections">{sections.map(({heading,body,points},index)=><section key={index}>
+      <h4>{heading}</h4>
+      {body&&<p>{body}</p>}
+      {points.length>0&&<ul className="ecc-chat-points">{points.map((point,i)=><li key={i}>{point}</li>)}</ul>}
+    </section>)}</div>}
     {nextStep&&<p className="ecc-chat-next"><strong>Next step</strong> {nextStep}</p>}
     {limitation&&<p className="ecc-chat-limit">{limitation}</p>}
     <footer className="ecc-chat-response-footer">
@@ -73,7 +78,8 @@ function Answer({turn,renderSources,onRetry,onHelpful}) {
       <div className="ecc-chat-answer-actions">
         <button type="button" className="ecc-chat-action" onClick={()=>{
           const values=metrics.map(item=>item.label+': '+cards.format(item.value)+(item.unit==='minutes'?' min':''));
-          const report=[title,answer,...values,...keyPoints,nextStep,limitation].filter(Boolean).join('\n\n');
+          const details=sections.map(({heading,body,points})=>[heading,body,...points].filter(Boolean).join('\n'));
+          const report=[title,answer,...values,...keyPoints,...details,nextStep,limitation].filter(Boolean).join('\n\n');
           navigator.clipboard.writeText(report).then(()=>setFeedback('Copied.'),()=>setFeedback('Copy unavailable.'));
         }}>Copy answer</button>
         {analysis.id&&<button type="button" className="ecc-chat-action" onClick={async()=>{

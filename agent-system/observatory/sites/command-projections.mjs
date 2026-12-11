@@ -3,6 +3,7 @@ import { readTaskRows, storedTaskDispatch } from './task-engine.mjs';
 import { readObservedTurnUsage } from '../src/engineering-token-accounting.mjs';
 import { peekGitHub } from './github-cache.mjs';
 import { activityHref } from '../src/github-activity.mjs';
+import { planningRepository } from '../src/planning-source.mjs';
 import { taskHref } from '../src/task-workspace.mjs';
 import { verifierRunHref } from '../src/verifier-routes.mjs';
 import { briefingWindow,groupAttention,projectRecommendations,summarizeEvents } from './command-facts.mjs';
@@ -51,9 +52,11 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
     if (['rejected','missing','unverified'].includes(snapshot.api?.authentication)) return null;
     return snapshot;
   });
-  async function listProjects(id) {
-    const response=await projectOperation({db,owner,namespace,application,body:id?{op:'get',id}:{op:'list'}});
-    return response.status===200?response.body:null;
+  function listProjects(id) {
+    return readOnce('project:'+String(id??''),async()=>{
+      const response=await projectOperation({db,owner,namespace,application,body:id?{op:'get',id}:{op:'list'}});
+      return response.status===200?response.body:null;
+    });
   }
   const verification=async task=>all(
     'SELECT id,task_id,attempt_id,revision,state,updated_at,report_digest FROM verifier_reviews WHERE owner_id=? AND namespace=? AND repository=? AND task_id=? ORDER BY updated_at DESC LIMIT 12',repository,task);
@@ -231,7 +234,7 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
       const tasks=await listTasks();
       const target=tasks.find(task=>task.id===taskId);
       const terms=[question,target?.title,target?.objective].filter(Boolean).join(' ').toLowerCase();
-      const common=new Set(['what','which','task','tasks','show','work','with','this','that','when','related','should','currently','happened']);
+      const common=new Set(['what','which','task','tasks','show','work','with','this','that','when','related','should','currently','happened','details','detail','tell','everything','about']);
       const words=[...new Set(terms.match(/[a-z0-9_-]{4,}/g)??[])].filter(word=>!common.has(word)).slice(0,24);
       return wideList(tasks.filter(task=>task.id!==target?.id).map(task=>{
         const search=[task.title,task.objective,task.state,task.id].join(' ').toLowerCase();
@@ -260,6 +263,14 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
     verification:async({id})=>(await verification(id)).map(row=>({...row,href:verifierRunHref(row.id,row.task_id)})),
     delivery:({id})=>delivery(id),
     repository:()=>repositoryOverview(),
+    'planning-docs':async({question,priorPlanningQuestion,projectId,taskId})=>{
+      if(repository.toLowerCase()!==planningRepository.toLowerCase()||!changes) return null;
+      const [detail,task]=await Promise.all([
+        projectId?listProjects(projectId):null,
+        taskId?listTasks().then(tasks=>tasks.find(item=>item.id===taskId)):null,
+      ]);
+      return changes.read('planning-docs',{question,priorPlanningQuestion,labels:[task?.title,detail?.project?.name]});
+    },
     'recent-pulls':async({question,withChecks})=>{
       const github=await readGitHub();
       const mergedOnly=/\b(?:latest|recent|recently|last)\s+merged\b|\bwhat\s+(?:was\s+)?merged\b/i.test(question);
