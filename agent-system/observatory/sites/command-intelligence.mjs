@@ -150,8 +150,7 @@ function withoutLinks(key,value) {
   return ['href','url','asOf','observedAt','changesObservedAt'].includes(key)?undefined:value;
 }
 
-export async function prepareCommand({kind,reads,subject}) {
-
+export async function prepareCommand({kind,reads,subject,fitsTextInput}) {
   const chat=kind==='ask';
   const conversation=chat?{question:redactText(subject.question),history:safeChatHistory(subject.history)}:null;
   const responseDepth=chat?answerDepth(conversation.question):null;
@@ -185,15 +184,28 @@ export async function prepareCommand({kind,reads,subject}) {
   const missing=packets.filter(packet=>!packet.sources.length).map(packet=>packet.kind);
   if (!sources.length) return null;
   const recentPulls=packets.some(packet=>packet.kind==='recent-pulls'&&packet.sources.length>0);
-  const pullSummary=recentPulls?summarizeRecentPulls(conversation.question,evidence):null;
+  const blockers=packets.find(packet=>packet.kind==='blockers')?.data;
+  const recordedReply=blockers?blockerReply(blockers):null;
+  let pullSummary;
+  const makeInput=(evidenceTruncated=false)=>{
+    pullSummary=recentPulls?summarizeRecentPulls(conversation.question,evidence):null;
+    return { ...(chat?{...conversation,responseDepth,metrics:chatMetrics(evidence)}:{}), evidence, missing,
+      ...(blockers?{blockerScope:blockers.project?'selected project, direct Tasks':'workspace, no project selected'}:{}),
+      ...(pullSummary?{pullRequestCounts:pullSummary.counts}:{}),
+      ...(evidenceTruncated?{evidenceTruncated:true}:{}) };
+  };
+  let input=makeInput();
+  // Preserve earlier, more relevant packets and rebuild metrics for the retained evidence.
+  while(chat&&fitsTextInput&&sources.length>1&&!fitsTextInput(input,sources.map(ref=>ref.id))) {
+    const removed=sources.pop();
+    evidence.pop();
+    delete documentLocations[removed.id];
+    input=makeInput(true);
+  }
   const workspaceOverview=chat&&isWorkspaceOverview(conversation.question);
   const hasPlanningDocs=Object.keys(documentLocations).length>0;
   const summary=pullSummary??(workspaceOverview?workspaceSummary(evidence):null);
-  const blockers=packets.find(packet=>packet.kind==='blockers')?.data;
-  const recordedReply=blockers?blockerReply(blockers):null;
-  return {input:{ ...(chat?{...conversation,responseDepth,metrics:chatMetrics(evidence)}:{}), evidence, missing,
-      ...(blockers?{blockerScope:blockers.project?'selected project, direct Tasks':'workspace, no project selected'}:{}),
-      ...(pullSummary?{pullRequestCounts:pullSummary.counts}:{}) },
+  return {input,
     ...(recordedReply?{heading:recordedReply.heading,recordedReply}:{}),
     ...(workspaceOverview?{heading:'Workspace overview'}:{}),
     ...(recentPulls?{heading:pullChatHeading(conversation.question)}:{}),
@@ -211,7 +223,7 @@ export function registerCommandIntelligence(registry,{readOptions=()=>({})}={}) 
   const planningByRequest=new WeakMap();
   for(const [id,[label,tier,kind,subjectSchema,prompt]] of Object.entries(definitions)) {
     const chat=id==='INT-08';
-    registry.register({id,label,tier,group:'command',promptVersion:chat?7:id==='INT-09'?2:1,schemaVersion:chat?4:1,subjectSchema,
+    registry.register({id,label,tier,group:'command',promptVersion:chat?8:id==='INT-09'?2:1,schemaVersion:chat?4:1,subjectSchema,
       prompt:factsPrompt+' '+prompt,outputSchema:chat?chatOutput:id==='INT-17'?changelog:advice,
       acceptOutput(value,prepared,refs) {return Array.isArray(refs)&&refs.length>0&&(!chat||acceptChat(value,prepared,refs));},
       ...(chat?{present:presentChat,referenceIds:(_value,prepared)=>prepared.summary?.refs??[]}:{}),
@@ -229,7 +241,7 @@ export function registerCommandIntelligence(registry,{readOptions=()=>({})}={}) 
           options.planningMemo=planningByRequest.get(context.readContext);
         }
 
-        return prepareCommand({kind,subject,reads:commandReads({db,scope,...options,
+        return prepareCommand({kind,subject,fitsTextInput:context.fitsTextInput,reads:commandReads({db,scope,...options,
           // Read the same interval twice, while still fetching fresh records for revalidation.
           ...((chat||kind==='attention')?{now:context.requestedAt}:{}),
           changes:options.fetcher?createChangeReader({db,scope,signal,...options}):null})});
