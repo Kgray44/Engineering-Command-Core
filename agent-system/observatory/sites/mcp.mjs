@@ -9,6 +9,9 @@ import { integrationAccess, integrationOperation, integrationWorkerOps } from '.
 import { githubIntegration } from './github-integration.mjs';
 import { integrationCIRerunner } from './ci-controls.mjs';
 import { verifierOperation } from './verifier.mjs';
+import { augmentExecutionClaim } from './execution-claim.mjs';
+import { executionScope } from './execution-routes.mjs';
+import { reconcileEngineeringLessons } from './engineering-memory.mjs';
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const tools=[
  {name:'delivery_v1',description:'Advance one eligible independently reviewed Task using the live repository defaults. A dedicated delivery credential is required.',
@@ -38,7 +41,8 @@ async function receipt(projection){
  const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),b=>b.toString(16).padStart(2,'0')).join('');
  return {generated_at:projection.generated_at,digest:'sha256:'+digest,records:projection.records.length,events:projection.events.length,authority:projection.authority,acceptance:'not-granted'};
 }
-export async function mcp(request,env,{validate,validateEvent,taskRevision,fetcher = fetch,application}){
+
+export async function mcp(request,env,{validate,validateEvent,taskRevision,fetcher = fetch,application,executionEnabled,executionInference,context}){
  const repository=application?.repository;
  const reply=(body,status=200)=>Response.json(body,{status,headers:{'cache-control':'private, no-store','x-content-type-options':'nosniff'}});
  const owner=request.headers.get('oai-authenticated-user-id');
@@ -95,6 +99,11 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
       await sha256(args.verifier_key)!==await sha256(env.OBSERVATORY_VERIFIER_WORKER_KEY)))
      return result({status:403,error:'Verifier credential required'},true);
    const response=await verifierOperation({db:env.DB,owner,namespace,repository,body:args.request,access:worker?'worker':'owner',taskValidate:validate});
+   if (worker && args.request.op==='report' && response.status===200 && context?.waitUntil && typeof executionEnabled==='function') {
+     const scope=executionScope(application,owner,namespace);
+     context.waitUntil(Promise.resolve().then(()=>executionEnabled({db:env.DB,scope})).then(enabled=>enabled?.memory &&
+       reconcileEngineeringLessons({db:env.DB,scope,taskId:response.body.review?.task_id})).catch(()=>{}));
+   }
    return result({status:response.status,...response.body},response.status>=400);
   }
   if(name==='task_engine_v1'){
@@ -116,6 +125,18 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
        access:{...integrationAccess(env,owner,namespace),ci_enabled:Boolean(rerunJob)},rerunJob,
        github:githubIntegration(fetcher,env.GITHUB_READ_TOKEN,undefined,undefined,repository),repository })
      : await taskOperation({ db: env.DB, owner, namespace, body: args.request, validate, access, revision: taskRevision, repository, projectAware:Boolean(application), cloudEnabled:env.OBSERVATORY_CODEX_CLOUD==='enabled', selectorsEnabled:env.OBSERVATORY_CODEX_SELECTORS==='enabled' });
+   if (application && access==='worker' && args.request?.op==='claim' && response.status===200 && response.body.claim && executionEnabled) {
+     const claim=response.body.claim;
+     const scope=executionScope(application,owner,namespace);
+     let fallback;
+     try {
+       response.body.claim=await Promise.race([
+         augmentExecutionClaim({db:env.DB,scope,claim,executionEnabled,infer:executionInference,
+           separateNotes:args.request.separate_execution_notes===true}).catch(()=>claim),
+         new Promise(resolve=>{ fallback=setTimeout(()=>resolve(claim),250); }),
+       ]);
+     } finally { clearTimeout(fallback); }
+   }
    return result({status:response.status,...response.body},response.status>=400);
   }
   if(name==='sync_task_telemetry'){

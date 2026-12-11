@@ -6,6 +6,8 @@ import {
   activityGroup, activityHref, activityId, activityState, githubItemHref, pullRepositoryTotals, runRepositoryTotal, searchActivity
 } from './github-activity.mjs';
 import { RunFailureInvestigation } from './failure-investigation.jsx';
+import { failedRun as investigationFailed } from './failure-investigation.mjs';
+import { CIExecutionIntelligence } from './execution-intelligence.jsx';
 import { CIControls } from './ci-controls.jsx';
 
 const EMPTY = [];
@@ -233,6 +235,12 @@ function ActivityDetails({ kind, id, group, headers, live, ui, investigation }) 
   return <>
     <div className="github-detail-actions">
       <a className="back" href={activityHref(kind)}><ArrowLeft size={15}/> {entityName(kind)}</a>
+      {detail?.kind==='run'&&detail.status==='completed'&&detail.workflow_id&&detail.head?.sha&&
+        <button type="button" className="quiet-button" onClick={()=>{
+          const target=document.getElementById('ci-execution-intelligence');
+          target?.querySelector('h3')?.focus({preventScroll:true});
+          target?.scrollIntoView({block:'start'});
+        }}>Investigate run</button>}
       {providerUrl && <a className="primary-button" href={providerUrl} target="_blank" rel="noreferrer">Open on GitHub <ArrowUpRight size={16}/></a>}
     </div>
     <Rise><Panel title={title} right={summary && <Status value={activityState(kind, summary) || 'unavailable'}/>}>
@@ -245,6 +253,9 @@ function ActivityDetails({ kind, id, group, headers, live, ui, investigation }) 
     {detail?.kind === 'run' && <RunDetails detail={detail} Panel={Panel} Rise={Rise} Status={Status}
       controls={<CIControls key={detail.id + ':' + detail.attempt} run={detail}
         headers={headers} live={live} repository={repository}/>}/>}
+    {detail?.kind === 'run' && detail.status==='completed' && !investigationFailed(detail) && <Rise><Panel title="Run logs">
+      <CIExecutionIntelligence key={detail.id+':'+detail.attempt} run={detail} headers={headers} canDiagnose={false}/>
+    </Panel></Rise>}
     {detail?.kind === 'run' && investigation && <RunFailureInvestigation key={detail.id + ':' + detail.attempt}
       run={detail} headers={headers} ui={ui} {...investigation}/>}
   </>;

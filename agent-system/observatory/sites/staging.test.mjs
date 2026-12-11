@@ -7,6 +7,9 @@ import { startStage } from './staging-fixture.mjs';
 import { applyMigrations, openPartition } from './sqlite-runtime.mjs';
 import { stageSnapshot } from './stage-snapshot.mjs';
 import { taskOperation } from './task-engine.mjs';
+import './execution-intelligence.test.mjs';
+import './engineering-memory.test.mjs';
+import './execution-routes.test.mjs';
 
 const owner = 'synthetic-staging-owner';
 const workerKey = 'w'.repeat(64);

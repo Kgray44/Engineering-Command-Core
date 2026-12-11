@@ -40,6 +40,13 @@ export function taskAttemptHref(id, attemptId) {
   return taskHref(id) + '?attempt=' + encodeURIComponent(attemptId).replaceAll('%3A', ':');
 }
 
+function decodeEvent(value) {
+  try {
+    const event = decodeURIComponent(value);
+    return /^(?:audit|trace):[a-zA-Z0-9_.-]{1,100}$/.test(event) ? event : null;
+  } catch { return null; }
+}
+
 export function parseTaskHref(hash) {
   if (hash === '#tasks') return { id: null };
   const work=/^#tasks\?work=([a-zA-Z]+)$/.exec(hash)?.[1];
@@ -48,6 +55,8 @@ export function parseTaskHref(hash) {
   const id = path.startsWith('#tasks/') && path.slice(7);
   if(!id || !idPattern.test(id)) return null;
   if(!hash.includes('?')) return {id};
+  const eventId = query?.startsWith('event=') && decodeEvent(query.slice(6));
+  if (eventId) return {id,eventId};
   const attemptId = query?.startsWith('attempt=') && query.slice(8);
   return attemptId && idPattern.test(attemptId) && hash === path+'?attempt='+attemptId ? {id,attemptId} : null;
 }

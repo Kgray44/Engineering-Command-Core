@@ -34,7 +34,7 @@ function ExecutorHeartbeat({taskId, attempt, state, audits}) {
   </div>;
 }
 
-export function TaskTimeline({task,canonical,github,telemetrySource,attempts,events,audits,evidence,records,executorAttempt,executorState,onOpenAttempt}) {
+export function TaskTimeline({task,canonical,github,telemetrySource,attempts,events,audits,evidence,records,executorAttempt,executorState,onOpenAttempt,requestedEvent}) {
   const reduce=useReducedMotion();
   const known=useMemo(()=>taskEngineeringActivity({task,canonical,attempts,audits,evidence,events,github,telemetrySource}),[task,canonical,attempts,audits,evidence,events,github,telemetrySource]);
   const items=useMemo(()=>buildTaskTimeline({task,attempts,events,audits,evidence,records,engineeringEvents:known.events,telemetrySource}),
@@ -46,6 +46,7 @@ export function TaskTimeline({task,canonical,github,telemetrySource,attempts,eve
   const [limit,setLimit]=useState(14);
   const focusDetails=useRef(false);
   const heading=useRef(null);
+  const lastRequest=useRef(null);
   const query=criteria.query?.trim().toLowerCase();
   const activeFilters=Object.entries(criteria).filter(([field,value])=>field!=='query'&&value).length;
   const visible=items.filter(item=>{
@@ -74,6 +75,18 @@ export function TaskTimeline({task,canonical,github,telemetrySource,attempts,eve
     focusDetails.current=false;
     focusEventDetails();
   },[activeId,reduce]);
+  useEffect(()=>{
+    if (!requestedEvent) { lastRequest.current=null; return; }
+    if (lastRequest.current===requestedEvent) return;
+    const index=items.findIndex(item=>item.id===requestedEvent);
+    if (index===-1) return;
+    lastRequest.current=requestedEvent;
+    setFilter('All');
+    setCriteria({});
+    setLimit(Math.max(14,index+1));
+    if (activeId===requestedEvent) focusEventDetails();
+    else { focusDetails.current=true; setSelected(requestedEvent); }
+  },[items,requestedEvent,activeId]);
   function open(id){
     if(id===activeId){
       focusEventDetails();

@@ -3,6 +3,10 @@ import { resolvePriceCard } from './intelligence/pricing.mjs';
 import { createOpenAIProvider } from './intelligence/provider.mjs';
 import { intelligenceRoute } from './intelligence/routes.mjs';
 import { createIntelligenceService } from './intelligence/service.mjs';
+import { createIntelligenceStore } from './intelligence/store.mjs';
+import { registerExecutionCapabilities } from './intelligence/execution.mjs';
+import { createExecutionRuntime } from './execution-runtime.mjs';
+import { executionIntelligencePath } from './execution-routes.mjs';
 import { registerTaskIntelligence } from './task-intelligence.mjs';
 import { registerVerifierIntelligence } from './verifier-intelligence-capabilities.mjs';
 import { applicationId, repositoryName, uuid } from './application-config.mjs';
@@ -61,8 +65,13 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
   const registry = createCapabilityRegistry();
   registerTaskIntelligence(registry);
   registerVerifierIntelligence(registry);
+  registerExecutionCapabilities(registry);
   for (const register of intelligenceRegistrars) register(registry);
   const intelligence = createIntelligenceService({ registry, priceCard: resolvePriceCard(intelligencePriceCard) });
+  const execution = createExecutionRuntime({service:intelligence,store:(db,scope)=>createIntelligenceStore(db,scope,intelligence.priceCard)});
+  const providerFor = (env,namespace) => intelligenceProvider ?? createOpenAIProvider({
+    apiKey: namespace === 'live' ? env.ECC_INTELLIGENCE_OPENAI_API_KEY : undefined,
+  });
   const byId = new Map();
   const byOrigin = new Map();
   const bindings = new Set();
@@ -79,7 +88,9 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
     bindings.add(binding);
     repositories.add(repository.toLowerCase());
     const application = Object.freeze({ id, name, repository, portfolio_id: portfolio.id });
-    const worker = createWorker({ ...workerOptions, browserCIMutations: !trustedWorkerIngress, assets: config.assets ?? workerOptions.assets, application });
+    const worker = createWorker({ ...workerOptions, browserCIMutations: !trustedWorkerIngress,
+      assets: config.assets ?? workerOptions.assets, application, executionEnabled:execution.enabled,
+      executionInference:execution.inference(undefined) });
     const runtime = { application, worker, binding };
     byId.set(id, runtime);
     byOrigin.set(origin, runtime);
@@ -184,7 +195,7 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
       method: 'POST', headers: { [identityHeader]: owner, 'content-type': 'application/json' },
       body: JSON.stringify({ ...message, params: { name, arguments: params } }),
     });
-    return runtime.worker.fetch(forwarded, scoped);
+    return runtime.worker.fetch(forwarded, scoped, context);
   }
 
   return {
@@ -270,9 +281,7 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
             applicationId: originRuntime.application.id, repository: originRuntime.application.repository, owner, namespace,
           });
           // The inference secret stays at this owner-facing composition boundary.
-          const provider = intelligenceProvider ?? createOpenAIProvider({
-            apiKey: namespace === 'live' ? env.ECC_INTELLIGENCE_OPENAI_API_KEY : undefined,
-          });
+          const provider = providerFor(env,namespace);
           return await intelligenceRoute({ request, db: scoped.DB, scope, service: intelligence, provider,
             readContext: namespace === 'live' ? { fetcher: workerOptions.fetcher ?? fetch, readToken: scoped.GITHUB_READ_TOKEN }
               : intelligenceProvider?.synthetic ? { fetcher: workerOptions.fetcher } : undefined,
@@ -296,7 +305,13 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
           const result = await project(originRuntime, scoped, owner, request.headers.get('x-observatory-verification') ?? undefined, body);
           return response(result.body, result.status);
         }
-        return originRuntime.worker.fetch(request, scoped);
+        if (url.pathname === executionIntelligencePath && request.method==='POST') {
+          const verification = request.headers.get('x-observatory-verification');
+          if (verification !== null && !uuid.test(verification)) return error('Invalid verification namespace',400);
+          const namespace = verification ? 'verification:' + verification : 'live';
+          return originRuntime.worker.fetch(request, scoped, context, execution.inference(providerFor(env,namespace)));
+        }
+        return originRuntime.worker.fetch(request, scoped, context);
       } catch {
         return error('Engineering data temporarily unavailable. Read current state before retrying writes.', 503);
       }
