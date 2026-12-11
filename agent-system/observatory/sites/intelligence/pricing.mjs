@@ -56,5 +56,6 @@ export function selectModel(settings, capability, escalation) {
   if (expensive && !settings.escalation) return null;
   const effort = base.effort === 'none' && ROUTABLE_MODELS.indexOf(id) >= 2 ? 'low' : base.effort;
   const inputTokens = Math.max(base.inputTokens, capability.inputTokens ?? base.inputTokens);
-  return { ...base, id, effort, inputTokens, escalated: Boolean(escalation || expensive) };
+  const maxOutputTokens = Math.max(base.maxOutputTokens, capability.maxOutputTokens ?? base.maxOutputTokens);
+  return { ...base, id, effort, inputTokens, maxOutputTokens, escalated: Boolean(escalation || expensive) };
 }
