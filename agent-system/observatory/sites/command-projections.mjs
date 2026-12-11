@@ -94,6 +94,21 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
       coverage:'Direct records and canonical subtree totals. Detailed Task rows describe direct Project membership.',
     };
   };
+  async function blockers(projectId) {
+    const detail=projectId?await listProjects(projectId):null;
+    if(projectId&&!detail) return null;
+    const tasks=detail?.tasks??await listTasks();
+    const names=new Map(tasks.map(task=>[task.id,task.title]));
+    const milestones=new Map((detail?.dependencies??[]).map(item=>[item.milestone_id,item.name]));
+    const blocked=tasks.filter(task=>task.state==='blocked'||task.blockers.length>0);
+    return {project:detail?{id:detail.project.id,name:detail.project.name,version:detail.project.version}:null,
+      total:blocked.length,tasks:wideList(blocked,8).map(task=>({
+        id:task.id,title:bounded(task.title),state:task.state,version:task.version,
+        blockers:wideList(task.blockers,5).map(blocker=>({...blocker,
+          name:bounded(blocker.type==='task'?names.get(blocker.id):blocker.type==='milestone'?milestones.get(blocker.id):null)})),
+      }))};
+  }
+  const recentInterval=()=>({start:new Date(Date.parse(timestamp)-86_400_000).toISOString(),end:timestamp,timezone:'UTC'});
   async function usageFor(interval) {
     const rows=await all("SELECT t.task_id,t.received_at,CASE WHEN LENGTH(t.payload)<=262144 THEN t.payload END AS payload FROM task_telemetry t JOIN proposals p USING (owner_id,namespace,task_id) WHERE t.owner_id=? AND t.namespace=? AND t.received_at>=? ORDER BY t.received_at DESC LIMIT 21",interval.start);
     const totals={input:0,cached:0,output:0,reportedTurns:0};
@@ -195,7 +210,13 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
       runs,coverage:'Recent cached GitHub activity. Run elapsed time includes queue and execution.'};
   }
   const lookup={
-    overview:()=>overview({start:new Date(Date.parse(timestamp)-86_400_000).toISOString(),end:timestamp,timezone:'UTC'}),
+    overview:()=>overview(recentInterval()),
+    attention:async({problemsOnly})=>{
+      const data=await overview(recentInterval());
+      return {items:problemsOnly?data.attention.filter(({kind})=>kind!=='owner'):data.attention,
+        truncated:data.coverage.truncated,problemsOnly};
+    },
+    blockers:({projectId})=>blockers(projectId),
     briefing:subject=>overview(briefingWindow(subject)),
     projects:async()=>{
       const data=await listProjects();

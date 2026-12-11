@@ -1,4 +1,4 @@
-import { summarizeRecentPulls } from './ask-chat.mjs';
+import { needsFailureContext, selectChatReads, summarizeRecentPulls } from './ask-chat.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { briefingWindow, groupAttention, summarizeEvents, projectRecommendations, selectAskOperations } from './command-facts.mjs';
@@ -263,7 +263,8 @@ test('latest pull request answers survive unrelated GitHub refreshes and revalid
     'Show the performance of the latest PRs','Show the files these PRs modified']) {
     assert.equal(summarizeRecentPulls(explanation,evidence),null);
   }
-  const ask=()=>stage.run(path,{op:'analyze',capability:'INT-08',subject:{question},operationId:crypto.randomUUID()});
+  const ask=(prompt=question)=>stage.run(path,{op:'analyze',capability:'INT-08',
+    subject:{question:prompt},operationId:crypto.randomUUID()});
   const result=(await ask()).body;
   assert.equal(result.state,'READY',JSON.stringify(result));
   assert.deepEqual(result.sources.map(({type,canonicalId})=>[type,canonicalId]),[['pull','48'],['pull','47']]);
@@ -276,6 +277,10 @@ test('latest pull request answers survive unrelated GitHub refreshes and revalid
     nextStep:'Open PR #47 ([unrelated]).',
     limitation:'Change summaries come from the PR listings.',
   });
+  const quickOverview=(await ask('Give me a quick overview of the latest pull requests.')).body;
+  assert.equal(quickOverview.state,'READY');
+  assert.deepEqual(quickOverview.presentation.metrics,result.presentation.metrics);
+  assert.equal(summarizeRecentPulls('Give me a quick overview of why these PRs changed',evidence),null);
   const followUp=(await stage.run(path,{op:'analyze',capability:'INT-08',operationId:crypto.randomUUID(),
     subject:{question:'Which of those are already merged?',history:[{question,reply:result.value.answer}]}})).body;
   assert.equal(followUp.state,'READY',JSON.stringify(followUp));
@@ -296,7 +301,126 @@ test('latest pull request answers survive unrelated GitHub refreshes and revalid
   assert.deepEqual(explanation.presentation.metrics,[]);
   amended=true;
   assert.equal((await ask()).body.state,'STALE');
-  assert.equal(generated,5);
+  assert.equal(generated,6);
+});
+
+test('Attention analysis tracks actual issues and ignores unrelated heartbeat refreshes',async t=>{
+  const part=openPartition(':memory:');
+  t.after(()=>part.sqlite.close());
+  applyMigrations(part.sqlite);
+  const owner='synthetic-staging-owner',namespace='live';
+  part.sqlite.prepare('INSERT INTO application_partition VALUES (1,?,?,?)').run('aetherwake','synthetic/observatory','engineering');
+  const now=Date.now();
+  part.sqlite.prepare('INSERT INTO task_worker_liveness (owner_id,namespace,worker_id,seen_at,state) VALUES (?,?,?,?,?)')
+    .run(owner,namespace,'fixture-worker',now-500,'idle');
+  const integrationId=crypto.randomUUID(), taskId='task_'+crypto.randomUUID();
+  const changedAt=new Date(now-120_000).toISOString();
+  part.sqlite.prepare("INSERT INTO integration_runs VALUES (?,?,?,?,?,? ,45,'blocked',1,?,?,?)")
+    .run(owner,namespace,integrationId,taskId,crypto.randomUUID(),'a'.repeat(40),changedAt,
+      JSON.stringify({evidence:{reason:'permission'}}),JSON.stringify({operation_id:crypto.randomUUID(),at:changedAt,kind:'inspect',state:'blocked'}));
+  let amended=false;
+  const provider=createMockProvider(({input,sources})=>{
+    assert.equal(input.evidence.length,2);
+    assert.deepEqual(input.evidence.map(({record})=>record.title),['Current attention items','Pull request #45']);
+    assert.equal(input.evidence[1].record.kind,'authorization');
+    assert.equal(input.evidence[1].record.mandatory,true);
+    assert.ok(input.evidence.every(({record})=>!record.workers&&!record.usage&&!record.interval));
+    part.sqlite.prepare('UPDATE task_worker_liveness SET seen_at=?,state=? WHERE worker_id=?').run(now+100,'running','fixture-worker');
+    part.sqlite.prepare('UPDATE integration_runs SET record=?,version=version+1,updated_at=?,event=? WHERE id=?')
+      .run(JSON.stringify({evidence:{reason:amended?'policy':'permission'} }),new Date(now).toISOString(),
+        JSON.stringify({operation_id:crypto.randomUUID(),at:changedAt,kind:'inspect',state:'blocked'}),integrationId);
+    return {output:{data:{observations:['Pull request #45 requires authorization [s2].'],
+      interpretation:[],suggestedActions:[],missingEvidence:[],uncertainty:''},refs:[sources[1]]}};
+  });
+  const stage=await startStage(part,{intelligenceProvider:provider});
+  t.after(()=>stage.close());
+  const path='/api/intelligence';
+  assert.equal((await stage.run(path,{op:'update_settings',revision:0,settings:{...DEFAULT_SETTINGS,
+    enabled:true,consent:true,enabledGroups:{command:true},enabledCapabilities:{'INT-09':true}}})).status,200);
+  const ask=()=>stage.run(path,{op:'analyze',capability:'INT-09',subject:{},operationId:crypto.randomUUID()});
+  const stable=(await ask()).body;
+  assert.equal(stable.state,'READY',JSON.stringify(stable));
+  assert.equal(stable.sources[0].canonicalId,taskId);
+  assert.equal(stable.presentation.advice.observations[0],'Pull request #45 requires authorization.');
+  amended=true;
+  assert.equal((await ask()).body.state,'STALE');
+});
+
+test('Ask scopes quick overviews, blocker fallbacks and unresolved failure references',async t=>{
+  const part=openPartition(':memory:');
+  t.after(()=>part.sqlite.close());
+  applyMigrations(part.sqlite);
+  part.sqlite.prepare('INSERT INTO application_partition VALUES (1,?,?,?)').run('aetherwake','synthetic/observatory','engineering');
+  let calls=0;
+  const provider=createMockProvider(({input,sources})=>{
+    calls++;
+    if(input.blockerScope) return {output:{data:{title:'Bad draft',answer:'An unsupported draft.',keyPoints:[],
+      metricIds:['outside'],nextStep:'',limitation:''},refs:[sources[0]]}};
+    if(input.question==='Have we encountered this failure before?') {
+      const task=input.evidence.find(({type})=>type==='task');
+      assert.equal(task.record.title,'Watchglass Parallax validation');
+      assert.ok(input.missing.includes('memory'));
+      return {output:{data:{title:'Watchglass Parallax validation',answer:'The records identify Watchglass Parallax validation. No historical match is available.',
+        keyPoints:[],metricIds:[],nextStep:'',limitation:''},refs:[task.id]}};
+    }
+    assert.equal(input.evidence[0].type,'overview');
+    assert.ok(!input.missing.includes('task-search'));
+    return {output:{data:{title:'Quick overview',answer:'No Tasks are currently active.',
+      keyPoints:[],metricIds:[],nextStep:'',limitation:''},refs:[sources[0]]}};
+  });
+  const stage=await startStage(part,{intelligenceProvider:provider});
+  t.after(()=>stage.close());
+  const path='/api/intelligence';
+  assert.equal((await stage.run(path,{op:'update_settings',revision:0,settings:{...DEFAULT_SETTINGS,
+    enabled:true,consent:true,enabledGroups:{command:true},enabledCapabilities:{'INT-08':true}}})).status,200);
+  const ask=subject=>stage.run(path,{op:'analyze',capability:'INT-08',subject,operationId:crypto.randomUUID()});
+  const overview=(await ask({question:'Give me a quick overview'})).body;
+  assert.equal(overview.state,'READY',JSON.stringify(overview));
+  assert.deepEqual(overview.presentation.metrics.map(({label,value})=>[label,value]),
+    [['Active Tasks',0],['Blocked Tasks',0],['Completed in 24h',0]]);
+  const blockerQuestion='What is blocking this project?';
+  assert.equal((await ask({question:blockerQuestion})).body.state,'INVALID_OUTPUT');
+  const fallback=(await stage.run(route,{question:blockerQuestion})).body;
+  assert.equal(fallback.state,'READY');
+  assert.equal(fallback.presentation.heading,'Workspace blockers');
+  assert.equal(fallback.presentation.reply.answer,'No project is selected. No blocked Tasks are recorded in the workspace.');
+
+  const ambiguous='Have we encountered this failure before?';
+  assert.equal((await ask({question:ambiguous})).body.state,'SOURCE_UNAVAILABLE');
+  assert.equal(needsFailureContext({question:ambiguous,history:[{question:'How many failures happened last week?'}]}),true);
+  assert.equal(needsFailureContext({question:'Have we seen this before?'}),true);
+  const namedPrior={question:ambiguous,history:[{question:'Why did the Parallax animation fail?'}]};
+  assert.equal(needsFailureContext(namedPrior),false);
+  assert.ok(selectChatReads(namedPrior).every(operation=>operation.searchQuestion.includes('Parallax animation')));
+
+  const clarification=(await stage.run(route,{question:ambiguous})).body;
+  assert.equal(clarification.presentation.heading,'Which failure?');
+  assert.deepEqual(clarification.sources,[]);
+  assert.equal(calls,2);
+
+  const create=await stage.run('/api/projects',{op:'create',id:projectId,fields:{name:'Watchglass',objective:'Validate the rendering pipeline'}});
+  assert.equal(create.status,201);
+  const gate=crypto.randomUUID(), dependency=crypto.randomUUID();
+  assert.equal((await stage.run('/api/projects',{op:'create',id:dependency,
+    fields:{name:'Animation runtime',objective:'Qualify the animation runtime'}})).status,201);
+  assert.equal((await stage.run('/api/projects',{op:'milestone',id:dependency,milestone_id:gate,status:'planned',
+    name:'Animation runtime qualification',acceptance:'Record the qualified runtime'})).status,201);
+  const registration=await stage.run('/api/projects',{op:'register_task',id:projectId,operation_id:crypto.randomUUID(),
+    fields:{title:'Watchglass Parallax validation',objective:'Verify the Parallax animation behavior',
+      primary:'backend',profile_id:'backend',criteria:['Record the rendering outcome']}});
+  assert.equal(registration.status,201);
+  const taskId=registration.body.task.id;
+  assert.equal((await stage.run('/api/projects',{op:'milestone_gate',id:projectId,task_id:taskId,milestone_id:gate})).status,200);
+  assert.equal((await stage.run('/api/task-engine/v1',{op:'command',task_id:taskId,operation_id:crypto.randomUUID(),
+    expected_version:1,action:{type:'admit',executor:'codex'}})).status,200);
+  const scoped=(await stage.run(route,{question:blockerQuestion,projectId})).body;
+  assert.equal(scoped.presentation.heading,'Project blockers');
+  assert.match(scoped.presentation.reply.keyPoints[0],/Watchglass Parallax validation.*Animation runtime qualification/);
+  assert.ok(scoped.sources.some(source=>source.type==='task'&&source.canonicalId===taskId));
+  const named=(await ask({question:ambiguous,taskId})).body;
+  assert.equal(named.state,'READY',JSON.stringify(named));
+  assert.match(named.presentation.reply.answer,/Watchglass Parallax validation.*No historical match/);
+  assert.equal(calls,3);
 });
 
 test('shared service rejects missing and foreign refs and marks amended Project evidence stale', async t=>{

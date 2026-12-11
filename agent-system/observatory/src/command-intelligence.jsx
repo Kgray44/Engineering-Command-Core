@@ -87,7 +87,7 @@ function SourceList({result,projection,onNavigate,max=12,collapsed=false}) {
 function AnalysisResult({result,projection,onNavigate,headers}) {
   const [message,setMessage]=useState('');
   if (!result) return null;
-  const value=result.value;
+  const value=result.presentation?.advice??result.value;
   if (result.state!=='READY'||!value) return <p className="low" role="status">{textStates[result.state]??'Analysis could not be generated. The underlying records remain available.'}</p>;
   const labels={observations:'Observed facts',interpretation:'Interpretation',suggestedActions:'Suggested actions',missingEvidence:'Missing evidence'};
   return <div className="ecc-command-analysis" role="status">
@@ -158,7 +158,6 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
   const pending=useRef(null);
   const travel=useRef("closed");
   const sourceDestination=useRef(null);
-  const threadScope=useRef(null);
   const id=useId();
 
   function preset(text) {
@@ -247,7 +246,6 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
   function newChat() {
     pending.current?.abort();
     pending.current=null;
-    threadScope.current=null;
     setTurns([]);
     setQuestion('');
     setBusy(false);
@@ -255,16 +253,18 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
   }
   async function send(text,retryId) {
     if(demo||!text||pending.current||phase==='closing') return;
-    if(!threadScope.current) threadScope.current={
+    const retry=retryId?turns.find(turn=>turn.id===retryId):null;
+    const scope=retry?.scope??{
       ...(currentTaskId&&taskId.test(currentTaskId)?{taskId:currentTaskId}:{}),
       ...(projectId&&uuid.test(projectId)?{projectId}:{}),
     };
-    const prior=retryId?turns.slice(0,turns.findIndex(turn=>turn.id===retryId)):turns;
-    const history=prior.filter(turn=>turn.analysis?.state==='READY'||turn.projection?.state==='READY').slice(-3).map(turn=>({
+    const prior=retry?turns.slice(0,turns.indexOf(retry)):turns;
+    const history=prior.filter(turn=>turn.scope?.taskId===scope.taskId&&turn.scope?.projectId===scope.projectId&&
+      (turn.analysis?.state==='READY'||turn.projection?.state==='READY')).slice(-3).map(turn=>({
       question:[...turn.question].slice(0,420).join(''),
-      reply:[...(turn.analysis?.presentation?.reply?.answer??turn.analysis?.value?.answer??'')].slice(0,380).join(''),
+      reply:[...(turn.analysis?.presentation?.reply?.answer??turn.analysis?.value?.answer??turn.projection?.presentation?.reply?.answer??'')].slice(0,380).join(''),
     }));
-    const subject={question:text,history,...threadScope.current};
+    const subject={question:text,history,...scope};
     const turnId=retryId??crypto.randomUUID();
     const controller=new AbortController();
     pending.current=controller;
@@ -273,7 +273,7 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
     }
     if(retryId) updateTurn({analysis:null,projection:null});
     else {
-      setTurns(current=>[...current,{id:turnId,question:text}].slice(-40));
+      setTurns(current=>[...current,{id:turnId,question:text,scope}].slice(-40));
       setQuestion('');
     }
     setBusy(true);

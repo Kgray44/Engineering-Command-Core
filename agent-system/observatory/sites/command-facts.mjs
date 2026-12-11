@@ -70,7 +70,19 @@ export function projectRecommendations({project,tasks=[],milestones=[]}) {
   return result.slice(0,12);
 }
 
+export function isWorkspaceOverview(question) {
+  return /^(?:(?:please|(?:can|could|would) you|(?:give|show) me|provide)\s+)*(?:(?:a|an|the)\s+)?(?:(?:quick|brief|short|workspace)\s+)?(?:overview|summary)(?:\s+of\s+(?:(?:this|the|my|our)\s+)?(?:current\s+)?workspace)?[?.!]?$/i.test(question.trim());
+}
+
+const generalProblems=/^(?:what(?:'s| is) the problem|what are (?:the )?problems|(?:are there )?any (?:problems|issues))(?:\s+(?:here|right now))?[?.!]?$/i;
+const projectBlockers=/^(?:what(?:'s| is) blocking|what blockers affect)\s+(?:this|the|my|our)\s+project[?.!]?$/i;
+
 export function selectAskOperations(question, context={}) {
+  if (isWorkspaceOverview(question)) return [{kind:'overview'}];
+  if (projectBlockers.test(question.trim())) return [{kind:'blockers'}];
+  if (!context.taskId&&generalProblems.test(question.trim())) {
+    return context.projectId?[{kind:'project',id:context.projectId}]:[{kind:'attention',problemsOnly:true}];
+  }
   const result=[];
   const add=(kind,id)=>{ if(!result.some(item=>item.kind===kind&&item.id===id)) result.push(id?{kind,id}:{kind}); };
   const tasks = [...new Set(question.toLowerCase().match(new RegExp('\\b'+taskPattern+'\\b','g'))??[])].slice(0,2);

@@ -47,15 +47,18 @@ function Thinking() {
 function Answer({turn,renderSources,onRetry,onHelpful}) {
   const {analysis,projection}=turn;
   const [feedback,setFeedback]=useState('');
-  if(analysis.state!=='READY') return <div className="ecc-chat-fallback">
+  const live=analysis.state==='READY';
+  const recorded=projection?.state==='READY'&&projection.presentation?.reply;
+  if(!live&&!recorded) return <div className="ecc-chat-fallback">
     <p>{turn.status}</p>
     {projection?.state==='READY'&&renderSources(analysis,projection)}
     {onRetry&&<button type="button" className="ecc-chat-action" onClick={()=>onRetry(turn)}>Try again</button>}
   </div>;
-  const {answer,keyPoints=[],nextStep,limitation}=analysis.presentation?.reply??analysis.value;
-  const title=analysis.presentation?.heading??analysis.value.title;
-  const metrics=analysis.presentation?.metrics??[];
-  return <article className="ecc-chat-reply" aria-label={analysis.synthetic?'Synthetic answer':'OpenAI answer'}>
+  const result=live?analysis:projection;
+  const {answer,keyPoints=[],nextStep,limitation}=result.presentation?.reply??result.value;
+  const title=result.presentation?.heading??result.value?.title;
+  const metrics=result.presentation?.metrics??[];
+  return <article className="ecc-chat-reply" aria-label={live?(analysis.synthetic?'Synthetic answer':'OpenAI answer'):'Recorded answer'}>
     {title&&<h3 className="ecc-chat-answer-title">{title}</h3>}
     <p className="ecc-chat-answer-copy">{answer}</p>
     {metrics.length>0&&<dl className="ecc-chat-metrics">
@@ -66,7 +69,7 @@ function Answer({turn,renderSources,onRetry,onHelpful}) {
     {nextStep&&<p className="ecc-chat-next"><strong>Next step</strong> {nextStep}</p>}
     {limitation&&<p className="ecc-chat-limit">{limitation}</p>}
     <footer className="ecc-chat-response-footer">
-      {renderSources(analysis)}
+      {renderSources(analysis,live?null:projection)}
       <div className="ecc-chat-answer-actions">
         <button type="button" className="ecc-chat-action" onClick={()=>{
           const values=metrics.map(item=>item.label+': '+cards.format(item.value)+(item.unit==='minutes'?' min':''));

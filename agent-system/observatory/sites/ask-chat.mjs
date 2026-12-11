@@ -1,5 +1,5 @@
 import { redactText } from './intelligence/security.mjs';
-import { selectAskOperations } from './command-facts.mjs';
+import { isWorkspaceOverview, selectAskOperations } from './command-facts.mjs';
 
 const text=(maxLength,minLength=0)=>({type:'string',maxLength,minLength});
 const list=(items,maxItems)=>({type:'array',items,maxItems});
@@ -23,15 +23,37 @@ export const chatPrompt='Use conversation only to resolve what the current quest
   'Use plain text. Select up to three supplied metricIds for a useful numerical overview. Leave them empty for explanations without useful counts. Do not repeat metrics or pullRequestCounts in supporting points. '+
   'Include an actionable next step or a limitation only when it affects this answer. Return an empty string for either when absent. '+
   'Put supporting source aliases only in the structured refs array. The interface renders Sources links. Do not write source aliases or inline citations in any reply text. '+
+  'If a user refers to a failure or problem, name the recorded problem and keep different failures separate. If the records do not identify a unique problem, say so and ask which one. '+
+  'If a user asks whether it occurred before, say whether there is a named historical match. Missing history does not prove it never happened. '+
+  'Use blockerScope to identify whether blockers refer to a selected project or the workspace. Say if no project is selected and never guess which one the user means. '+
   'If a user asks to act, describe what they can do in ECC.';
+
+const bareFailureReference=/^(?:(?:have we|did we)\s+(?:encounter(?:ed)?|seen?|hit|had|fixed|run into|ran into)\s+(?:this|that|these|those|the same)(?:\s+(?:failures?|problems?|issues?|errors?))?\s+before|(?:has|had|did)\s+(?:this|that|the same)\s+(?:failure|problem|issue|error)\s+(?:happen(?:ed)?|occur(?:red)?)\s+before)[?.!]?$/i;
+const failureWords=/\b(?:fail\w*|problems?|issues?|errors?)\b/i;
+const namedReference=/\b(?:task_[a-f0-9-]{36}|(?:pr|pull request|ci run|run)\s+#?\d+)\b|["“][^"”]{3,80}["”]/i;
+const namedFailure=/^(?:why did|what caused)\s+(?:the\s+)?(?!(?:this|that|it|these|those)\b)[^.!?]{3,80}\s+(?:fail(?:ed)?|crash(?:ed)?)[?.!]?$/i;
+
+function priorFailureQuestion(history) {
+  return history.map(turn=>turn.question).reverse().find(question=>failureWords.test(question)&&
+    (namedReference.test(question)||namedFailure.test(question.trim())));
+}
+
+export function needsFailureContext({question,history=[],taskId,projectId}) {
+  return !taskId&&!projectId&&bareFailureReference.test(question.trim())&&!priorFailureQuestion(history);
+}
 
 export function selectChatReads(subject) {
   const {question,history=[]}=subject;
+  const priorFailure=bareFailureReference.test(question.trim())?priorFailureQuestion(history):null;
   const previous=history.map(turn=>turn.question).join(' ');
   const explicit=/\b(?:task_[a-f0-9-]{36}|(?:pr|pull request|ci run|run)\s+#?\d+)\b/i.test(question);
   const implicit=/\b(?:it|they|them|those|these|that|there|ones?|which|why|more|breakdown)\b/i.test(question);
-  const target=previous&&implicit&&!explicit ? question+' '+previous : question;
-  return selectAskOperations(target,subject).map(operation=>({...operation,searchQuestion:target}));
+  const referent=priorFailure??(previous&&implicit&&!explicit&&!isWorkspaceOverview(question)?previous:null);
+  const target=referent?question+' '+referent:question;
+  const operations=selectAskOperations(target,subject);
+  return (bareFailureReference.test(question.trim())&&subject.projectId&&!subject.taskId
+    ?operations.filter(({kind})=>kind==='project'||kind==='memory'):operations)
+    .map(operation=>({...operation,searchQuestion:target}));
 }
 
 const countLabels={
@@ -58,7 +80,9 @@ export function chatMetrics(evidence) {
 
 const pullCheckQuestion=/\b(?:checks?|ci|runs?|workflows?|performance)\b/i;
 const pullMergeQuestion=/^(?:which|how many|are|is|were|was|what\s+(?:has|was))\b[^?.!]*\bmerged\b/i;
-const pullSummaryQuestion=/^(?:(?:can|could|would) you\s+|please\s+)?(?:what\s+(?:changed|landed)|(?:show|list|summari[sz]e)(?:\s+me)?\s+(?:the\s+)?(?:(?:recent|latest)\s+)?(?:pull requests|prs)|(?:overview|summary)\s+of|(?:latest|recent)\s+(?:pull requests|prs))\b/i;
+const pullSummaryQuestion=/^(?:(?:can|could|would) you\s+|please\s+)?(?:what\s+(?:changed|landed)|(?:show|list|summari[sz]e)(?:\s+me)?\s+(?:the\s+)?(?:(?:recent|latest)\s+)?(?:pull requests|prs)|(?:latest|recent)\s+(?:pull requests|prs))\b/i;
+
+const pullOverviewRequest=/^(?:(?:please|(?:can|could|would) you)\s+)*(?:(?:give me|provide)\s+)?(?:(?:a|the)\s+)?(?:(?:quick|brief|short)\s+)?(?:overview|summary)\s+of\s+(?:the\s+)?(?:(?:latest|recent)\s+)?(?:pull requests|prs)\b/i;
 
 export function pullChatHeading(question) {
   if (pullCheckQuestion.test(question)) return 'Pull request checks';
@@ -68,7 +92,7 @@ export function pullChatHeading(question) {
 
 export function summarizeRecentPulls(question,evidence) {
   const asksMerge=pullMergeQuestion.test(question);
-  if(pullCheckQuestion.test(question)||(!asksMerge&&!pullSummaryQuestion.test(question))) return null;
+  if(pullCheckQuestion.test(question)||(!asksMerge&&!pullSummaryQuestion.test(question)&&!pullOverviewRequest.test(question))) return null;
   const pulls=evidence.filter(source=>source.type==='pull');
   if(!pulls.length) return null;
   const counts={
@@ -92,7 +116,7 @@ function conciseHeading(value) {
 // Some model replies echo source aliases in prose even when refs contains them.
 const aliasList=String.raw`s[1-9]\d*(?:\s*(?:,|;|[-–—]|\band\b)\s*s[1-9]\d*)*`;
 const inlineCitations=new RegExp(String.raw`\[\s*${aliasList}\s*\](?:\([^\s)]*\))?|\(\s*${aliasList}\s*\)`,'gi');
-function visibleChatText(value) {
+export function visibleChatText(value) {
   const text=value.replace(inlineCitations,'');
   if(text===value) return value;
   return text.replace(/(?:^|[ \t]+)(?:sources?|citations?)\s*:\s*$/i,'')
@@ -102,7 +126,7 @@ function visibleChatText(value) {
 }
 
 export function presentChat(value,prepared) {
-  const metrics=prepared.pullSummary?.metrics??prepared.input.metrics.filter(metric=>value.metricIds.includes(metric.id));
+  const metrics=prepared.summary?.metrics??prepared.input.metrics.filter(metric=>value.metricIds.includes(metric.id));
   const sources=prepared.input.evidence.slice(0,32).map(({id,type,record})=>{
     const title=[record.title,record.name,record.project?.name,record.signature,record.criterion]
       .find(value=>typeof value==='string'&&value.trim());
