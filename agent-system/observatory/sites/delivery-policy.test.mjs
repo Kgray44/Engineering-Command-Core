@@ -163,7 +163,7 @@ for (const mode of ['accepted Task','explicit verifier grant with UUIDv4 session
   if (verifierGranted) {
     assert.equal((await tick()).body.step,null,'independent review alone cannot authorize publication');
     access.automatic_delivery_verifier_grant={task_id:task,repository:repo,spec_version:1,expires_at:now+3600_000,
-      ...(prFirst?{lane_ruleset_id:73}:{})};
+      ...(staged?{lane_ruleset_id:73}:{}),...(prFirst?{initial_publication_paths:['src/test.mjs']}:{})};
     assert.equal((await tick()).body.step,null,'preauthorizing delivery does not allow a stale Verifier report');
     addReview(5,candidate,crypto.randomUUID());
     assert.equal((await tick()).body.step,null,'an exact diagnostic pass cannot authorize delivery');
@@ -188,7 +188,7 @@ for (const mode of ['accepted Task','explicit verifier grant with UUIDv4 session
   const queued=await tick();
   assert.equal(queued.body.run.transfer.status,'queued');
   const worker_id=crypto.randomUUID();
-  const claim={op:'integration_claim',operation_id:crypto.randomUUID(),worker_id};
+  const claim={op:'integration_claim',operation_id:crypto.randomUUID(),worker_id,supports_initial_scope:true};
   assert.equal((await run(claim,{worker:true})).body.job,null,'ordinary Task worker cannot take autonomous custody');
   assert.equal((await run(claim,{worker:true,deliveryWorker:true,access:{...access,automatic_delivery_tasks:[]}})).body.job,null);
   const {job}=(await run(claim,{worker:true,deliveryWorker:true})).body;
@@ -215,7 +215,7 @@ for (const mode of ['accepted Task','explicit verifier grant with UUIDv4 session
   const wrong=await run({op:'integration_begin',operation_id:crypto.randomUUID(),id:job.integration_id,
     claim_id:job.claim_id,worker_id,expected_version:job.version,tree_sha:tree},{worker:true,deliveryWorker:true,access:{...access,automatic_delivery_tasks:[]}});
   assert.equal(wrong.status,403);
-  const sending=await host('integration_begin',job.version,{tree_sha:tree});
+  const sending=await host('integration_begin',job.version,{tree_sha:tree,...(prFirst?{initial_paths:['src/test.mjs']}:{})});
   assert.equal(sending.body.run.transfer.status,'sending');
   uploaded=true;
   const verified=await host('integration_report',sending.body.run.version,{status:'submitted'});
