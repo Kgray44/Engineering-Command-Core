@@ -110,8 +110,24 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.getByText('Needs attention',{exact:true}).waitFor();
   await page.getByText('Authorization',{exact:true}).waitFor();
   const strip=page.getByRole('region',{name:'ECC Intelligence',exact:true});
-  const askTrigger=strip.getByRole('button',{name:/^Ask ECC/});
-  assert.equal(await askTrigger.evaluate(button=>button.getBoundingClientRect().top<window.innerHeight),true);
+  const askTrigger=page.getByRole('button',{name:'Ask ECC',exact:true});
+  const launcher=await askTrigger.evaluate(button=>{
+    const rect=button.getBoundingClientRect();
+    return {label:button.textContent.trim(),fixed:getComputedStyle(button).position==='fixed',
+      right:Math.round(window.innerWidth-rect.right),bottom:Math.round(window.innerHeight-rect.bottom),
+      center:[rect.left+rect.width/2,rect.top+rect.height/2]};
+  });
+  assert.equal(launcher.label,'');
+  assert.equal(launcher.fixed,true);
+  assert.ok(launcher.right>0&&launcher.right<36&&launcher.bottom>0&&launcher.bottom<36);
+  assert.equal(await strip.getByRole('button',{name:'Ask ECC',exact:true}).count(),0);
+  assert.equal(await askTrigger.locator('canvas').count(),0);
+  await page.emulateMedia({reducedMotion:'no-preference'});
+  await askTrigger.hover();
+  await askTrigger.locator('canvas').waitFor();
+  await capture('ask-ecc-cursor-wave');
+  await askTrigger.locator('canvas').waitFor({state:'detached'});
+  await page.emulateMedia({reducedMotion:'reduce'});
   await capture('overview-desktop');
   assert.equal(inference,0);
   await strip.getByRole('button',{name:'Overnight recap',exact:true}).click();
@@ -120,8 +136,16 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.getByRole('button',{name:'Explain outcomes',exact:true}).waitFor();
   assert.equal(inference,0);
 
-  await page.keyboard.press('Alt+k');
   const dialog=page.getByRole('dialog',{name:'Ask ECC'});
+  await askTrigger.click();
+  await dialog.waitFor();
+  assert.equal(await dialog.evaluate(node=>{
+    const rect=node.getBoundingClientRect();
+    return window.innerWidth-rect.right<36&&window.innerHeight-rect.bottom<110;
+  }),true);
+  await page.mouse.click(...launcher.center);
+  await dialog.waitFor({state:'hidden'});
+  await page.keyboard.press('Alt+k');
   await dialog.waitFor();
   assert.equal(await page.getByLabel('Engineering question').evaluate(node=>document.activeElement===node),true);
   await page.getByLabel('Engineering question').fill('Show projects');
@@ -132,7 +156,7 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.keyboard.press('Escape');
   await dialog.waitFor({state:'hidden'});
   // Waiting for the dialog to hide can finish before its queued close event.
-  const returnFocus=page.getByRole('button',{name:/Ask ECC/});
+  const returnFocus=page.getByRole('button',{name:'Ask ECC',exact:true});
   await returnFocus.and(page.locator(':focus')).waitFor({timeout:3000});
   assert.equal(await returnFocus.evaluate(node=>document.activeElement===node),true);
   await page.keyboard.press('Alt+k');
@@ -160,6 +184,15 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.keyboard.press('Escape');
 
   await page.setViewportSize({width:390,height:844});
+  await askTrigger.tap().catch(async ()=>askTrigger.click());
+  await dialog.waitFor();
+  assert.equal(await dialog.evaluate(node=>{
+    const rect=node.getBoundingClientRect();
+    return rect.left>=0&&rect.right<=window.innerWidth&&rect.top>=0&&rect.bottom<=window.innerHeight;
+  }),true);
+  await capture('ask-ecc-mobile');
+  await dialog.getByRole('button',{name:'Close Ask ECC',exact:true}).click();
+  await dialog.waitFor({state:'hidden'});
   await page.getByRole('button',{name:'Engineering Memory',exact:true}).click();
   await page.getByRole('heading',{name:'Engineering lessons',exact:true}).waitFor();
   await strip.getByRole('button',{name:'Search lessons',exact:true}).click();
@@ -193,7 +226,11 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.getByRole('link',{name:'Open original lesson',exact:true}).click();
   await page.getByRole('button',{name:'Revoke lesson',exact:true}).click();
   await page.getByRole('button',{name:'Confirm',exact:true}).scrollIntoViewIfNeeded();
+  await askTrigger.waitFor({state:'hidden'});
   await capture('memory-confirm-mobile');
+  await page.getByRole('region',{name:'Confirm Memory change'}).getByRole('button',{name:'Cancel',exact:true}).click();
+  await askTrigger.waitFor({state:'visible'});
+  await page.getByRole('button',{name:'Revoke lesson',exact:true}).click();
   await page.getByRole('button',{name:'Confirm',exact:true}).click();
   await page.getByText('Revoked',{exact:true}).waitFor();
   const revoked=await stage.run('/api/engineering-memory/v1?id='+firstLesson);

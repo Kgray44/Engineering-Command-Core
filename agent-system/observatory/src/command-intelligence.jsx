@@ -1,8 +1,9 @@
 import React, {useEffect,useId,useRef,useState} from 'react';
-import {ArrowUpRight,BellDot,BookOpen,Search,X} from 'lucide-react';
+import {ArrowUpRight,BellDot,BookOpen,X} from 'lucide-react';
 import {activityHref} from './github-activity.mjs';
 import {taskHref} from './task-workspace.mjs';
 import {verifierRunHref} from './verifier-routes.mjs';
+import {AskLauncher} from './ask-launcher.jsx';
 import './command-intelligence.css';
 
 const commandPath='/api/command-intelligence/v1';
@@ -148,6 +149,7 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
   const opener=useRef(null);
   const pending=useRef(null);
   const [shortcutStatus,setShortcutStatus]=useState('');
+  const [expanded,setExpanded]=useState(false);
   const id=useId();
   function open(preset,origin) {
     if (dialog.current?.open) return;
@@ -158,6 +160,7 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
       setAnswer(null);
     }
     dialog.current?.showModal();
+    setExpanded(true);
     input.current?.focus();
   }
   function reveal(action,origin) {
@@ -171,6 +174,7 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
     else setShortcutStatus('This action is still loading or its source is unavailable.');
   }
   function close(){
+    setExpanded(false);
     pending.current?.abort();
     setBusy(false);
     opener.current?.focus();
@@ -204,21 +208,22 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
     }
   }
   return <>
-    <section className="ecc-intelligence-strip" aria-label="ECC Intelligence">
-      <div className="ecc-intelligence-lead">
-        <span className="ecc-intelligence-label">ECC Intelligence</span>
-        <button ref={trigger} type="button" className="primary-button ecc-ask-trigger" onClick={()=>open()} aria-keyshortcuts="Alt+K">
-          <Search size={16} aria-hidden="true"/> Ask ECC <kbd>Alt K</kbd>
-        </button>
-      </div>
+    <AskLauncher buttonRef={trigger} dialogId={id+'-dialog'} expanded={expanded} onOpen={()=>open()}/>
+    {(actions.length>0||shortcutStatus)&&<section className="ecc-intelligence-strip" aria-label="ECC Intelligence">
+      <span className="ecc-intelligence-label">ECC Intelligence</span>
       {actions.length>0&&<div className="ecc-intelligence-actions">
         {actions.map(action=>action.href
           ? <a key={action.label} className="quiet-button" href={action.href}>{action.label}</a>
           : <button key={action.label} className="quiet-button" type="button" onClick={event=>reveal(action,event.currentTarget)}>{action.label}</button>)}
       </div>}
       {shortcutStatus&&<p role="status" className="ecc-intelligence-status">{shortcutStatus}</p>}
-    </section>
-    <dialog className="ecc-ask-dialog" ref={dialog} aria-labelledby={id} onClose={close}>
+    </section>}
+    <dialog className="ecc-ask-dialog" id={id+'-dialog'} ref={dialog} aria-labelledby={id} onClose={close}
+      onClick={event=>{
+        if(event.target!==event.currentTarget)return;
+        const {left,right,top,bottom}=event.currentTarget.getBoundingClientRect();
+        if(event.clientX<left||event.clientX>right||event.clientY<top||event.clientY>bottom)event.currentTarget.close();
+      }}>
       <header><div><h2 id={id}>Ask ECC</h2><p>Search engineering records for this application.</p></div>
         <button type="button" className="icon-button" aria-label="Close Ask ECC" onClick={()=>dialog.current.close()}><X size={18}/></button></header>
       {demo?<p className="notice">Switch to Live mode to search engineering records.</p>:<form onSubmit={submit}>
