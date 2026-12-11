@@ -223,12 +223,22 @@ const retainedLane = `EXISTS (SELECT 1 FROM integration_runs prior
     AND json_extract(prior.record,'$.repository')=json_extract(p.record,'$.repository')
     AND json_extract(prior.record,'$.published_branch')='aads/repair-pr/' || prior.id)`;
 
+function matchesReviewedRepairBase(run,advance) {
+  if (run.state!=='merged') return !run.evidence?.base_sha || run.evidence.base_sha===advance.base;
+  // Merge readback reports current main, not the pre-merge base. Only the
+  // immutable exact-head merge reservation can supply that base afterward.
+  const {merge_attempt:merge,evidence}=run;
+  return merge?.base_sha===advance.base && merge.head_sha===advance.candidate && merge.checks?.length>0 &&
+    evidence?.state==='merged' && evidence.pr_number===advance.pr_number &&
+    evidence.observed_head===advance.candidate && evidence.tree_sha===advance.tree && isRevision(evidence.merged_sha);
+}
+
 async function observedRepairReview({query,scope,run,row,grant}) {
   const recorded=run.reviewed_source, advance=run.same_pull_advance;
   if(!grant || grant.task_id!==run.task?.id || run.task.authorization!=='scoped_independent_verifier' ||
       !positive(grant.lane_ruleset_id) || grant.lane_ruleset_id!==run.same_pull_lane?.ruleset_id ||
       advance?.lane_ruleset_id!==grant.lane_ruleset_id || advance?.status!=='observed' || advance.pr_number!==run.pr_number || advance.candidate!==run.head_sha ||
-      !isRevision(advance.base) || (run.evidence?.base_sha && run.evidence.base_sha!==advance.base) ||
+      !isRevision(advance.base) || !matchesReviewedRepairBase(run,advance) ||
       run.published_branch!=='aads/repair-pr/'+run.id ||
       recorded?.id!==run.task.id || recorded.task_version!==row?.version) return null;
   const proof=await resolveReviewedTaskRepair({query,scope,row,run:{...run,head_sha:advance.prior},specVersion:grant.spec_version});

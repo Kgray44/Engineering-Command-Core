@@ -68,6 +68,41 @@ test('Task and its current Project expose exact native landed evidence without a
   assert.deepEqual((await readProject(otherProject)).body.landed_ci_receipts,[]);
 });
 
+test('Task and Project expose a same-PR receipt for the reviewed repair, not the original attempt', async t => {
+  const { save, readTask, readProject, sqlite } = await fixture(t);
+  const prior = 'e'.repeat(40), original = 'attempt_' + crypto.randomUUID(), review = crypto.randomUUID();
+  const repair = attempt.slice(8);
+  const repaired = {
+    id:task, attempt_id:attempt, review_id:review, repair_id:repair,
+    head_sha:candidate, parent_sha:prior, tree_sha:tree,
+  };
+  const advance = {
+    status:'observed', task_id:task, attempt_id:attempt, review_id:review, repair_id:repair,
+    prior, base, candidate, tree, pr_number:13, lane_ruleset_id:77,
+  };
+  const id = save({attemptId:original, run:{
+    task:{id:task,attempt_id:original,head_sha:prior,tree_sha:'f'.repeat(40)},
+    reviewed_source:repaired, same_pull_advance:advance, same_pull_lane:{ruleset_id:77},
+  }});
+  const stored=JSON.parse(sqlite.prepare('SELECT record FROM integration_runs WHERE id=?').get(id).record);
+  stored.published_branch=stored.same_pull_advance.branch='aads/repair-pr/'+id;
+  const persist = value => sqlite.prepare('UPDATE integration_runs SET record=?,version=version+1,event=? WHERE id=?').run(JSON.stringify(value),JSON.stringify({operation_id:crypto.randomUUID(),kind:'fixture'}),id);
+  persist(stored);
+  assert.equal((await readTask()).body.landed_ci?.attempt_id,attempt);
+  assert.equal((await readProject(project)).body.landed_ci_receipts[0]?.attempt_id,attempt);
+  for (const corrupt of [
+    {same_pull_advance:{...stored.same_pull_advance,status:'reserved'}},
+    {same_pull_advance:{...stored.same_pull_advance,tree:'f'.repeat(40)}},
+    {same_pull_advance:{...stored.same_pull_advance,pr_number:99}},
+    {reviewed_source:{...repaired,review_id:crypto.randomUUID()}},
+    {merge_attempt:{...stored.merge_attempt,base_sha:'f'.repeat(40)}},
+    {published_branch:'aads/repair-pr/'+crypto.randomUUID()},
+  ]) {
+    persist({...stored,...corrupt});
+    assert.equal((await readTask()).body.landed_ci,null);
+    assert.deepEqual((await readProject(project)).body.landed_ci_receipts,[]);
+  }
+});
 for (const state of ['pending','failed','blocked',null]) test('native landed state is never inferred: '+state, async t => {
   const { save, readTask } = await fixture(t);
   save({state, receipt:state === 'pending' || state === 'blocked' ? {tree:undefined,runs:undefined} : {}});

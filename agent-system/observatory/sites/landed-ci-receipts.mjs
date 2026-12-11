@@ -27,16 +27,36 @@ export async function readLandedCIReceipts({ db, owner, namespace, repository, t
     FROM integration_runs r
     WHERE r.owner_id = ? AND r.namespace = ? AND r.state IN ('merged','deployed')
       AND json_extract(r.record, '$.repository') = ?
-      AND EXISTS (SELECT 1 FROM json_each(?) c WHERE c.key = r.task_id AND c.value = r.task_attempt_id)
+      AND EXISTS (SELECT 1 FROM json_each(?) c WHERE c.key = r.task_id AND
+        (c.value = r.task_attempt_id OR
+          (json_extract(r.record, '$.same_pull_advance.status') = 'observed'
+           AND c.value = json_extract(r.record, '$.reviewed_source.attempt_id'))))
       AND json_type(r.record, '$.landed_ci') = 'object'`)
     .bind(owner, namespace, repository, currentAttempts).all();
   for (const row of results) {
     const candidate = candidates.get(row.task_id);
     const run = JSON.parse(row.record), receipt = run.landed_ci;
-    const expectedTree = run.task?.tree_sha, landed = run.evidence?.merged_sha;
+    // The original integration row keeps its original attempt for history.
+    // Only an observed same-PR advance may attribute native CI to a repair.
+    if (run.task?.id !== row.task_id || run.task.attempt_id !== row.task_attempt_id) continue;
+    const source = run.reviewed_source ?? run.task;
+    if (run.reviewed_source || run.same_pull_advance) {
+      const advance = run.same_pull_advance;
+      if (advance?.status !== 'observed' || advance.pr_number !== row.pr_number ||
+          run.published_branch !== 'aads/repair-pr/'+row.id || advance.branch !== run.published_branch ||
+          !positive(advance.lane_ruleset_id) || advance.lane_ruleset_id !== run.same_pull_lane?.ruleset_id ||
+          advance.task_id !== row.task_id || advance.attempt_id !== source.attempt_id ||
+          !source.review_id || advance.review_id !== source.review_id ||
+          !source.repair_id || advance.repair_id !== source.repair_id ||
+          !isRevision(advance.prior) || advance.prior !== run.task.head_sha || advance.prior !== source.parent_sha ||
+          !isRevision(advance.base) || advance.base !== run.merge_attempt?.base_sha ||
+          advance.candidate !== source.head_sha || advance.tree !== source.tree_sha ||
+          source.head_sha !== row.head_sha || source.attempt_id === row.task_attempt_id) continue;
+    }
+    const expectedTree = source.tree_sha, landed = run.evidence?.merged_sha;
     if (run.id !== row.id || run.repository !== repository || run.target !== 'main' ||
-        run.task?.id !== row.task_id || run.task.attempt_id !== candidate?.id ||
-        run.task.head_sha !== candidate.candidate_revision || !isRevision(expectedTree) ||
+        source.id !== row.task_id || source.attempt_id !== candidate?.id ||
+        source.head_sha !== candidate.candidate_revision || !isRevision(expectedTree) ||
         run.evidence?.state !== 'merged' || !isRevision(landed) ||
         run.head_sha !== row.head_sha || !isRevision(run.head_sha) ||
         run.merge_attempt?.head_sha !== run.head_sha || run.evidence.observed_head !== run.head_sha ||
@@ -48,7 +68,7 @@ export async function readLandedCIReceipts({ db, owner, namespace, repository, t
     if ((receipt.head !== undefined && receipt.head !== landed) ||
         (receipt.tree !== undefined && receipt.tree !== expectedTree) ||
         (terminal && (receipt.head !== landed || receipt.tree !== expectedTree || !runs.length))) continue;
-    const result = { state:receipt.state, integration_id:row.id, task_id:row.task_id, attempt_id:row.task_attempt_id,
+    const result = { state:receipt.state, integration_id:row.id, task_id:row.task_id, attempt_id:source.attempt_id,
       repository, pr_number:row.pr_number, head:landed, runs, observed_at:row.observed_at,
       ...(receipt.tree === expectedTree ? {tree:expectedTree} : {}) };
     receipts.set(row.task_id, result);
