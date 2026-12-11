@@ -228,7 +228,7 @@ export function registerCommandIntelligence(registry,{readOptions=()=>({})}={}) 
   const planningByRequest=new WeakMap();
   for(const [id,[label,tier,kind,subjectSchema,prompt]] of Object.entries(definitions)) {
     const chat=id==='INT-08';
-    registry.register({id,label,tier,group:'command',promptVersion:chat?9:id==='INT-09'?2:1,schemaVersion:chat?4:1,subjectSchema,
+    registry.register({id,label,tier,group:'command',promptVersion:chat?10:id==='INT-09'?2:1,schemaVersion:chat?5:1,subjectSchema,
       ...(chat?{inputTokens:40_000}:{}),
       prompt:factsPrompt+' '+prompt,outputSchema:chat?chatOutput:id==='INT-17'?changelog:advice,
       acceptOutput(value,prepared,refs) {return Array.isArray(refs)&&refs.length>0&&(!chat||acceptChat(value,prepared,refs));},
