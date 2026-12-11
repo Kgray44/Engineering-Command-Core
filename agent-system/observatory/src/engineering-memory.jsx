@@ -137,7 +137,7 @@ function LessonDetails({lesson,related,submit,busy,status}) {
             <button type="submit" className="quiet-button" disabled={busy}>Propose correction</button>
           </form>
         </details>
-        <details className="ecc-command-sources"><summary>Review applicability and retention</summary><ReviewForm lesson={lesson} submit={submit} busy={busy}/></details>
+        <details id="intelligence-memory-review" className="ecc-command-sources"><summary>Review applicability and retention</summary><ReviewForm lesson={lesson} submit={submit} busy={busy}/></details>
         <details className="ecc-command-sources"><summary>Supersede this lesson</summary>
           <form className="ecc-command-fields" onSubmit={event=>{
             event.preventDefault();
@@ -214,7 +214,7 @@ export function EngineeringMemory({headers,lessonId,Panel,demo}) {
   if(demo)return <p className="notice">Switch to Live mode to open Engineering Memory.</p>;
   const matching=data?.lessons?.filter(lesson=>(!filter.component||(lesson.component??lesson.applicability?.component??'').toLowerCase().includes(filter.component.toLowerCase()))&&
     (!filter.project||lesson.project_id===filter.project));
-  return <div className="ecc-memory-workspace">
+  return <div className="ecc-memory-workspace" id={current?'intelligence-memory-detail':undefined}>
     {lessonId&&<a className="back" href="#memory"><ArrowLeft size={15}/> All lessons</a>}
     <Panel title={current?titleOf(current):lessonId?'Engineering lesson':'Engineering lessons'} right={<BookOpen size={20} aria-hidden="true"/>}>
       {error&&<p role="status">{error} <button type="button" className="quiet-button" onClick={()=>setRefresh(refresh+1)}>Retry</button></p>}
@@ -228,7 +228,7 @@ export function EngineeringMemory({headers,lessonId,Panel,demo}) {
           setFilter({component:next.component.trim(),project:next.project.trim()});
           setRefresh(refresh+1);
         }}>
-          <label>Search lessons<input name="q" maxLength={240} defaultValue={search.q} placeholder="Symptom or failure type"/></label>
+          <label>Search lessons<input id="intelligence-memory-search" name="q" maxLength={240} defaultValue={search.q} placeholder="Symptom or failure type"/></label>
           <label>Status<select name="status" defaultValue={search.status}><option value="">All statuses</option>{Object.entries(statuses).map(([id,name])=><option key={id} value={id}>{name}</option>)}</select></label>
           <label>Component<input name="component" maxLength={120} defaultValue={filter.component}/></label>
           <label>Project ID<input name="project" maxLength={36} defaultValue={filter.project}/></label>
@@ -240,7 +240,7 @@ export function EngineeringMemory({headers,lessonId,Panel,demo}) {
             <small>{item.component??item.applicability?.component??item.repository} · {shortDate(item.created_at)??'date unavailable'}</small>
             <small><Confidence lesson={item}/></small>
           </li>)}</ul>:<p>No lessons match this search.</p>}</>}
-        <details className="ecc-command-sources"><summary>Propose a lesson from Verifier evidence</summary>
+        <details id="intelligence-memory-propose" className="ecc-command-sources"><summary>Propose a lesson from Verifier evidence</summary>
           <form className="ecc-command-fields" onSubmit={event=>{
             event.preventDefault();
             const fields=Object.fromEntries(new FormData(event.currentTarget));

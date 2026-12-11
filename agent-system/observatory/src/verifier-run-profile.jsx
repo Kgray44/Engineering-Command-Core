@@ -675,7 +675,8 @@ export function VerifierRunProfile({
     </header>
     <SummaryMetrics run={run} criteria={criteria} findings={findings}/>
     <nav className="vr-nav" ref={nav} aria-label="Verification run sections">
-      {sections.map(name => <button key={name} type="button" aria-current={name === section ? 'true' : undefined}
+      {sections.map(name => <button key={name} type="button" id={name==='Overview'?'intelligence-verifier-overview':undefined}
+        aria-current={name === section ? 'true' : undefined}
         onClick={() => openSection(name)}>{name}</button>)}
     </nav>
     {terminal && !events.length && <p className="notice">Historical run · Detailed execution telemetry is unavailable.</p>}

@@ -28,7 +28,7 @@ jobs:
         run: |
           npm test
           npm run test:sites
-          node --test sites/command-intelligence.test.mjs
+          node --test sites/command-intelligence.test.mjs src/intelligence-navigation.test.mjs
           node --test ../../tests/agent-journal-export.test.mjs ../../scripts/agent/codex-cloud-modern-adapter.test.mjs ../../scripts/agent/ecc-cloud-worker.test.mjs ../../scripts/agent/ecc-verifier-worker.test.mjs ../../scripts/agent/ecc-verifier-custody.test.mjs ../../scripts/agent/observatory-task-title.test.mjs ../../scripts/agent/observatory-task-worker-sparse.test.mjs
       - name: Build configured shared Worker and React assets
         env:

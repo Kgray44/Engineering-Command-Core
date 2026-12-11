@@ -129,7 +129,7 @@ export function TaskIntelligence({ headers, project, formRef, updateDraft, selec
       {applied[field] && <button type="button" className="text-button" onClick={() => undo(field)}>Undo {label.toLowerCase()}</button>}
     </div>;
   }
-  return <details className="intelligence-draft">
+  return <details id="intelligence-task-draft" className="intelligence-draft">
     <summary><Sparkles size={15} aria-hidden="true"/> Draft with Intelligence</summary>
     {unavailable ? <p className="low">{unavailable} <a href="#intelligence">Intelligence settings</a></p> :
       ai.status ? <div className="form">

@@ -109,9 +109,13 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.getByRole('heading',{name:'Engineering briefing',exact:true}).waitFor();
   await page.getByText('Needs attention',{exact:true}).waitFor();
   await page.getByText('Authorization',{exact:true}).waitFor();
+  const strip=page.getByRole('region',{name:'ECC Intelligence',exact:true});
+  const askTrigger=strip.getByRole('button',{name:/^Ask ECC/});
+  assert.equal(await askTrigger.evaluate(button=>button.getBoundingClientRect().top<window.innerHeight),true);
   await capture('overview-desktop');
   assert.equal(inference,0);
-  await page.getByText('Overnight recap',{exact:true}).click();
+  await strip.getByRole('button',{name:'Overnight recap',exact:true}).click();
+  assert.equal(await page.locator('#intelligence-overnight-recap').evaluate(details=>details.open&&document.activeElement===details.querySelector('summary')),true);
   await page.getByRole('button',{name:'Read selected interval',exact:true}).click();
   await page.getByRole('button',{name:'Explain outcomes',exact:true}).waitFor();
   assert.equal(inference,0);
@@ -134,7 +138,9 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.keyboard.press('Alt+k');
   await dialog.getByRole('link',{name:'Synthetic delivery'}).click();
   await page.getByRole('heading',{name:'Project intelligence',exact:true}).waitFor();
-  await page.getByRole('button',{name:'Suggest next actions',exact:true}).waitFor();
+  await page.locator('#intelligence-project-next').waitFor();
+  await strip.getByRole('button',{name:'Suggest next actions',exact:true}).click();
+  assert.equal(await page.locator('#intelligence-project-next').evaluate(button=>document.activeElement===button),true);
   await page.getByText('Synthetic protected rollout has prerequisites to clear.',{exact:true}).waitFor();
   assert.equal(await page.locator('#project-intelligence').getByRole('link',{name:'Signed release receipt',exact:true}).getAttribute('href'),'#projects/'+dependencyProject);
   await page.getByRole('heading',{name:'Synthetic delivery',exact:true}).scrollIntoViewIfNeeded();
@@ -156,6 +162,8 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.setViewportSize({width:390,height:844});
   await page.getByRole('button',{name:'Engineering Memory',exact:true}).click();
   await page.getByRole('heading',{name:'Engineering lessons',exact:true}).waitFor();
+  await strip.getByRole('button',{name:'Search lessons',exact:true}).click();
+  assert.equal(await page.getByLabel('Search lessons').evaluate(input=>document.activeElement===input),true);
   await page.getByLabel('Search lessons').fill('runner');
   await page.getByRole('button',{name:'Search',exact:true}).click();
   await page.getByText('Corroborated',{exact:true}).last().waitFor();
@@ -191,6 +199,8 @@ test('Command Center navigation and owner Memory controls work through a real de
   const revoked=await stage.run('/api/engineering-memory/v1?id='+firstLesson);
   assert.equal(revoked.body.lesson.status,'revoked');
   assert.equal(revoked.body.lesson.version,3);
+  await strip.getByRole('button',{name:'Inspect this lesson',exact:true}).click();
+  assert.equal(await page.locator('#intelligence-memory-detail').evaluate(panel=>panel.contains(document.activeElement)),true);
   await capture('memory-mobile');
   await page.getByRole('button',{name:'Delete lesson content',exact:true}).click();
   await page.getByRole('button',{name:'Confirm',exact:true}).click();
@@ -217,4 +227,6 @@ test('Command Center navigation and owner Memory controls work through a real de
   await capture('changelog-desktop');
   await draft.fill('Owner-edited release notes');
   assert.equal(await draft.inputValue(),'Owner-edited release notes');
+  await strip.getByRole('button',{name:'Select a merged range',exact:true}).click();
+  assert.equal(await page.getByLabel('From (exclusive)').evaluate(input=>document.activeElement===input),true);
 });

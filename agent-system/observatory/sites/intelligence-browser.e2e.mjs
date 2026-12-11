@@ -84,7 +84,8 @@ test('owner enables Intelligence, selectively applies a draft and registers a pr
   await page.getByRole('button', { name: 'New task', exact: true }).last().click();
   await page.getByRole('heading', { name: 'Create task' }).waitFor();
   await page.getByLabel('Task title', { exact: true }).fill('Owner-written CI title');
-  await page.getByText('Draft with Intelligence', { exact: true }).click();
+  await page.getByRole('region', { name: 'ECC Intelligence', exact: true })
+    .getByRole('button', { name: 'Draft with Intelligence', exact: true }).click();
   const intent = page.getByLabel('Describe the intended change');
   await intent.fill('Fix repeated CI timeline messages stacking under the same run.');
   const generation = page.waitForResponse(reply => reply.url().endsWith('/api/intelligence') && reply.request().method() === 'POST', { timeout: 6500 });
@@ -117,7 +118,8 @@ test('owner enables Intelligence, selectively applies a draft and registers a pr
   assert.equal(registered.lifecycle.executor ?? null, null);
 
   await page.getByRole('button', { name: 'New task', exact: true }).last().click();
-  await page.getByText('Draft with Intelligence', { exact: true }).click();
+  await page.getByRole('region', { name: 'ECC Intelligence', exact: true })
+    .getByRole('button', { name: 'Draft with Intelligence', exact: true }).click();
   await page.getByLabel('Describe the intended change').fill('Split CI normalization and presentation into two workstreams.');
   await page.getByLabel('Assistance').selectOption('INT-26');
   await page.getByRole('button', { name: 'Generate suggestions' }).click();
