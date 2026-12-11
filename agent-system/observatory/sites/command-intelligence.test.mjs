@@ -272,8 +272,15 @@ test('workspace activity reads task execution, active Verifier runs, PR publicat
   assert.equal(live.summary.github_ci,8);
   assert.equal(live.summary.github_ci_source,'Filtered GitHub Actions list');
   assert.deepEqual(new Set(live.ci.map(run=>run.id)),new Set([50,51,52,53,54,55]));
+  const digest=await crypto.subtle.digest('SHA-256',new TextEncoder().encode('synthetic-read-token'));
+  const credentialKey=Buffer.from(digest).toString('hex');
+  part.sqlite.prepare("UPDATE github_snapshot SET auth_mode='authenticated',credential_key=?").run(credentialKey);
+  const rejected=await commandReads({db:part.DB,scope,now,readToken:'synthetic-read-token',
+    fetcher:async()=>Response.json({message:'Bad credentials'},{status:401})}).read('running-work');
+  assert.equal(rejected.summary.github_ci,null);
+  assert.deepEqual(rejected.ci,[]);
   part.sqlite.prepare("UPDATE github_snapshot SET snapshot=json_set(snapshot,'$.ci.status','stale')").run();
-  const stale=await commandReads({db:part.DB,scope,now}).read('running-work');
+  const stale=await commandReads({db:part.DB,scope,now,readToken:'synthetic-read-token'}).read('running-work');
   assert.equal(stale.summary.github_ci,null);
   assert.deepEqual(stale.ci,[]);
   const example=await prepareCommand({kind:'ask',subject:{question:'How busy is the whole engineering pipeline?',workspaceView:'verifier'},

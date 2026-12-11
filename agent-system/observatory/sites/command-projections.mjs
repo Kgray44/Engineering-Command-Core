@@ -4,7 +4,7 @@ import { readObservedTurnUsage } from '../src/engineering-token-accounting.mjs';
 import { peekGitHub } from './github-cache.mjs';
 import { activityHref } from '../src/github-activity.mjs';
 import { planningRepository } from '../src/planning-source.mjs';
-import { capture, githubReader, isRevision, runItems } from './github.mjs';
+import { AUTH_REASON, capture, githubReader, isRevision, runItems } from './github.mjs';
 import { verifierQuery } from './verifier-queries.mjs';
 import { activeRepair } from './source-repair.mjs';
 import { taskHref } from '../src/task-workspace.mjs';
@@ -147,6 +147,9 @@ export function commandReads({db,scope,changes,fetcher,readToken,signal,memorySe
         return {items,count:data.total_count};
       });
       if(live.status==='available') return {...live,queued,observedAt:timestamp,source:'Filtered GitHub Actions list'};
+      if(live.reason===AUTH_REASON||live.reason==='GitHub HTTP 404') {
+        return {items:[],count:null,queued:null,status:'unavailable',observedAt:null,source:'GitHub Actions access unavailable'};
+      }
     }
     const items=available?visibleGitHub(cached).filter(run=>(run.status??run.state)==='in_progress'):[];
     return {items,queued,count:available?items.length:null,status:cached?.status??'unavailable',observedAt:cached?.observed_at??null,
