@@ -42,6 +42,8 @@ const sourceItems=(kind,data,subject)=> {
   ];
   if (kind==='projects') return data.projects.map(project=>item('project',project.id,project.version,project));
   if (kind==='verification') return data.map(entry=>item('verifier',entry.id,entry.report_digest??entry.revision,entry));
+  if (kind==='verification-patterns') return data.flatMap(group=>group.reviews.map(review=>item('verifier',review.id,review.revision+':'+group.criterion,
+    {...review,criterion:group.criterion,outcomes:group.outcomes,distinctTasks:group.distinctTasks,coverage:group.coverage})));
   if (kind==='delivery') return data.map(entry=>item('delivery',entry.task_id,entry.id+':'+entry.version,entry));
   if (kind==='task-search') return data.map(task=>item('task',task.id,task.version,task));
   if (kind==='memory') return data.map(lesson=>item('memory',lesson.id,lesson.version,lesson));
@@ -53,7 +55,8 @@ const sourceItems=(kind,data,subject)=> {
     ...data.changes.map(change=>item('commit',change.sha,change.sha,change)),
   ];
   if (kind==='repository') return [
-    ...data.runs.map(entry=>item('ci-run',entry.id,entry.revision+':'+entry.attempt,entry)),
+    ...[...(data.longestRuns??[]),...data.runs].map(entry=>item('ci-run',entry.id,entry.revision+':'+entry.attempt,
+      {...entry,coverage:data.coverage,rank:data.longestRuns?.findIndex(run=>run.id===entry.id)+1})),
     ...data.pullRequests.map(entry=>item('pull',entry.id,data.observedAt??'snapshot',entry)),
     ...(data.main?[item('commit',data.main,data.main,{sha:data.main})]:[]),
   ];
@@ -72,7 +75,7 @@ export async function prepareCommand({kind,reads,subject}) {
   const operations=kind==='ask'?selectAskOperations(subject.question,subject):[{kind,...subject}];
   const packets=await Promise.all(operations.map(async operation=>{
     const {kind,...selection}=operation;
-    const args=operations.length===1&&!subject.question?subject:{...selection,question:subject.question};
+    const args=operations.length===1&&!subject.question?subject:{...selection,question:subject.question,taskId:subject.taskId,projectId:subject.projectId};
     const data=await reads.read(kind,args);
     return {kind,data,sources:data?sourceItems(kind,data,args):[]};
   }));

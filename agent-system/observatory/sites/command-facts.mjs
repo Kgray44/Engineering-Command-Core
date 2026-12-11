@@ -82,10 +82,11 @@ export function selectAskOperations(question, context={}) {
   const exactPull = /\b(?:pr|pull request)\s+#?([1-9]\d{0,14})\b/i.exec(question)?.[1];
   if (exactPull) add('pull',exactPull);
   if (/\b(memory|before|recurr\w*|repeat\w*|lessons?|encounter\w*)\b/i.test(question)) add('memory');
+  if (/\b(recurr\w*|repeat\w*|keeping|keep)\b/i.test(question)&&/\b(verif\w*|failure\w*)\b/i.test(question)) add('verification-patterns');
   if (/\b(projects?|subproject|portfolio|milestone|dependencies|blocking)\b/i.test(question)) add('projects');
   if (/\b(overnight|completed|recent|merged|worker\w*|active|approval|investigate|recover\w*|since)\b/i.test(question)) add('overview');
   if (/\b(ci|commit\w*|pull request\w*|changed|runs?|performance)\b/i.test(question)) add('repository');
-  if (!tasks.length && /\b(task\w*|related|failure\w*|block\w*)\b/i.test(question)) add('task-search');
+  if (/\brelated\b/i.test(question)||(!tasks.length&&/\b(task\w*|failure\w*|block\w*)\b/i.test(question))) add('task-search');
   if (!result.length) { add('task-search'); add('overview'); }
   return result.slice(0,8);
 }

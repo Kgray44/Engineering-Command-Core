@@ -53,11 +53,13 @@ function sourceLink({type,canonicalId},record) {
   return type==='overview'?'#engineering-briefing':null;
 }
 function sourceDescription(record) {
-  const subject=record.title??record.name??record.signature??record.objective??record.sha??record.id;
+  const subject=record.title??record.name??record.signature??record.criterion??record.objective??record.sha??record.id;
   const state=record.state??(record.merged?'merged':null);
   const counts=record.counts&&Object.entries(record.counts).filter(([,value])=>value>0).map(([kind,value])=>eventLabels[kind]+' '+value).join(' · ');
   const detail=[state,counts,record.active!=null?record.active+' active':null,record.blocked!=null?record.blocked+' blocked':null,
-    record.reason,record.confidence,record.blockers?.length?record.blockers.length+' dependencies':null,
+    record.reason,record.confidence,record.applicability,record.outcomes!=null?record.outcomes+' failed reviews':null,
+    record.workers?record.workers.filter(worker=>worker.fresh).length+' workers with recent heartbeats':null,
+    record.blockers?.length?record.blockers.length+' dependencies':null,
     record.attempts?.length?record.attempts.length+' recorded attempts':null,
     record.elapsedMs!=null?Math.round(record.elapsedMs/60000)+' minutes reported':null,record.at&&dateText(record.at)]
     .filter(Boolean).join(' · ');

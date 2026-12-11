@@ -110,6 +110,7 @@ function LessonDetails({lesson,related,submit,busy,status}) {
       <Conditions lesson={lesson}/>
       <h3>Supporting evidence</h3><EvidenceList items={lesson.evidence}/>
       {lesson.contradictions?.length>0&&<><h3>Conflicting evidence</h3><EvidenceList items={lesson.contradictions}/></>}
+      {lesson.supersedes&&lessonKey.test(lesson.supersedes)&&<p><a href={'#memory/'+lesson.supersedes}>Open original lesson</a></p>}
       {lesson.superseded_by&&lessonKey.test(lesson.superseded_by)&&<p><a href={'#memory/'+lesson.superseded_by}>Open replacement lesson</a></p>}
       {related.length>0&&<><h3>Related lessons</h3><ul>{related.map(item=><li key={item.id}><a href={'#memory/'+item.id}>{titleOf(item)}</a> <LessonStatus lesson={item}/></li>)}</ul></>}
       <details className="ecc-command-sources"><summary>Give feedback</summary>
@@ -123,6 +124,19 @@ function LessonDetails({lesson,related,submit,busy,status}) {
         </form>
       </details>
       {reviewable&&<>
+        <details className="ecc-command-sources"><summary>Propose a correction</summary>
+          <form className="ecc-memory-form" onSubmit={event=>{
+            event.preventDefault();
+            const fields=Object.fromEntries(new FormData(event.currentTarget));
+            submit({op:'correct_lesson',operation_id:crypto.randomUUID(),resolution:fields.resolution.trim(),
+              ...(fields.cause.trim()?{cause:fields.cause.trim()}:{})});
+          }}>
+            <p>A correction starts as a separate proposal for review.</p>
+            <label>Corrected resolution<textarea name="resolution" rows={3} required maxLength={1200} defaultValue={lesson.resolution??''}/></label>
+            <label>Suspected cause (optional)<textarea name="cause" rows={2} maxLength={800} defaultValue={lesson.cause??''}/></label>
+            <button type="submit" className="quiet-button" disabled={busy}>Propose correction</button>
+          </form>
+        </details>
         <details className="ecc-command-sources"><summary>Review applicability and retention</summary><ReviewForm lesson={lesson} submit={submit} busy={busy}/></details>
         <details className="ecc-command-sources"><summary>Supersede this lesson</summary>
           <form className="ecc-command-fields" onSubmit={event=>{
@@ -188,7 +202,7 @@ export function EngineeringMemory({headers,lessonId,Panel,demo}) {
     try {
       const result=await request(headers,{body:{...body,...(current?{id:current.id,expected_version:current.version}:{})},signal:controller.signal});
       if(controller.signal.aborted)return false;
-      if(body.op==='propose_lesson'&&lessonKey.test(result.lesson?.id??''))window.location.hash='#memory/'+result.lesson.id;
+      if(['propose_lesson','correct_lesson'].includes(body.op)&&lessonKey.test(result.lesson?.id??''))window.location.hash='#memory/'+result.lesson.id;
       else if(result.lesson)setState({key,data:result});
       setStatus(body.op==='feedback'?'Feedback recorded.':'Lesson updated.');
       return true;

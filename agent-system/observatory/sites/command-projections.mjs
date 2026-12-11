@@ -36,7 +36,7 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
       const dispatch=storedTaskDispatch(row,rowMap,now);
       return {
         id:row.task_id,title:bounded(task.title),objective:bounded(task.objective,280),
-        projectId:row.project_id, state:dispatch.state, acceptance:task.owner_acceptance, version:row.version,
+        projectId:row.project_id, category:task.primary_category??task.category??null, state:dispatch.state, acceptance:task.owner_acceptance, version:row.version,
         blockers:dispatch.blockers??[], href:taskHref(row.task_id),
         attempts:wideList((lifecycle?.attempts??[]).slice().reverse().map(item=>({
           id:item.id,state:item.state,revision:item.candidate_revision??item.revision??null,failureKind:item.failure_kind??null,
@@ -189,7 +189,8 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
       elapsedMs:item.created_at&&item.updated_at&&item.status==='completed'?Math.max(0,Date.parse(item.updated_at)-Date.parse(item.created_at)):null,
       href:activityHref('runs',item.id),
     }));
-    return {main:github.main?.revision??null,observedAt:github.checked_at,
+    const longestRuns=runs.filter(run=>run.elapsedMs!=null).sort((a,b)=>b.elapsedMs-a.elapsedMs).slice(0,4);
+    return {main:github.main?.revision??null,observedAt:github.checked_at,longestRuns,
       pullRequests:wideList(visibleGitHub(github.pulls)).map(item=>({id:item.number,title:bounded(item.title??item.label),state:item.state,href:activityHref('pulls',item.number)})),
       runs,coverage:'Recent cached GitHub activity. Run elapsed time includes queue and execution.'};
   }
@@ -205,12 +206,35 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
     },
     project:({id})=>projectSummary(id),
     task:async({id})=>(await listTasks()).find(item=>item.id===id)??null,
-    'task-search':async({question})=>{
-      const words=[...new Set(question.toLowerCase().match(/[a-z0-9_-]{4,}/g)??[])].slice(0,24);
-      return wideList((await listTasks()).map(task=>{
+    'task-search':async({question,taskId,projectId})=>{
+      const tasks=await listTasks();
+      const target=tasks.find(task=>task.id===taskId);
+      const terms=[question,target?.title,target?.objective].filter(Boolean).join(' ').toLowerCase();
+      const common=new Set(['what','which','task','tasks','show','work','with','this','that','when','related','should','currently','happened']);
+      const words=[...new Set(terms.match(/[a-z0-9_-]{4,}/g)??[])].filter(word=>!common.has(word)).slice(0,24);
+      return wideList(tasks.filter(task=>task.id!==target?.id).map(task=>{
         const search=[task.title,task.objective,task.state,task.id].join(' ').toLowerCase();
-        return {task,score:words.filter(word=>search.includes(word)).length};
+        const project=(target?.projectId??projectId)===task.projectId&&Boolean(task.projectId);
+        const category=Boolean(target?.category&&target.category===task.category);
+        const matched=words.filter(word=>search.includes(word)).slice(0,8);
+        const score=matched.length+Number(project)*2+Number(category);
+        return {task:{...task,relatedEvidence:{sharedProject:project,sharedCategory:category,matchedTerms:matched}},score};
       }).filter(entry=>entry.score).sort((a,b)=>b.score-a.score).map(entry=>entry.task),8);
+    },
+    'verification-patterns':async()=>{
+      const rows=await all("SELECT id,task_id,revision,json_extract(report,'$.criteria') AS criteria FROM verifier_reviews WHERE owner_id=? AND namespace=? AND repository=? AND state IN ('repair-required','rejected') ORDER BY updated_at DESC LIMIT 40",repository);
+      const groups=new Map();
+      for (const row of rows) for (const item of (safeJson(row.criteria)??[]).filter(criterion=>criterion.status==='failed')) {
+        const criterion=bounded(item.id,80);
+        if(!criterion) continue;
+        const group=groups.get(criterion)??{criterion,reviews:[],tasks:new Set()};
+        if(!group.reviews.some(review=>review.id===row.id))group.reviews.push({id:row.id,task_id:row.task_id,revision:row.revision});
+        group.tasks.add(row.task_id);
+        groups.set(criterion,group);
+      }
+      return [...groups.values()].filter(group=>group.reviews.length>1).sort((a,b)=>b.reviews.length-a.reviews.length)
+        .slice(0,4).map(group=>({criterion:group.criterion,reviews:group.reviews.slice(0,3),outcomes:group.reviews.length,
+          distinctTasks:group.tasks.size,coverage:'Shared failed criterion among up to 40 recent exact reviews.'}));
     },
     verification:async({id})=>(await verification(id)).map(row=>({...row,href:verifierRunHref(row.id,row.task_id)})),
     delivery:({id})=>delivery(id),
@@ -219,9 +243,11 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
     pull:subject=>changes?.read('pull',subject)??null,
     commit:subject=>changes?.read('commit',subject)??null,
     range:subject=>changes?.read('range',subject)??null,
-    memory:async({question})=>{
+    memory:async({question,taskId,projectId})=>{
       if (!memorySearch) return null;
-      const args={db,scope:{...scope,application_id:applicationId},query:question,limit:6,now};
+      const target=taskId?(await listTasks()).find(task=>task.id===taskId):null;
+      const query=[question,target?.title,target?.attempts[0]?.failureKind].filter(Boolean).join(' ').slice(0,240);
+      const args={db,scope:{...scope,application_id:applicationId},query,match:{project_id:target?.projectId??projectId},limit:6,now};
       const result=await memorySearch(args);
       const historical=!result.lessons.length&&await memorySearch({...args,browse:true,status:'corroborated'});
       return (historical?historical.lessons:result.lessons).map(item=>({id:item.id,version:item.version,signature:bounded(item.signature),
