@@ -61,12 +61,17 @@ async function transferOne() {
   let version=job.version, existing=false;
   const transferRpc=(op,extra)=>rpc(op,{worker_id,id:job.integration_id,claim_id:job.claim_id,expected_version:version,...extra});
   const outcome=await transferReviewedCandidate({job,workspace:join(root,job.task.id),scratchRoot:root,token:transferToken,
-    gitBin,signal,repository,authorize:async(tree_sha,shallow_base)=>{
+    gitBin,signal,repository,authorizeAdvance:async(tree_sha,shallow_base)=>{
+      if(!await storageReady())return false;
+      const {run,replayed}=await transferRpc('integration_begin',{tree_sha,...(shallow_base?{shallow_base}:{})});
+      version=run.version;
+      return !replayed&&run.transfer?.status==='sending'&&run.same_pull_advance?.status==='reserved';
+    },authorize:async(tree_sha,shallow_base)=>{
       if (!await storageReady()) return false;
-      const {run}=await transferRpc('integration_begin',{tree_sha,...(shallow_base?{shallow_base}:{})});
+      const {run,replayed}=await transferRpc('integration_begin',{tree_sha,...(shallow_base?{shallow_base}:{})});
       version=run.version;
       existing=run.transfer.status==='verified';
-      return run.transfer.status==='sending';
+      return !replayed&&run.transfer.status==='sending';
     }});
   if (!existing&&!signal.aborted) await transferRpc('integration_report',{status:outcome.status});
 }

@@ -553,7 +553,7 @@ test('the repair worker will update only the same claimed PR ref after the revie
   for (const proof of [head, base]) {
     const calls=[];
     const result=await transferReviewedCandidate({
-      job:{integration_id:id,branch:frozen,task:{id:taskId,head_sha:head,parent_sha:base,branch},
+      job:{integration_id:id,branch:frozen,task:{id:taskId,head_sha:head,parent_sha:base,branch},repair_paths:['src/fixture.mjs'],
         advance:{branch:repairRef,previous_head:base,tree_sha:tree,pr_number:345}},
       workspace,scratchRoot,token,gitBin:resolve('trusted-git'),
       filesystem:{realpath:async p=>p,lstat:async()=>{throw Object.assign(Error('not found'),{code:'ENOENT'});},
@@ -571,6 +571,7 @@ test('the repair worker will update only the same claimed PR ref after the revie
         if(args.includes('symbolic-ref')) return {stdout:branch};
         if(args.includes('show')) return {stdout:[head,base,tree].join(' ')};
         if(args.includes('cat-file')) return {stdout:'tree'};
+        if(args.includes('diff-tree')) return {stdout:':100644 100644 aaaa bbbb M\0src/fixture.mjs\0'};
         if(args.includes('ls-remote')) {
           const ref=args.at(-1);
           return {stdout:(ref.endsWith(frozen)?proof:head)+'\t'+ref};
@@ -1064,8 +1065,12 @@ test('a retained same-PR lane cannot enroll a second run for a continued Task', 
 
 test('delivery polling keeps the original PR and requires the fresh exact repair receipt', async t => {
   const repaired=sha('e'), tree=sha('f'), landed=sha('c'), now=Date.now();
-  let submissions=0, observedMerge=false;
+  let submissions=0, observedMerge=false, proofFrozen=false, repairPublished=false, allowed=true;
   const {call,db}=setup(t,{
+    publicationSource:async()=>proofFrozen?{available:true,branch_exists:true,tree_sha:tree}:{transfer_required:true},
+    repairDiffAllowed:async (prior,next,paths)=>allowed&&prior===head&&next===repaired&&paths[0]==='src/fixture.mjs',
+    samePullSource:async request=>({repository:repo.full_name,pr_number:5,branch:request.branch,base_sha:base,
+      head_sha:repairPublished?repaired:head,tree_sha:tree,proof_branch:request.proof_branch,proof_head:repaired,proof_tree:tree}),
     inspect:async run=>{
       assert.equal(run.pr_number,5); assert.equal(run.head_sha,repaired);
       return observedMerge?{state:'merged',merged_sha:landed}:{state:'merge_ready',base_sha:base,tree_sha:tree,
@@ -1091,19 +1096,17 @@ test('delivery polling keeps the original PR and requires the fresh exact repair
   const state={state:'verifying',attempts:[
     {...attempt,state:'checkpointed',session_id:sessionId},
     {...attempt,id:nextId,state:'verifying',executor:'codex',session_id:sessionId,revision:head,candidate_revision:repaired,finished_at}
-  ],event:{operation_id:uuid()}};
+  ],ci_source_repair:{integration_id:original.id,pr_number:5,revision:head,base_sha:base,paths:['src/fixture.mjs']},
+    event:{operation_id:uuid()}};
   const record={id,repository:repo.full_name,owner_acceptance:'not_reviewed'};
   db.prepare('UPDATE proposals SET record=?,engine=?,version=2 WHERE task_id=?').run(JSON.stringify(record),JSON.stringify(state),id);
-  const delivered={...original,version:2,head_sha:repaired,pr_number:5,state:'checking',
+  const delivered={...original,version:2,head_sha:head,pr_number:5,state:'blocked',
     task:{...original.task,authorization:'scoped_independent_verifier',delivery_task_version:1,tree_sha:sha('9')},
     policy:{...original.policy,approval:'verified_delivery_defaults'},published_branch:'aads/repair-pr/'+original.id,
-    same_pull_lane:{ruleset_id:77},
-    same_pull_advance:{status:'observed',prior:head,candidate:repaired,tree,base,pr_number:5,lane_ruleset_id:77},
-    reviewed_source:{id,head_sha:repaired,parent_sha:head,tree_sha:tree,attempt_id:nextId,task_version:2,
-      repair_id:repairId,review_id:reviewId,branch:attempt.branch}};
+    same_pull_lane:{ruleset_id:77},evidence:{base_sha:base,reason:'ci_failure',observed_head:head}};
   db.prepare('UPDATE integration_runs SET record=?,head_sha=?,pr_number=?,state=?,version=?,updated_at=?,event=? WHERE id=?')
-    .run(JSON.stringify(delivered),repaired,5,'checking',2,finished_at,JSON.stringify({operation_id:uuid()}),original.id);
-  const access={automatic_delivery_enabled:true,automatic_delivery_tasks:[id],publish_enabled:true,merge_enabled:true,
+    .run(JSON.stringify(delivered),head,5,'blocked',2,finished_at,JSON.stringify({operation_id:uuid()}),original.id);
+  const access={automatic_delivery_enabled:true,automatic_delivery_tasks:[id],publish_enabled:true,merge_enabled:true,transfer_enabled:true,
     automatic_delivery_since:new Date(now-300_000).toISOString(),
     automatic_delivery_verifier_grant:{task_id:id,repository:repo.full_name,spec_version:1,lane_ruleset_id:77,expires_at:now+240_000}};
   const tick=(offset)=>call({op:'delivery_tick',operation_id:uuid()},owner,'live',true,{access,worker:true,deliveryWorker:true,now:now+offset});
@@ -1113,12 +1116,38 @@ test('delivery polling keeps the original PR and requires the fresh exact repair
     .run(owner,'live',repo.full_name,review,id,2,nextId,repaired,'passed',JSON.stringify(snapshot),JSON.stringify(report),now);
   assert.equal((await tick(0)).body.step,null);
   put(uuid());
+  db.prepare('UPDATE verifier_reviews SET task_version=1 WHERE task_id=?').run(id);
   assert.equal((await tick(0)).body.step,null);
   db.prepare('DELETE FROM verifier_reviews WHERE task_id=?').run(id);
+  db.prepare('DELETE FROM verifier_reviews WHERE task_id=?').run(id);
   put(reviewId);
-  assert.equal((await tick(0)).body.step,'refresh');
-  assert.equal((await tick(31_000)).body.step,'merge');
-  const result=(await tick(62_000)).body;
+  assert.equal((await tick(0)).body.step,'queue_repair_proof');
+  const worker_id=uuid();
+  const worker=(op,offset,fields={})=>call({op,operation_id:uuid(),worker_id,...fields},owner,'live',true,
+    {access,worker:true,deliveryWorker:true,now:now+offset});
+  const claimProof=(await worker('integration_claim',1)).body.job;
+  const fields=(job,expected_version=job.version)=>({id:job.integration_id,claim_id:job.claim_id,expected_version});
+  assert.equal(claimProof.branch,'aads/integration/'+repairId);
+  const sending=(await worker('integration_begin',2,{...fields(claimProof),tree_sha:tree})).body.run;
+  assert.equal(sending.transfer.status,'sending');
+  proofFrozen=true;
+  const reported=(await worker('integration_report',3,{...fields(claimProof,sending.version),status:'submitted'})).body.run;
+  assert.equal(reported.transfer.status,'verified');
+  assert.equal((await tick(31_000)).body.step,'queue_repair_advance');
+  const claimAdvance=(await worker('integration_claim',31_001)).body.job;
+  assert.equal(claimAdvance.advance.pr_number,5);
+  allowed=false;
+  assert.equal((await worker('integration_begin',31_002,{...fields(claimAdvance),tree_sha:tree})).status,409);
+  allowed=true;
+  const reserved=(await worker('integration_begin',31_003,{...fields(claimAdvance),tree_sha:tree})).body.run;
+  assert.equal(reserved.same_pull_advance.status,'reserved');
+  assert.equal((await worker('integration_begin',31_004,{...fields(claimAdvance,reserved.version),tree_sha:tree})).status,409);
+  assert.equal((await tick(62_000)).status,409);
+  repairPublished=true;
+  assert.equal((await tick(62_000)).body.step,'refresh');
+  assert.equal((await tick(93_000)).body.step,'refresh');
+  assert.equal((await tick(124_000)).body.step,'merge');
+  const result=(await tick(155_000)).body;
   assert.equal(result.step,'verify_landed');
   assert.equal(result.run.id,original.id);
   assert.equal(result.run.pr_number,5);

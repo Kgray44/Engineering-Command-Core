@@ -424,6 +424,22 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
     } catch { return null; }
   }
 
+  async function repairDiffAllowed(parent,head,paths) {
+    if(!token||!isRevision(parent)||!isRevision(head)||parent===head||!Array.isArray(paths)||!paths.length||
+        paths.length>12||!paths.every(repairablePath))return false;
+    try {
+      const reader=githubReader((url,init)=>read(url,{...init,cache:'no-store'}),
+        AbortSignal.timeout(6000),token,Date.now,null,0,repository);
+      const result=await reader.get('/compare/'+parent+'...'+head+'?per_page=100');
+      const diff=result.data;
+      return !result.hasNext&&diff?.status==='ahead'&&diff.ahead_by===1&&diff.behind_by===0&&
+        diff.base_commit?.sha===parent&&diff.merge_base_commit?.sha===parent&&diff.total_commits===1&&
+        diff.commits?.length===1&&diff.commits[0]?.sha===head&&Array.isArray(diff.files)&&
+        diff.files.length>=1&&diff.files.length<=paths.length&&new Set(diff.files.map(f=>f.filename)).size===diff.files.length&&
+        diff.files.every(file=>file.status==='modified'&&paths.includes(file.filename));
+    } catch {return false;}
+  }
+
   async function initialRepairPullSource(task, scope) {
     const {integration_id,lane_ruleset_id}=scope??{};
     if(!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(integration_id) ||
@@ -561,5 +577,5 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
     }
   }
   return { inspect, inspectLanded, preview: candidate => inspect(candidate, true), requestMerge, rerunTarget,
-    mergeStatus, publicationSource, samePullSource, initialRepairPullSource, openInitialRepairPull, openCandidatePull, repairSource, transferAnchor };
+    mergeStatus, publicationSource, samePullSource, repairDiffAllowed, initialRepairPullSource, openInitialRepairPull, openCandidatePull, repairSource, transferAnchor };
 }

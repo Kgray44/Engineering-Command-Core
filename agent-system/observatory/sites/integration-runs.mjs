@@ -1,5 +1,5 @@
 import { taskOperation } from './task-engine.mjs';
-import { settleSamePullAdvance } from './same-pull-ledger.mjs';
+import { reserveSamePullAdvance, settleSamePullAdvance } from './same-pull-ledger.mjs';
 import { resolveReviewedTaskRepair } from './same-pull-verifier.mjs';
 import { deliveryPolicy, nextDeliveryAction } from './delivery-policy.mjs';
 import { isRevision, REPO } from './github.mjs';
@@ -197,7 +197,7 @@ function actionFor(body) {
   }
   if (op === 'attach' && positive(body.pr_number)) return { ...action, pr_number: body.pr_number };
   if (op === 'publish' && isRevision(body.head_sha)) return { ...action, head_sha: body.head_sha };
-  if (['refresh','stop','inspect_logs','disarm_ci_reruns','verify_landed'].includes(op)) return action;
+  if (['refresh','stop','inspect_logs','disarm_ci_reruns','verify_landed','queue_repair_proof','queue_repair_advance','reconcile_repair_proof'].includes(op)) return action;
   if (op === 'arm_ci_reruns' && isRevision(body.head_sha) && isRevision(body.base_sha)) {
     return { ...action, head_sha:body.head_sha, base_sha:body.base_sha };
   }
@@ -238,6 +238,19 @@ async function observedRepairReview({query,scope,run,row,grant}) {
     ? {revision:proof.candidate_sha,tree:proof.tree_sha} : null;
 }
 
+async function pendingRepairProof({query,scope,run,row,grant}) {
+  if (!grant || !row || run?.stopped || run?.state!=='blocked'||run.evidence?.reason!=='ci_failure'||
+      run.task?.authorization!=='scoped_independent_verifier'||grant.task_id!==run.task.id||
+      !positive(grant.lane_ruleset_id)||grant.lane_ruleset_id!==run.same_pull_lane?.ruleset_id||
+      run.published_branch!=='aads/repair-pr/'+run.id||!positive(run.pr_number)||run.merge_attempt) return null;
+  const cause=JSON.parse(row.engine).ci_source_repair;
+  if(!cause||cause.integration_id!==run.id||cause.pr_number!==run.pr_number||cause.revision!==run.head_sha||
+      cause.base_sha!==run.evidence.base_sha||!Array.isArray(cause.paths)||!cause.paths.length||
+      cause.paths.length>12||!cause.paths.every(repairablePath))return null;
+  const proof=await resolveReviewedTaskRepair({query,scope,run,row,specVersion:grant.spec_version});
+  return proof?{...proof,paths:cause.paths}:null;
+}
+
 async function tickDelivery(context) {
   const {db,owner,namespace,repository,access,body,now,clock,github}=context;
   const requested=body.task_ids;
@@ -257,7 +270,9 @@ async function tickDelivery(context) {
       AND (i.task_attempt_id=json_extract(p.engine,'$.attempts[#-1].id') OR
         (json_extract(i.record,'$.same_pull_advance.status')='observed'
           AND json_extract(i.record,'$.published_branch')='aads/repair-pr/' || i.id
-          AND json_extract(i.record,'$.reviewed_source.attempt_id')=json_extract(p.engine,'$.attempts[#-1].id')))
+          AND json_extract(i.record,'$.reviewed_source.attempt_id')=json_extract(p.engine,'$.attempts[#-1].id')) OR
+        (json_type(i.record,'$.same_pull_lane.ruleset_id')='integer'
+          AND i.id=json_extract(p.engine,'$.ci_source_repair.integration_id')))
     WHERE p.owner_id=? AND p.namespace=? AND json_extract(p.record,'$.repository')=?
       AND ((json_extract(p.record,'$.owner_acceptance')='accepted' AND json_extract(p.engine,'$.state')='completed'
         AND json_extract(p.engine,'$.accepted_at')>=?) OR
@@ -274,6 +289,18 @@ async function tickDelivery(context) {
     const task=eligibleDeliveryCandidate(row,repository,grant);
     if (!task) continue;
     const run=row.integration?JSON.parse(row.integration):null;
+    if(run?.same_pull_lane && run.task?.attempt_id!==task.attempt_id && run.same_pull_advance?.status!=='observed') {
+      const stage=run.same_pull_advance?.status==='reserved' ? 'refresh' :
+        run.transfer?.kind==='repair_proof' ? (run.transfer.status==='verified'?'queue_repair_advance':
+          run.transfer.status==='unknown'||(run.transfer.status==='sending'&&Date.parse(run.transfer.expires_at)<=now)?
+          'reconcile_repair_proof':null) :
+        !run.transfer||run.transfer.kind===undefined?'queue_repair_proof':null;
+      if(!stage||(!settings.auto_pr&&stage!=='refresh'))continue;
+      if(stage!=='refresh'&&!await pendingRepairProof({query,scope:args,run,row,grant}))continue;
+      const response=await integrationOperation({...context,worker:false,automation:{repairPhase:true},
+        body:{op:stage,id:run.id,expected_version:run.version,operation_id:body.operation_id}});
+      return response.status<300?success({step:stage,run:response.body.run}):response;
+    }
     const review=(current,activeGrant)=>run?.same_pull_advance?.status==='observed' ?
       observedRepairReview({query,scope:args,run,row:current,grant:activeGrant}) : deliveryReview(query,args,current,task);
     const reviewed=await review(row,grant);
@@ -386,7 +413,7 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
   const tick = body?.op === 'repair_tick' || ciTick;
   const claimOperation = ['integration_claim','repair_claim'].includes(body?.op) || tick;
   const asJob = (run, job) => ({ ...job, ...(job.kind === 'source_repair' ? { task_id: run.task?.id ?? null } :
-    { task: sourceFor(run), ref_id: run.reviewed_source?.repair_id ?? run.id }),
+    { task: job.repair_task ?? sourceFor(run), ref_id: job.repair_id ?? run.reviewed_source?.repair_id ?? run.id }),
     integration_id: run.id, version: run.version });
   if (claimOperation && body.id !== undefined) return errors(400, 'Integration work selection belongs to the queue');
   if (claimOperation) {
@@ -524,8 +551,91 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
       ? success({access,run:next}):conflict();
   }
   if (merged(current)) return errors(409, 'The integration already has verified merge evidence');
+  const repairWork=current.transfer?.kind==='repair_proof'||current.transfer?.kind==='repair_advance';
+  const currentProof=async()=>pendingRepairProof({query,scope:[owner,namespace,repository],run:current,
+    row:await candidateRow(current.task?.id),grant:activeVerifierGrant(access,repository,clock())});
+  const sourceView=proof=>({id:proof.task_id,head_sha:proof.candidate_sha,parent_sha:proof.head_sha,
+    branch:proof.retained_branch,tree_sha:proof.tree_sha});
+  const exactProof=(a,b)=>!!a && !!b && JSON.stringify(a)===JSON.stringify(b);
+  const writeRepair=(next,kind)=>update({...next,version:current.version+1},current.version,action.operation_id,kind)
+    .then(record=>record?success({access,run:decode(record)}):conflict());
+  async function repairDeliveryAllowed() {
+    const {body:policy}=await deliveryPolicy({db,owner,namespace,repository,access,worker:false,body:{op:'delivery_policy'}});
+    return Boolean(policy?.settings.auto_pr&&policy.settings.auto_ci);
+  }
+  if(['queue_repair_proof','queue_repair_advance','reconcile_repair_proof'].includes(action.op)) {
+    if(!automation?.repairPhase || !access.transfer_enabled || !access.publish_enabled)
+      return errors(403,'Internal repair delivery authorization required');
+    const proof=await currentProof();
+    if(!proof || current.same_pull_advance || (action.op==='queue_repair_proof'&&repairWork))
+      return errors(409,'Exact reviewed Task repair is not available');
+    if(!await repairDeliveryAllowed())return errors(409,'Repair publication is off');
+    const transfer={status:'queued',kind:'repair_proof',at,branch:proof.proof_branch,repair_id:proof.id,repair_task:sourceView(proof),
+      repair_paths:proof.paths,proof};
+    if(action.op==='reconcile_repair_proof') {
+      const transfer=current.transfer;
+      if(transfer?.kind!=='repair_proof'||!exactProof(proof,transfer.proof)||
+          !(transfer.status==='unknown'||(transfer.status==='sending'&&Date.parse(transfer.expires_at)<=now)))return conflict();
+      const frozen=await github.publicationSource(transfer.repair_task,transfer.branch);
+      if(!frozen.available||!frozen.branch_exists||frozen.pr_number||frozen.tree_sha!==proof.tree_sha)return errors(409,'Exact repair proof not visible yet');
+      return writeRepair({...current,transfer:{...transfer,status:'verified'}},'transfer_repair_proof_reconciled');
+    }
+    if(action.op==='queue_repair_proof')return writeRepair({...current,transfer},'transfer_repair_proof_queued');
+    if(current.transfer?.kind!=='repair_proof'||current.transfer.status!=='verified'||!exactProof(proof,current.transfer.proof))
+      return errors(409,'Exact frozen repair proof is not available');
+    return writeRepair({...current,transfer:{...transfer,kind:'repair_advance',
+      advance:{branch:current.published_branch,previous_head:current.head_sha,tree_sha:proof.tree_sha,pr_number:current.pr_number}}},
+      'transfer_repair_advance_queued');
+  }
+  if(worker&&repairWork) {
+    if(!deliveryWorker)return errors(403,'Repair delivery requires the dedicated worker');
+    const transfer=current.transfer;
+    if(action.op==='integration_claim') {
+      if(transfer.status!=='queued'||!exactProof(await currentProof(),transfer.proof))return success({job:null});
+      const claimed={...transfer,status:'claimed',worker_id:action.worker_id,claim_id:action.operation_id,
+        expires_at:new Date(now+transferLeaseMs).toISOString()};
+      const result=await writeRepair({...current,transfer:claimed},'transfer_repair_claimed');
+      return result.status===200?success({job:asJob(result.body.run,claimed)}):result;
+    }
+    if(transfer.worker_id!==action.worker_id||transfer.claim_id!==action.claim_id||Date.parse(transfer.expires_at)<=now)
+      return errors(409,'Repair transfer claim is invalid or expired');
+    const proof=transfer.proof, source=transfer.repair_task;
+    if(action.op==='integration_begin') {
+      if(transfer.status!=='claimed'||proof.tree_sha!==action.tree_sha||!exactProof(await currentProof(),proof))
+        return errors(409,'Reviewed repair evidence changed');
+      if(transfer.kind==='repair_advance') {
+        const grant=activeVerifierGrant(access,repository,clock());
+        const input={integration_id:current.id,pr_number:current.pr_number,branch:current.published_branch,
+          prior:current.head_sha,candidate:proof.candidate_sha,tree:proof.tree_sha,base:current.evidence.base_sha,
+          proof_branch:proof.proof_branch,repair_id:proof.id,lane_ruleset_id:grant?.lane_ruleset_id};
+        const observation=await github.samePullSource?.(input);
+        const scoped=await github.repairDiffAllowed?.(input.prior,input.candidate,proof.paths);
+        if(!scoped||!exactProof(await currentProof(),proof))return errors(409,'Repair does not match recorded allowed changes');
+        const reserved=reserveSamePullAdvance({run:current,source:proof,
+          grant:{...grant,repository,integration_id:current.id,pr_number:current.pr_number,head_sha:input.prior,base_sha:input.base},
+          observation,now:clock(),operation_id:action.operation_id});
+        if(!reserved||!await repairDeliveryAllowed())return errors(409,'The original PR could not be pinned for repair');
+        return writeRepair({...reserved,transfer:{...transfer,status:'sending'}},'transfer_repair_advance_begun');
+      }
+      const frozen=await github.publicationSource(source,transfer.branch);
+      const verified=frozen.available&&frozen.branch_exists&&frozen.tree_sha===proof.tree_sha&&!frozen.pr_number;
+      if(!verified&&!(frozen.transfer_required||(frozen.available&&!frozen.branch_exists&&frozen.tree_sha===proof.tree_sha))||
+          (!verified&&action.shallow_base&&!await github.transferAnchor(action.shallow_base))||
+          !exactProof(await currentProof(),proof)||!await repairDeliveryAllowed())return errors(409,'Protected repair proof ref not confirmed');
+      return writeRepair({...current,transfer:{...transfer,status:verified?'verified':'sending'}},'transfer_repair_proof_begun');
+    }
+    if(action.op!=='integration_report'||!['claimed','sending'].includes(transfer.status))return conflict();
+    if(transfer.kind==='repair_advance') {
+      if(current.same_pull_advance?.status==='reserved')return success({access,run:current});
+      return writeRepair({...current,transfer:{...transfer,status:'failed'}},'transfer_repair_advance_not_sent');
+    }
+    const frozen=transfer.status==='sending'?await github.publicationSource(source,transfer.branch):null;
+    const verified=frozen?.available&&frozen.branch_exists&&frozen.tree_sha===proof.tree_sha&&!frozen.pr_number;
+    return writeRepair({...current,transfer:{...transfer,status:verified?'verified':transfer.status==='sending'?'unknown':'failed'}},
+      'transfer_repair_proof_readback');
+  }
   const sameCandidate = async () => {
-    if (automation && !await automation.guard()) return false;
+    if (automation && (!automation.guard || !await automation.guard())) return false;
     if (!current.task) return true;
     const latest=await candidateRow(current.task.id);
     if(current.same_pull_advance?.status==='observed') return !!(automation &&

@@ -1,3 +1,4 @@
+import { repairablePath, repairDiffPaths } from '../../agent-system/observatory/sites/source-repair.mjs';
 import { execFile } from 'node:child_process';
 import { lstat, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
@@ -88,6 +89,12 @@ export async function transferReviewedCandidate({ job, workspace, scratchRoot, t
     if (head !== task.head_sha || parent !== task.parent_sha || !sha.test(tree) || extra) return { status: 'failed' };
     if (await git(scratch, ['cat-file', '-t', tree], { env: objectEnv }) !== 'tree') return { status: 'failed' };
     if (shallowBase) await git(scratch, ['merge-base', '--is-ancestor', shallowBase, head], { env: objectEnv });
+    if (job.repair_paths!==undefined || advance) {
+      if (!Array.isArray(job.repair_paths)||!job.repair_paths.length||job.repair_paths.length>12||
+          !job.repair_paths.every(repairablePath)) return {status:'failed'};
+      const raw=await git(scratch,['diff-tree','-r','--raw','--no-commit-id','--no-renames','-z',parent,head],{env:objectEnv});
+      if(!repairDiffPaths(raw,job.repair_paths))return {status:'failed'};
+    }
     if (advance) {
       if (tree !== advance.tree_sha || signal?.aborted) return {status:'failed'};
       const networkEnv = { ...env, GIT_ALTERNATE_OBJECT_DIRECTORIES: objectDir };
