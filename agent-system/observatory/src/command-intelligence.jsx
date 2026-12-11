@@ -298,7 +298,7 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
     animateClose();
   }
   function renderSources(analysis,projection) {
-    return <SourceList result={projection??analysis} projection={projection} onNavigate={followSource} collapsed max={projection?5:12}/>;
+    return <SourceList result={projection??analysis} projection={projection} onNavigate={followSource} collapsed max={projection?5:32}/>;
   }
   async function helpful(resultId) {
     const reply=await fetch(intelligencePath,{method:'POST',headers:{...headers,'content-type':'application/json'},

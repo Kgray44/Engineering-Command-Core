@@ -56,9 +56,9 @@ export function chatMetrics(evidence) {
   return metrics.slice(0,24);
 }
 
-const pullCheckQuestion=/\b(?:checks?|ci|runs?|workflows?)\b/i;
-const pullMergeQuestion=/\b(?:which|how many|are|is|were|was)\b[^?.!]*\bmerged\b/i;
-const pullSummaryQuestion=/^(?:(?:can|could|would) you\s+|please\s+)?(?:what\s+(?:changed|landed)|summari[sz]e|overview|show|list|count|how many|(?:latest|recent)\s+(?:pull requests|prs))\b/i;
+const pullCheckQuestion=/\b(?:checks?|ci|runs?|workflows?|performance)\b/i;
+const pullMergeQuestion=/^(?:which|how many|are|is|were|was|what\s+(?:has|was))\b[^?.!]*\bmerged\b/i;
+const pullSummaryQuestion=/^(?:(?:can|could|would) you\s+|please\s+)?(?:what\s+(?:changed|landed)|(?:show|list|summari[sz]e)(?:\s+me)?\s+(?:the\s+)?(?:(?:recent|latest)\s+)?(?:pull requests|prs)|(?:overview|summary)\s+of|(?:latest|recent)\s+(?:pull requests|prs))\b/i;
 
 export function pullChatHeading(question) {
   if (pullCheckQuestion.test(question)) return 'Pull request checks';

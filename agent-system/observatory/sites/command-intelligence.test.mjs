@@ -1,3 +1,4 @@
+import { summarizeRecentPulls } from './ask-chat.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { briefingWindow, groupAttention, summarizeEvents, projectRecommendations, selectAskOperations } from './command-facts.mjs';
@@ -257,6 +258,11 @@ test('latest pull request answers survive unrelated GitHub refreshes and revalid
     enabled:true,consent:true,enabledGroups:{command:true},enabledCapabilities:{'INT-08':true}}})).status,200);
   const question='What changed in the latest pull requests?';
   assert.deepEqual(selectAskOperations(question),[{kind:'recent-pulls',withChecks:false}]);
+  const evidence=[{id:'s1',type:'pull',record:{state:'merged'}}];
+  for(const explanation of ['Why were these PRs merged?','Show why these PRs changed',
+    'Show the performance of the latest PRs','Show the files these PRs modified']) {
+    assert.equal(summarizeRecentPulls(explanation,evidence),null);
+  }
   const ask=()=>stage.run(path,{op:'analyze',capability:'INT-08',subject:{question},operationId:crypto.randomUUID()});
   const result=(await ask()).body;
   assert.equal(result.state,'READY',JSON.stringify(result));
