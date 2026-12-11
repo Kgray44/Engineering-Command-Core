@@ -235,7 +235,12 @@ test('workspace activity reads task execution, active Verifier runs, PR publicat
   part.sqlite.prepare(`INSERT INTO verifier_reviews
     (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,state,snapshot,updated_at,requested_at,lease_until)
     VALUES (?,?,?,?,?,1,?,?,'active',?,?,?,?)`)
-    .run(owner,namespace,repository,runId,task,'attempt-active',revision,JSON.stringify({title:'Fixture verification',criteria:[]}),now,now,now+60_000);
+    .run(owner,namespace,repository,runId,task,'attempt-active',revision,
+      JSON.stringify({title:'Fixture verification',criteria:[{id:'build',description:'Verify the build'}]}),now,now,now+60_000);
+  part.sqlite.prepare(`INSERT INTO verifier_run_events
+    (owner_id,namespace,repository,review_id,event_key,kind,category,recorded_at,payload)
+    VALUES (?,?,?,?,'fixture:build','objective_completed','objective',?,?)`)
+    .run(owner,namespace,repository,runId,now,JSON.stringify({criterion_id:'build',status:'passed'}));
   const delivery=part.sqlite.prepare(`INSERT INTO integration_runs
     (owner_id,namespace,id,task_id,head_sha,state,version,updated_at,record,event) VALUES (?,?,?,?,?,'awaiting_pr',1,?,?,?)`);
   const integration=()=>crypto.randomUUID();
@@ -252,6 +257,10 @@ test('workspace activity reads task execution, active Verifier runs, PR publicat
     active.summary.delivery_operations,active.summary.github_ci,active.summary.github_ci_queued],[1,1,1,1,1,1]);
   assert.equal(active.tasks[0].id,task);
   assert.equal(active.verifierRuns[0].id,runId);
+  assert.equal(active.verifierRuns[0].objectives.passed,1);
+  const overview=await reader.read('verifier-overview');
+  assert.deepEqual(overview.runs.map(run=>run.id),[runId]);
+  assert.deepEqual(overview.runs[0].objectives,active.verifierRuns[0].objectives);
   assert.deepEqual(active.delivery[0].steps,['Opening a pull request']);
   assert.equal(active.ci[0].id,41);
 });
