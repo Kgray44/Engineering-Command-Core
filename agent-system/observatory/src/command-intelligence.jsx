@@ -3,7 +3,7 @@ import {ArrowUpRight,AudioLines,BellDot,BookOpen,ChevronRight} from 'lucide-reac
 import {activityHref} from './github-activity.mjs';
 import {planningDocumentHref} from './planning-source.mjs';
 import {taskHref} from './task-workspace.mjs';
-import {verifierRunHref} from './verifier-routes.mjs';
+import {parseVerifierHref,verifierRunHref} from './verifier-routes.mjs';
 import {AskLauncher} from './ask-launcher.jsx';
 import {AskChatPanel} from './ask-chat.jsx';
 import './command-intelligence.css';
@@ -48,6 +48,8 @@ function sourceLink({type,canonicalId},record) {
   if(type==='task') return taskHref(canonicalId);
   if(type==='project'&&uuid.test(canonicalId)) return '#projects/'+canonicalId;
   if(type==='verifier') return verifierRunHref(canonicalId,record?.task_id);
+  if(type==='verifier-overview') return '#verifier';
+  if(type==='running-work') return '#overview';
   if(type==='delivery'&&taskId.test(canonicalId)) return '#merge?task='+encodeURIComponent(canonicalId);
   if(type==='ci-run'&&/^\d+$/.test(canonicalId)) return activityHref('runs',canonicalId);
   if(type==='pull'&&/^\d+$/.test(canonicalId)) return activityHref('pulls',canonicalId);
@@ -258,12 +260,20 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
   async function send(text,retryId) {
     if(demo||!text||pending.current||phase==='closing') return;
     const retry=retryId?turns.find(turn=>turn.id===retryId):null;
+    const route=window.location.hash;
+    const verifier=parseVerifierHref(route);
+    const workspaceView=verifier?'verifier':route.startsWith('#projects')?'projects':route.startsWith('#tasks')?'tasks'
+      :route.startsWith('#pull-requests')?'pulls':route.startsWith('#ci-runs')?'ci':route.startsWith('#memory')?'memory'
+        :route.startsWith('#merge')?'delivery':'overview';
     const scope=retry?.scope??{
+      workspaceView,
       ...(currentTaskId&&taskId.test(currentTaskId)?{taskId:currentTaskId}:{}),
       ...(projectId&&uuid.test(projectId)?{projectId}:{}),
+      ...(verifier?.run?{verifierRunId:verifier.run}:{}),
     };
     const prior=retry?turns.slice(0,turns.indexOf(retry)):turns;
     const history=prior.filter(turn=>turn.scope?.taskId===scope.taskId&&turn.scope?.projectId===scope.projectId&&
+      turn.scope?.verifierRunId===scope.verifierRunId&&turn.scope?.workspaceView===scope.workspaceView&&
       (turn.analysis?.state==='READY'||turn.projection?.state==='READY')).slice(-3).map(turn=>({
       question:[...turn.question].slice(0,420).join(''),
       reply:[...(turn.analysis?.presentation?.reply?.answer??turn.analysis?.value?.answer??turn.projection?.presentation?.reply?.answer??'')].slice(0,380).join(''),

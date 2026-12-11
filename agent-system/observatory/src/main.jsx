@@ -498,13 +498,13 @@ return <div className="app-shell"><Ambient/><aside className="sidebar"><div clas
   records={records} events={execution?.events} github={demo?null:github} execution={demo?null:execution}
   ready={!demo&&hasLiveFeed} ui={githubUi} headers={verificationHeaders}/></Suspense>}
 {page==='detail'&&(current?<><div className="task-detail-toolbar"><button className="back" onClick={()=>navigate('tasks')}><ArrowLeft size={15}/> Back to Task Control Center</button>
-{!demo&&canonical&&<Suspense fallback={null}><TaskVerification taskId={current.id} headers={verificationHeaders} version={canonical.version}/></Suspense>}
 {conversation&&<a className="primary-button" href={codexThreadHref(conversation)}>Open in Codex</a>}
 <TaskReportExport key={current.id} disabled={!demo&&(loadingPrice||!hasLiveFeed||Boolean(engineSummary&&!canonical)||Boolean(proposalControls&&legacyHistory?.taskId!==current.id))}
   snapshot={{task:canonical?.task??current,canonical,attempts:taskAttempts,pricing,workerAccess,records,events:taskEvents,audits:taskAudits,github:demo?null:github,telemetrySource:taskTelemetrySource,integrationRuns:integrationRuns.runs,
     coverage:demo?'Simulated demonstration data. Times use UTC.':legacyHistory?.taskId===current.id&&legacyHistory?.unavailable?'Legacy proposal audit history could not be read. The report includes the remaining linked records. Times use UTC.':undefined}}/></div>
 <nav className="task-section-nav" aria-label="Jump to Task section">
   {engineSummary&&<button className="quiet-button" disabled={!hasLiveFeed} onClick={()=>jumpToSection('task-controls')}>Execution controls</button>}
+  {!demo&&canonical&&<button className="quiet-button" onClick={()=>jumpToSection('task-verifier-checklist')}>Verification checklist</button>}
   <button className="quiet-button" onClick={()=>jumpToSection('task-timeline')}>Timeline</button>
   <button className="quiet-button" onClick={()=>jumpToSection('task-development-notes')}>Development notes</button>
   {(proposalControls||canonical&&hasLiveFeed&&!publishedIntake)&&<button className="quiet-button" onClick={()=>jumpToSection('task-editor')}>Task editor</button>}
@@ -514,6 +514,10 @@ return <div className="app-shell"><Ambient/><aside className="sidebar"><div clas
   <button className="quiet-button" onClick={()=>jumpToSection('task-telemetry')}>Telemetry</button>
   {canonical&&!demo&&hasLiveFeed&&<button className="quiet-button" onClick={()=>jumpToSection('task-execution-intelligence')}>Execution intelligence</button>}
 </nav>
+{!demo&&canonical&&<Suspense fallback={<p role="status">Loading verification checklist.</p>}>
+  <TaskVerification key={current.id} taskId={current.id} headers={verificationHeaders} version={canonical.version}
+    criteria={canonical.task.acceptance?.criteria??[]}/>
+</Suspense>}
 {detailState==='completed'&&<div className="task-completion" role="status"><CheckCircle2 size={24} aria-hidden="true"/><div><strong>Implementation complete</strong><small>Owner accepted the verified result.</small></div></div>}
 {!demo&&(canonical?.task??current).owner_acceptance==='accepted'&&
   <IntegrationTaskStatus {...integrationRuns} taskId={current.id} attemptId={canonical?.attempts.at(-1)?.id}/>}

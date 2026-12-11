@@ -72,7 +72,7 @@ test('Merge Workspace sends exact owner rerun controls and renders sanitized ste
   assert.deepEqual(operations.map(({op})=>op),['arm_ci_reruns','disarm_ci_reruns','refresh','inspect_logs']);
 });
 
-async function start(t, { canonical = false, revision = 'a'.repeat(40) } = {}) {
+async function start(t, { canonical = false, verifier = false, revision = 'a'.repeat(40) } = {}) {
   const sql = new DatabaseSync(':memory:');
   t.after(() => sql.close());
   for (const name of readdirSync(new URL('./sites/drizzle/', import.meta.url)).filter(name => name.endsWith('.sql')).sort()) {
@@ -99,6 +99,7 @@ async function start(t, { canonical = false, revision = 'a'.repeat(40) } = {}) {
   }
   const worker = createWorker({
     assets, validate, validateEvent, sourceRevision: revision,
+    ...(verifier?{application:{id:'aetherwake',repository:'Kgray44/Aetherwake'}}:{}),
     fetcher: async url => {
       const path = new URL(url).pathname;
       if (path === '/api/docs/models/gpt-6.2-sol.md') return new Response([
@@ -142,7 +143,7 @@ async function start(t, { canonical = false, revision = 'a'.repeat(40) } = {}) {
     sql.prepare("INSERT INTO github_details(cache_key,credential_key,retry_at,stored_at,payload,validators) VALUES(?,?,?,?,?,'{}')")
       .run(key,credential,Date.now()+600_000,Date.now(),JSON.stringify({detail,observed_at,status:'available'}));
   }
-  return { origin, executor, seedGithubDetail };
+  return { origin, executor, seedGithubDetail, sql };
 }
 
 test('keyboard, reduced motion, versioned edits, dependency admission and reload in the real workspace', { timeout: 120_000 }, async t => {
@@ -831,4 +832,63 @@ test('owner schedules an engine Task, observes blockers and controls the queue',
   await page.getByText('Attempt breakdown',{exact:true}).click();
   await page.getByRole('link',{name:'$0.000146',exact:true}).waitFor();
   await page.locator('.analytics-counts > div').filter({hasText:'Observed session-only tokens'}).getByText('137',{exact:true}).waitFor();
+});
+
+test('Task checklist reads persisted Verifier goals and outcomes without opening the full run', {timeout:30_000}, async t=>{
+  const {origin,sql}=await start(t,{canonical:true,verifier:true});
+  const registered=await fetch(origin+'/api/task-engine/v1',{
+    method:'POST',headers:{origin,'content-type':'application/json','x-observatory-verification':namespace},
+    body:JSON.stringify({op:'register',operation_id:crypto.randomUUID(),fields:{title:'Check precise timings',
+      objective:'Distinguish queue and runner delays without guessing missing measurements.',
+      primary:'integration',profile_id:'integration',criteria:['Stay within scope','Preserve timing precision','Report both times']}}),
+  });
+  assert.equal(registered.status,201);
+  const {task}=await registered.json();
+  const attempt='attempt_'+crypto.randomUUID(),run=crypto.randomUUID(),head='b'.repeat(40),now=Date.now();
+  const criteria=task.acceptance.criteria;
+  const {engine,version}=sql.prepare('SELECT engine,version FROM proposals WHERE task_id=?').get(task.id);
+  const state=JSON.parse(engine);
+  state.state='verifying';
+  state.event={...state.event,operation_id:crypto.randomUUID()};
+  state.attempts=[{id:attempt,state:'verifying',revision:task.revision,candidate_revision:head,started_at:new Date(now).toISOString()}];
+  sql.prepare('UPDATE proposals SET engine=?,version=version+1 WHERE task_id=?').run(JSON.stringify(state),task.id);
+  sql.prepare(`INSERT INTO verifier_reviews(owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,state,snapshot,updated_at,lease_until)
+    VALUES(?,?,?,?,?,?,?,?,'active',?,?,?)`).run(owner,'verification:'+namespace,task.repository,run,task.id,version+1,attempt,head,
+      JSON.stringify({base_revision:task.revision,revision:head,criteria}),now,now+60_000);
+  const observation=sql.prepare(`INSERT INTO verifier_run_events(owner_id,namespace,repository,review_id,event_key,kind,category,recorded_at,payload)
+    VALUES(?,?,?,?,?,?,?,?,?)`);
+  observation.run(owner,'verification:'+namespace,task.repository,run,'checking','objective_started','objective',now,
+    JSON.stringify({criterion_id:criteria[1].id}));
+  const browser=await chromium.launch({headless:true,...(process.env.OBSERVATORY_BROWSER_EXECUTABLE?
+    {executablePath:process.env.OBSERVATORY_BROWSER_EXECUTABLE}:{})});
+  t.after(()=>browser.close());
+  const page=await browser.newPage({viewport:{width:390,height:844},reducedMotion:'reduce'});
+  await page.clock.install();
+  await page.goto(origin+'/?verification='+namespace+'#tasks/'+task.id);
+  const verifier=await fetch(origin+'/api/verifier/v1?view=task&task_id='+task.id,
+    {headers:{'x-observatory-verification':namespace}});
+  assert.equal(verifier.status,200);
+  assert.equal((await verifier.json()).checklist?.criterion_in_progress,criteria[1].id);
+  page.setDefaultTimeout(5500);
+  const checklist=page.getByRole('region',{name:'Verification checklist'});
+  await checklist.getByText('Checking now: Preserve timing precision',{exact:true}).waitFor();
+  assert.equal(await checklist.getByText('Pending',{exact:true}).count(),2);
+  assert.equal(await checklist.getByText('Checking now',{exact:true}).count(),1);
+  observation.run(owner,'verification:'+namespace,task.repository,run,'prepared','report_prepared','lifecycle',now+1,'{}');
+  await page.clock.fastForward(16_000);
+  await checklist.getByText('Report prepared; ECC has not recorded its verdict yet.',{exact:true}).waitFor();
+  assert.equal(await checklist.getByText('No result',{exact:true}).count(),3);
+  assert.equal(await checklist.getByText('Failed',{exact:true}).count(),0);
+  const reports=[{status:'passed',finding:'Only approved scripts changed.'},
+    {status:'failed',finding:'A reversed interval must not become zero.',repair:'Keep sub-millisecond order.'},
+    {status:'passed',finding:'Both bottlenecks appear in the output.'}];
+  sql.prepare("UPDATE verifier_reviews SET state='repair-required',report=? WHERE id=?").run(JSON.stringify({
+    outcome:'repair-required',criteria:criteria.map(({id},i)=>({id,...reports[i],evidence:[]})),
+  }),run);
+  await page.clock.fastForward(16_000);
+  await checklist.getByText('A reversed interval must not become zero.',{exact:false}).waitFor();
+  await checklist.getByText('Keep sub-millisecond order.',{exact:false}).waitFor();
+  assert.equal(await checklist.getByText('Passed',{exact:true}).count(),2);
+  assert.equal(await checklist.getByText('Failed',{exact:true}).count(),1);
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
 });

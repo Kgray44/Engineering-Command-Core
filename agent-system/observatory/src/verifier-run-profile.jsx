@@ -10,6 +10,7 @@ import {
   activeRun, deriveRunEvidence, elapsedBetween, list, mergeRunEvents, runElapsed, stateKey, timestamp,
 } from './verifier-run-data.mjs';
 import {VerifierIntelligence} from './verifier-intelligence.jsx';
+import {VerifierChecklist} from './verifier-checklist.jsx';
 import './verifier-run-profile.css';
 
 const sections = ['Overview', 'Objectives', 'Timeline', 'Findings', 'Tests', 'Logs', 'Evidence', 'Related runs'];
@@ -648,6 +649,13 @@ export function VerifierRunProfile({
   const eventProps = {events, live, more:snapshot.more, busy, loadMore};
   const testReferences = evidenceItems.filter(item => ['test', 'native'].includes(item.type)).length;
   const objectiveProps = {criteria, tests, findings, onInspect:openSection};
+  const checklist=run.checklist??{
+    revision:run.revision,current:run.current,state:run.state,worker_stale:run.worker_stale,
+    report_state:run.outcome?'recorded':terminal?'not-recorded':'pending',
+    report_prepared:events.some(event=>event.kind==='report_prepared'),
+    criterion_in_progress:criteria.findLast(item=>item.status==='running')?.id,
+    criteria,
+  };
   const Heading = primaryHeading ? 'h1' : 'h2';
   return <article className="verifier-run-profile" aria-label="Verification run">
     <header className="vr-header">
@@ -686,11 +694,11 @@ export function VerifierRunProfile({
       <button className="text-button" type="button" onClick={() => openSection(section)}>Clear objective filter</button>
     </div>}
     {section === 'Overview' && <>
+      <VerifierChecklist checklist={checklist} stale={snapshot.status==='error'}/>
       <AssessmentSummary run={run} criteria={criteria} findings={findings} terminal={terminal}
         lineage={lineage} onFindings={() => openSection('Findings')}/>
       <VerifierIntelligence key={run.id} run={run} related={related} headers={headers} section={section} runHref={runHref}
         onInspect={() => openSection('Evidence')}/>
-      <Objectives {...objectiveProps} preview onShowAll={() => openSection('Objectives')}/>
       <Events {...eventProps} preview onShowAll={() => openSection('Timeline')}/>
       <RelatedRuns {...relatedProps}/>
       <RunIdentity run={run} events={events} lineage={lineage}/>

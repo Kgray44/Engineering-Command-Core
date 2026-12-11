@@ -193,11 +193,23 @@ export async function verifierQuery({db,owner,namespace,repository,params,dispat
   if (filters.view === 'candidates') return queryCandidates(q,filters,access,scope,offset);
   if (filters.view === 'task') {
     if (!filters.task) return problem(400,'Task identity required');
-    const [reviews,candidates] = await Promise.all([
+    const [reviews,candidates,current] = await Promise.all([
       run("SELECT * FROM runs WHERE task_id=? ORDER BY current DESC, observed_at DESC,id DESC LIMIT 8",filters.task).all().then(take),
       queryCandidates(q,filters,access,scope,0),
+      run(`SELECT r.*, ${latestEvent} FROM runs r WHERE task_id=? AND current=1
+        AND COALESCE(json_extract(snapshot,'$.purpose'),'full')<>'custody'
+        AND EXISTS (SELECT 1 FROM proposals p WHERE p.owner_id=r.owner_id AND p.namespace=r.namespace
+          AND p.task_id=r.task_id AND json_extract(p.record,'$.repository')=r.repository
+          AND json_extract(p.engine,'$.attempts[#-1].id')=r.attempt_id
+          AND json_extract(p.engine,'$.attempts[#-1].candidate_revision')=r.revision)
+        ORDER BY (display_state IN ('active','queued')) DESC, (display_state='cancelled') ASC, observed_at DESC,id DESC LIMIT 1`,
+        filters.task).first(),
     ]);
-    return ok({access,reviews:present(reviews),candidate:candidates.body.candidates[0]??null});
+    const summaryEvents=current ? await q(`SELECT sequence,kind,category,recorded_at,payload FROM verifier_run_events
+      WHERE owner_id=? AND namespace=? AND repository=? AND review_id=? AND category IN ('lifecycle','objective')
+      ORDER BY sequence`,...scope,current.id).all().then(take) : [];
+    const checklist=current ? projectVerifierReview(current,now,summaryEvents.map(publicEvent),true).checklist : null;
+    return ok({access,reviews:present(reviews),candidate:candidates.body.candidates[0]??null,checklist});
   }
 
   const row = await run(`SELECT r.*, ${latestEvent} FROM runs r WHERE id=?`,filters.run).first();

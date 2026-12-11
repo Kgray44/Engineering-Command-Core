@@ -431,7 +431,7 @@ async function provisionVoyagewrightLifecycle(input) {
 
 export async function provisionTaskWorkspace({ root, task, attempt, interruptedCheckout, author, signal,
   repository = aetherwakeRepository, cloneOrigin = repositoryOrigin(repository), gitCache,
-  sparseDirectories, observe = (_name, action) => action() }) {
+  sparseDirectories, observe = (_name, action) => action(), gitCommand=runFile }) {
   sparseDirectories = sparseProvisioningDirectories(sparseDirectories);
   if (!taskIdPattern.test(task?.id ?? '') || task.repository !== repository ||
       !provisionRevision.test(attempt?.revision ?? '')) throw Error('Invalid Task checkout identity');
@@ -466,13 +466,12 @@ export async function provisionTaskWorkspace({ root, task, attempt, interruptedC
   }
 
   const label = attemptIdPattern.test(attempt.id ?? '') ? attempt.id.slice(8,16) : task.id.slice(5,13);
-  const staging = await mkdtemp(join(parent, '.aads-provision-' + label + '-'))
-    .catch(error => { throw checkoutFailure('allocate staging directory',error); });
+  let staging;
   const env = { ...process.env, GIT_TERMINAL_PROMPT:'0' };
   delete env.AADS_TASK_WORKER_KEY;
   const run = async (operation, ...args) => {
     try {
-      return await runFile('git', args, {
+      return await gitCommand('git', args, {
         cwd:staging, env, signal, windowsHide:true, timeout:180_000, maxBuffer:64 * 1024,
       });
     } catch (error) {
@@ -480,10 +479,43 @@ export async function provisionTaskWorkspace({ root, task, attempt, interruptedC
       throw checkoutFailure(operation, error);
     }
   };
+  const discardPrivateStaging = async () => {
+    if (!staging) return;
+    const resolved=await realpath(staging).catch(error=>{
+      if (error.code!=='ENOENT') throw error;
+      return null;
+    });
+    if (resolved!==null) {
+      const entry=await lstat(staging);
+      // Remove only the unique staging directory allocated by this attempt.
+      // Never touch the Task's final checkout, another Git lock or any shared cache.
+      if (resolved!==staging||dirname(resolved)!==parent||!entry.isDirectory()||entry.isSymbolicLink())
+        throw Error('Private staging identity changed');
+      await rm(staging,{recursive:true,force:true,maxRetries:6,retryDelay:250});
+    }
+    staging=undefined;
+  };
+  const preparePrivateStaging = async () => {
+    signal?.throwIfAborted();
+    staging=await mkdtemp(join(parent,'.aads-provision-'+label+'-'))
+      .catch(error=>{throw checkoutFailure('allocate staging directory',error);});
+    await run('initialize repository','-c','core.longpaths=true','init','--quiet');
+    if (process.platform==='win32') await run('configure long paths','config','--local','core.longpaths','true');
+    if (sparseDirectories) await run('set sparse provisioning origin','remote','add','origin',cloneOrigin);
+  };
+  const restartPrivateStaging = async failure => {
+    // A killed or interrupted fetch can leave shallow.lock or partial refs.
+    // Never send the next idempotent retry through the abandoned transaction.
+    try { await discardPrivateStaging(); }
+    catch {
+      const held=checkoutFailure('discard incomplete fetch',{checkoutCategory:'reconciliation_required'});
+      held.tries=failure.tries;
+      throw held;
+    }
+    await preparePrivateStaging();
+  };
   try {
-    await run('initialize repository', '-c', 'core.longpaths=true', 'init', '--quiet');
-    if (process.platform==='win32') await run('configure long paths', 'config','--local','core.longpaths','true');
-    if (sparseDirectories) await run('set sparse provisioning origin', 'remote', 'add', 'origin', cloneOrigin);
+    await preparePrivateStaging();
     await observe('checkout_fetch',async () => {
       const fetchPinned = (source, origin) => run(source, 'fetch','--quiet','--depth=1','--no-tags',origin,attempt.revision);
       // A promisor clone may contain the commit but lack trees or blobs. Its
@@ -498,6 +530,7 @@ export async function provisionTaskWorkspace({ root, task, attempt, interruptedC
         } catch (error) {
           signal?.throwIfAborted();
           if (error.category === 'storage_exhausted' || error.category === 'filesystem_access') throw error;
+          await restartPrivateStaging(error);
         }
       }
       for (let attemptNumber=1; ; attemptNumber++) {
@@ -511,6 +544,7 @@ export async function provisionTaskWorkspace({ root, task, attempt, interruptedC
           error.tries = attemptNumber;
           if (!error.retryable || attemptNumber >= 3) throw error;
           await sleep(500 * 2 ** (attemptNumber - 1), undefined, { signal });
+          await restartPrivateStaging(error);
         }
       }
     });
@@ -549,13 +583,7 @@ export async function provisionTaskWorkspace({ root, task, attempt, interruptedC
     return destination;
   } finally {
     try {
-      const leftover = await realpath(staging).catch(error => {
-        if (error.code !== 'ENOENT') throw error;
-        return null;
-      });
-      if (leftover === staging && dirname(leftover) === parent) {
-        await rm(staging, { recursive:true, force:true, maxRetries:6, retryDelay:250 });
-      }
+      await discardPrivateStaging();
     } catch {
       console.error('The worker retained an incomplete provisioning directory for inspection.');
     }

@@ -65,6 +65,33 @@ export function projectVerifierReview(row, now, events = [], detail = false) {
   const latest=events.at(-1)??event;
   const currentObjective=latest?.payload?.criterion_id;
   const completed = row.completed_at ?? row.cancelled_at ?? row.interrupted_at ?? null;
+  const prepared = events.some(item=>item.kind==='report_prepared') || event?.kind==='report_prepared';
+  const stale = row.heartbeat_at != null && now-row.heartbeat_at>workerFreshMs;
+  const active = row.display_state==='active' && !stale && !prepared && !report;
+  const waiting = row.display_state==='queued' || (row.display_state==='active' && !stale && !prepared);
+  // Only the latest declared check with an observed start and no disposition
+  // is in progress. Starting a check is not itself verification evidence.
+  const focused = active ? events.findLast(item=>item.kind==='objective_started' &&
+    progress.get(item.payload?.criterion_id)?.status==='running' &&
+    criteria.some(criterion=>criterion.id===item.payload?.criterion_id))?.payload.criterion_id ?? null : null;
+  const checklist = {
+    run_id:row.id, task_id:row.task_id, attempt_id:row.attempt_id, revision:row.revision,
+    state:row.display_state, purpose:snapshot.purpose??'full', current:Boolean(row.current),
+    report_state:report ? 'recorded' :
+      waiting ? 'pending' : row.display_state==='active'&&!stale&&prepared ? 'prepared' : 'not-recorded',
+    report_prepared:prepared, worker_stale:stale, criterion_in_progress:focused,
+    criteria:criteria.map(criterion=>{
+      const result = results.has(criterion.id);
+      const status = result ? criterion.status : focused===criterion.id ? 'running' :
+        waiting && progress.get(criterion.id)?.status==='running' ? 'awaiting-result' :
+        waiting ? 'pending' : 'unverified';
+      return {id:criterion.id,description:criterion.description??criterion.title??criterion.id,status,
+        ...(result ? {finding:criterion.finding,repair:criterion.repair,evidence:criterion.evidence} : {}),
+        ...(report ? {advisories:advisories.filter(item=>item.criterion_id===criterion.id)
+          .map(({id,summary,repair})=>({id,summary,repair}))} : {}),
+      };
+    }),
+  };
   return {
     id:row.id,task_id:row.task_id,attempt_id:row.attempt_id,revision:row.revision,repository:row.repository,
     title:snapshot.title ?? row.task_title ?? row.task_id,objective:detail ? snapshot.objective ?? null : undefined,
@@ -95,6 +122,6 @@ export function projectVerifierReview(row, now, events = [], detail = false) {
     eligible:row.display_state === 'queued' ? Boolean(row.queue_eligible) : undefined,
     queue_reason:row.display_state === 'queued' ? row.queue_eligible ? 'Waiting for a verifier worker' : 'Waiting for active verification authorization' : null,
     interruption_reason:row.interruption_reason ?? null,
-    ...(detail ? {criteria,findings,tests:[...tests.values()],evidence,prior_review_id:snapshot.previous_review_id??null,telemetry:report?.telemetry ?? null} : {}),
+    ...(detail ? {criteria,findings,checklist,tests:[...tests.values()],evidence,prior_review_id:snapshot.previous_review_id??null,telemetry:report?.telemetry ?? null} : {}),
   };
 }
