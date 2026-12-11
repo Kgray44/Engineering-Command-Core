@@ -7,6 +7,9 @@ import {pathToFileURL} from 'node:url';
 import test from 'node:test';
 import {promisify} from 'node:util';
 import {transferReviewedCandidate} from './integration-transfer.mjs';
+import {applyMigrations,openPartition} from '../../agent-system/observatory/sites/sqlite-runtime.mjs';
+import {taskOperation} from '../../agent-system/observatory/sites/task-engine.mjs';
+import {verifierOperation} from '../../agent-system/observatory/sites/verifier.mjs';
 import {readVerifierDeliveryObjects,prepareVerifierCustody,verifierCustodyBudget} from './ecc-verifier-custody.mjs';
 
 const task='task_00000000-0000-4000-8000-000000000010';
@@ -347,4 +350,61 @@ test('native repair rejects missing original objects and off-lineage failed Git 
   await assert.rejects(prepareVerifierCustody({...f.options,claim:{...claim,task_base_revision:'e'.repeat(40)}}),/ancestry|Git/i);
   // The source has the new candidate, but that candidate cannot attest its own prior CI failure.
   await assert.rejects(prepareVerifierCustody({...f.options,claim:{...claim,ci_source_repair:{base_sha:f.base,revision}}}),/ancestry|Git/i);
+});
+
+test('a native CI repair reaches independent review with the task and patch baselines actually readable',async t=>{
+  const f=await fixture(t);
+  const {sqlite,DB:db}=openPartition(':memory:');
+  t.after(()=>sqlite.close());
+  applyMigrations(sqlite);
+  const owner='repair-contract',namespace='live',now=Date.now(),session_id=crypto.randomUUID();
+  const scope={db,owner,namespace,repository,projectAware:true,validate:()=>true,revision:async()=>f.base,now};
+  const execute=(access,body,deliveryRepair)=>taskOperation({...scope,access,body,...(deliveryRepair?{deliveryRepair}:{})});
+  const initial={id:task,repository,revision:f.base,title:'Contract regression',objective:'Keep the original Git tree',
+    owner_acceptance:'not_reviewed',acceptance:{criteria:[{id:'proof',description:'Preserve baseline'}]},
+    prerequisites:{task_ids:[],capabilities:[]}};
+  const engine={executor:'codex',state:'verifying',spec_version:1,attempts:[{id:attempt,executor:'codex',state:'verifying',
+    revision:f.base,candidate_revision:f.revision,branch,session_id,spec_version:1,finished_at:new Date(now-1000).toISOString()}],
+    event:{operation_id:crypto.randomUUID()}};
+  sqlite.prepare('INSERT INTO proposals (owner_id,namespace,task_id,created_at,record,engine,version) VALUES (?,?,?,?,?,?,1)')
+    .run(owner,namespace,task,new Date(now).toISOString(),JSON.stringify(initial),JSON.stringify(engine));
+  const integration_id=crypto.randomUUID(),pr_number=9;
+  sqlite.prepare("INSERT INTO integration_runs (owner_id,namespace,id,task_id,task_attempt_id,head_sha,pr_number,state,version,updated_at,record,event) VALUES (?,?,?,?,?,?,?,'blocked',1,?,?,?)")
+    .run(owner,namespace,integration_id,task,attempt,f.revision,pr_number,new Date(now).toISOString(),'{}',JSON.stringify({operation_id:crypto.randomUUID()}));
+  const jobs=[{run_id:80,workflow_id:81,run_attempt:1,job_id:82}];
+  const ci={integration_id,integration_version:1,pr_number,base_sha:f.base,paths:['src/item.txt'],jobs,recheck:async()=>true};
+  const request={op:'command',operation_id:crypto.randomUUID(),task_id:task,expected_version:1,
+    action:{type:'continue_candidate',attempt_id:attempt,revision:f.revision}};
+  const queued=await execute('delivery_ci',request,ci);
+  assert.equal(queued.status,200,JSON.stringify(queued.body));
+  const run=await execute('worker',{op:'claim',operation_id:crypto.randomUUID(),task_ids:[task],conversation_continuation:true});
+  assert.equal(run.status,200);
+  assert.ok(run.body.claim);
+  const {attempt:{id:attempt_id},lease}=run.body.claim;
+  await writeFile(join(f.workspace,'src/item.txt'),'repaired candidate');
+  git(f.workspace,'commit','-am','repair');
+  const repaired=git(f.workspace,'rev-parse','HEAD');
+  const finished=await execute('worker',{op:'report',operation_id:crypto.randomUUID(),task_id:task,attempt_id,lease,
+    report:{type:'finished',result:'candidate',session_id,branch,revision:repaired}});
+  assert.equal(finished.status,200,JSON.stringify(finished.body));
+  const verifier=(access,body)=>verifierOperation({db,owner,namespace,repository,access,body,now});
+  assert.equal((await verifier('owner',{op:'policy',task_id:task,mode:'independent',
+    model:'gpt-6.2-sol',thinking:'medium',expires_at:now+45*60_000})).status,200);
+  const receipt=crypto.randomUUID();
+  const result=await verifier('worker',{op:'claim',receipt});
+  assert.equal(result.status,200);
+  const claim=result.body.claim;
+  assert.equal(claim.task_id,task);
+  assert.equal(claim.attempt_id,attempt_id);
+  assert.equal(claim.task_base_revision,f.base);
+  assert.equal(claim.base_revision,f.revision);
+  assert.deepEqual(claim.ci_source_repair,{integration_id,pr_number,base_sha:f.base,revision:f.revision,
+    paths:ci.paths,jobs,source_attempt_id:attempt});
+  const work=await prepareVerifierCustody({...f.options,claim});
+  assert.equal(git(work.cwd,'diff','--name-only',claim.task_base_revision,claim.revision),'src/item.txt');
+  assert.equal(git(work.cwd,'diff','--name-only',claim.base_revision,claim.revision),'src/item.txt');
+  const passed=await verifier('worker',{op:'report',id:claim.id,receipt,report:{base:claim.base_revision,revision:claim.revision,
+    tree:work.tree,session_id:crypto.randomUUID(),outcome:'passed',criteria:[{id:'proof',status:'passed',
+      finding:'Both exact Git diffs are readable',evidence:[{type:'source',path:'src/item.txt',detail:'Scope checked from both baselines'}]}]}});
+  assert.equal(passed.status,200,JSON.stringify(passed.body));
 });
