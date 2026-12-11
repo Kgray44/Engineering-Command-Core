@@ -42,7 +42,7 @@ test('Command Center navigation and owner Memory controls work through a real de
     generated++;
     if(input.clarification) return {output:{data:{title:'',answer:input.clarification,
       keyPoints:[],sections:[],metricIds:[],nextStep:'',limitation:''},refs:[]}};
-    const exactRun=input.evidence?.find(source=>source.record.id===blockedReview);
+    const exactRun=input.evidence?.[0]?.record.id===blockedReview?input.evidence[0]:null;
     if(exactRun) {
       assert.deepEqual(sources,[exactRun.id]);
       assert.equal(exactRun.record.outcome,'externally-blocked');
