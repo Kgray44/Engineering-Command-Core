@@ -157,6 +157,7 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
   const opener=useRef(null);
   const pending=useRef(null);
   const transition=useRef(0);
+  const sourceDestination=useRef(null);
   const threadScope=useRef(null);
   const id=useId();
 
@@ -199,7 +200,15 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
   }
   function close(){
     window.clearTimeout(transition.current);
+
     setPhase('closed');
+    const destination=sourceDestination.current;
+    sourceDestination.current=null;
+    if(destination) {
+      if(window.location.hash!==destination) window.location.hash=destination;
+      else if(!exposeIntelligenceAction(destination.slice(1))) document.querySelector('main h1')?.focus({preventScroll:true});
+      return;
+    }
     const target=opener.current?.isConnected?opener.current:trigger.current;
     target?.focus();
   }
@@ -229,7 +238,7 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
     input.current?.focus();
   }
   async function send(text,retryId) {
-    if(demo||!text||pending.current) return;
+    if(demo||!text||pending.current||phase==='closing') return;
     if(!threadScope.current) threadScope.current={
       ...(currentTaskId&&taskId.test(currentTaskId)?{taskId:currentTaskId}:{}),
       ...(projectId&&uuid.test(projectId)?{projectId}:{}),
@@ -266,8 +275,14 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
       }
     }
   }
+  function followSource(event) {
+    if(event.button!==0||event.altKey||event.ctrlKey||event.metaKey||event.shiftKey) return;
+    event.preventDefault();
+    sourceDestination.current=event.currentTarget.hash;
+    animateClose();
+  }
   function renderSources(analysis,projection) {
-    return <SourceList result={projection??analysis} projection={projection} onNavigate={animateClose}/>;
+    return <SourceList result={projection??analysis} projection={projection} onNavigate={followSource}/>;
   }
   async function helpful(resultId) {
     const reply=await fetch(intelligencePath,{method:'POST',headers:{...headers,'content-type':'application/json'},

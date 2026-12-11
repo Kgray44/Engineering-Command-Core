@@ -147,14 +147,14 @@ test('Command Center navigation and owner Memory controls work through a real de
 
   const dialog=page.getByRole('dialog',{name:'Ask ECC'});
   await page.emulateMedia({reducedMotion:'no-preference'});
-  await askTrigger.click();
-  await dialog.waitFor();
   const outward=dialog.locator('.ecc-chat-portal-flight[data-direction="opening"]');
-  await outward.waitFor({state:'attached'});
-  if(canRenderAura) await outward.locator('canvas').waitFor({state:'attached'});
-  await dialog.locator('.ecc-chat-aperture .preloader-circle').waitFor({state:'attached'});
-
-  await dialog.locator('.ecc-chat-aperture .preloader-circle').waitFor({state:'detached'});
+  const aperture=dialog.locator('.ecc-chat-aperture .preloader-circle');
+  await Promise.all([
+    aperture.waitFor({state:'attached'}),
+    outward.waitFor({state:'attached'}),
+    askTrigger.click(),
+  ]);
+  await aperture.waitFor({state:'detached'});
   if(canRenderAura) {
     await dialog.locator('.ecc-chat-cloud canvas').waitFor();
     await dialog.locator('.ecc-chat-synaptic canvas').waitFor();
@@ -164,9 +164,20 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.getByLabel('Engineering question').press('Escape');
   const inward=dialog.locator('.ecc-chat-portal-flight[data-direction="closing"]');
   await inward.waitFor({state:'attached'});
-  assert.equal(await inward.evaluate(node=>getComputedStyle(node).animationDirection),'reverse');
+  assert.ok(await inward.evaluate(node=>node.getAnimations()[0]?.playbackRate<0));
   await dialog.waitFor({state:'hidden'});
+
   await askTrigger.and(page.locator(':focus')).waitFor();
+  await page.clock.install();
+  await page.clock.pauseAt(new Date(Date.now()+100));
+  await askTrigger.click();
+  await outward.waitFor({state:'attached'});
+  const initialFlight=await outward.elementHandle();
+  await page.getByLabel('Engineering question').press('Escape');
+  await inward.waitFor({state:'attached'});
+  assert.equal(await initialFlight.getAttribute('data-direction'),'closing');
+  await page.clock.resume();
+  await dialog.waitFor({state:'hidden'});
   await page.emulateMedia({reducedMotion:'reduce'});
   await askTrigger.press('Alt+k');
   await dialog.waitFor();
@@ -194,7 +205,14 @@ test('Command Center navigation and owner Memory controls work through a real de
   await returnFocus.and(page.locator(':focus')).waitFor({timeout:3000});
   assert.equal(await returnFocus.evaluate(node=>document.activeElement===node),true);
   await page.keyboard.press('Alt+k');
-  await dialog.getByRole('link',{name:'Synthetic delivery'}).click();
+  await page.emulateMedia({reducedMotion:'no-preference'});
+  const source=dialog.getByRole('link',{name:'Synthetic delivery'});
+  await source.click();
+  await dialog.locator('.ecc-chat-portal-flight[data-direction="closing"]').waitFor({state:'attached'});
+  assert.equal(await dialog.locator('.ecc-chat-surface').evaluate(node=>node.inert),true);
+  await dialog.waitFor({state:'hidden'});
+  await page.locator('main h1').and(page.locator(':focus')).waitFor();
+  await page.emulateMedia({reducedMotion:'reduce'});
   await page.getByRole('heading',{name:'Project intelligence',exact:true}).waitFor();
   await page.locator('#intelligence-project-next').waitFor();
   await strip.getByRole('button',{name:'Suggest next actions',exact:true}).click();

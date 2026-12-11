@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, AudioLines, Plus, Square, X } from 'lucide-react';
 import { motion } from 'motion/react';
 import Preloader from './react-bits/preloader';
@@ -19,8 +19,29 @@ const cards=new Intl.NumberFormat(undefined,{maximumFractionDigits:1});
 const openMask='inset(0% 0% 0% 0% round 20px)';
 const foldedMask='inset(90% 0% 0% 89% round 30px)';
 
+const flightFrames=[
+  {opacity:.95,transform:'translate(0,0) scale(.29)',offset:0},
+  {opacity:1,transform:'translate(-2.85rem,-4rem) scale(.86)',offset:.32},
+  {opacity:.36,offset:.76},
+  {opacity:0,transform:'translate(-8rem,-10rem) scale(1.25)',offset:1},
+];
+const flightTiming={duration:430,easing:'cubic-bezier(.2,.74,.25,1)',fill:'both'};
+
 function PortalFlight({phase}) {
-  return <div className="ecc-chat-portal-flight" data-direction={phase} aria-hidden="true">
+  const element=useRef(null);
+  const flight=useRef(null);
+  useLayoutEffect(()=>{
+    flight.current=element.current.animate(flightFrames,flightTiming);
+    if(phase==='closing') flight.current.currentTime=flightTiming.duration;
+    return ()=>flight.current?.cancel();
+  },[]);
+  useLayoutEffect(()=>{
+    if(phase==='closing') {
+      flight.current.playbackRate=-flightTiming.duration/360;
+      flight.current.play();
+    }
+  },[phase]);
+  return <div ref={element} className="ecc-chat-portal-flight" data-direction={phase} aria-hidden="true">
     <ChatShader><Suspense fallback={null}>
       <Portal mode="vortex" interactive={false} intro={false} dpr={1} layerCount={5}
         ballBgColor="transparent" primaryColor="#a38bff" secondaryColor="#e48acc" centerColor="#f2d6ff"/>
@@ -106,6 +127,11 @@ export function AskChatPanel({id,dialog,input,phase,onClose,close,demo,question,
   const scrollLatest=useRef(true);
 
   const [away,setAway]=useState(false);
+  const [scene,setScene]=useState(false);
+  useEffect(()=>{
+    if(phase==='open') setScene(true);
+    if(phase==='closed') setScene(false);
+  },[phase]);
   useEffect(()=>{
     if(!reduced) loadPortal().catch(()=>{});
   },[reduced]);
@@ -142,13 +168,13 @@ export function AskChatPanel({id,dialog,input,phase,onClose,close,demo,question,
       const {left,right,top,bottom}=event.currentTarget.getBoundingClientRect();
       if(event.clientX<left||event.clientX>right||event.clientY<top||event.clientY>bottom) close();
     }}>
-    {travelling&&<PortalFlight key={phase} phase={phase}/>}
-    <motion.div className="ecc-chat-surface" initial={false} animate={transform}
-      transition={{duration:reduced?0:phase==='closing'?.29:.36,ease:[.2,.78,.22,1]}}>
-      {phase==='open'&&<div className="ecc-chat-cloud-layer" aria-hidden="true"><ChatShader><Suspense fallback={null}>
-        <CloudAtlas className="ecc-chat-cloud" colors={cloudColors} backgroundColor={cloudBase}/>
+    {travelling&&<PortalFlight phase={phase}/>}
+    <motion.div className="ecc-chat-surface" inert={phase==='closing'} initial={false} animate={transform}
+      transition={{duration:reduced?0:phase==='closing' ? .29 : .36,ease:[.2,.78,.22,1]}}>
+      {expanded&&scene&&<div className="ecc-chat-cloud-layer" aria-hidden="true"><ChatShader><Suspense fallback={null}>
+        <CloudAtlas className="ecc-chat-cloud" colors={cloudColors} backgroundColor={cloudBase} paused={phase==='closing'}/>
       </Suspense></ChatShader></div>}
-      {phase==='open'&&<div className="ecc-chat-synaptic" aria-hidden="true"><ChatShader><Suspense fallback={null}>
+      {expanded&&scene&&<div className="ecc-chat-synaptic" aria-hidden="true"><ChatShader><Suspense fallback={null}>
         <SynapticShift className="ecc-chat-synaptic-canvas"/>
       </Suspense></ChatShader></div>}
       {phase==='opening'&&!reduced&&<Aperture/>}

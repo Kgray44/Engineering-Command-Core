@@ -22,11 +22,6 @@
   width: var(--ecc-portal-size);
   height: var(--ecc-portal-size);
   pointer-events: none;
-  animation: ecc-chat-portal .43s cubic-bezier(.2,.74,.25,1) both;
-}
-.ecc-chat-portal-flight[data-direction="closing"] {
-  animation-direction: reverse;
-  animation-duration: .36s;
 }
 .ecc-chat-portal-flight:not(:has(canvas))::before {
   content: "";
@@ -36,12 +31,7 @@
   background: radial-gradient(circle,#392659a8 20%,transparent 58%,#e4b9ff 65%,#ae7dff35 71%,transparent 77%);
   filter: drop-shadow(0 0 .6rem #d494ff);
 }
-@keyframes ecc-chat-portal {
-  from { opacity: .95; transform: translate(0,0) scale(.29); }
-  32% { opacity: 1; transform: translate(-2.85rem,-4rem) scale(.86); }
-  76% { opacity: .36; }
-  to { opacity: 0; transform: translate(-8rem,-10rem) scale(1.25); }
-}
+
 .ecc-chat-surface {
   --chat-ink: #e7f2f6;
   --chat-muted: #a4bbc6;
