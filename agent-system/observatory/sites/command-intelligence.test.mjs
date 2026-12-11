@@ -565,6 +565,7 @@ test('Ask restricts planner targets to the scoped reads and decides when to show
     {reads:[],cards:false,clarification:'failure'},
     {reads:[wideBlockers],cards:false,clarification:'none'},
     {reads:[{...wideBlockers,view:'workspace-blockers'}],cards:false,clarification:'none'},
+    {reads:[wideBlockers],cards:false,clarification:'none'},
   ];
   let plannerCalls=0;
   let answerInput;
@@ -617,6 +618,10 @@ test('Ask restricts planner targets to the scoped reads and decides when to show
     {subject:{question:'Step back and show current constraints anywhere in the workspace.',projectId}})).body;
   assert.equal(workspace.state,'READY');
   assert.equal(answerInput.blockerScope,'workspace, no project selected');
+  const unbound=(await ask('Can you work out what has stalled that initiative?')).body;
+  assert.equal(unbound.state,'READY');
+  assert.equal(unbound.presentation.heading,'Evidence unavailable');
+  assert.deepEqual(unbound.sources,[]);
 });
 
 test('Ask on a Project uses the governing PDF’s exact phase instead of adjacent support plans',async t=>{

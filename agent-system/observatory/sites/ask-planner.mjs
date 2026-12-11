@@ -44,7 +44,7 @@ export async function plannedChatReads(plan,subject,reads) {
     const projectId=usesProject&&project?await reads.resolveProject(project)
       :view==='blockers'?namedBlockerProject??subject.projectId
       :usesProject&&scope!=='workspace'?subject.projectId:undefined;
-    if(usesProject&&project&&!projectId) {
+    if(usesProject&&(project||view==='blockers')&&!projectId) {
       selected.push({kind:view,unresolved:true});
       continue;
     }
