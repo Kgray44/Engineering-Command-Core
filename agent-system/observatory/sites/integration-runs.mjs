@@ -69,7 +69,8 @@ function configuredVerifierGrant(value) {
     if (!grant || !taskId(grant.task_id) || typeof grant.repository!=='string' ||
       !/^[\w.-]+\/[\w.-]+$/.test(grant.repository) || !positive(grant.spec_version) ||
       !positive(grant.expires_at) || (grant.lane_ruleset_id!==undefined&&!positive(grant.lane_ruleset_id))) return null;
-    return {task_id:grant.task_id,repository:grant.repository,spec_version:grant.spec_version,expires_at:grant.expires_at,lane_ruleset_id:grant.lane_ruleset_id};
+    return {task_id:grant.task_id,repository:grant.repository,spec_version:grant.spec_version,expires_at:grant.expires_at,
+      ...(grant.lane_ruleset_id===undefined ? {} : {lane_ruleset_id:grant.lane_ruleset_id})};
   } catch { return null; }
 }
 
