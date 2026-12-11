@@ -6,7 +6,7 @@ import { answerDepth, briefingWindow, isWorkspaceOverview, phaseNumber, wantsBri
 import { compileSchema } from './intelligence/schema.mjs';
 import { redactText } from './intelligence/security.mjs';
 import { acceptChat, chatHistory, chatMetrics, chatOutput, chatPrompt, isPlanningFollowup, needsFailureContext, presentChat, presentChatSources, pullChatHeading, safeChatHistory, selectChatReads, summarizeRecentPulls, visibleChatText } from './ask-chat.mjs';
-import { askRetrievalPlanner, plannedChatReads } from './ask-planner.mjs';
+import { askRetrievalPlanner, clarificationOptions, plannedChatReads } from './ask-planner.mjs';
 import { sha256 } from './task-telemetry.mjs';
 
 export const commandPath='/api/command-intelligence/v1';
@@ -217,8 +217,11 @@ export async function prepareCommand({kind,reads,subject,fitsTextInput,retrieval
   const missing=packets.filter(packet=>!packet.sources.length).map(packet=>packet.kind);
   if(!sources.length) {
     if(!retrievalPlan) return null;
+    const options=clarificationOptions(retrievalPlan,conversation);
+    const targeted=options.length===2?{heading:'Which one did you mean?',reply:{answer:'Did you mean '+options[0]+' or '+options[1]+'?'}}:null;
     const notice=retrievalPlan.clarification==='failure'?failureClarification
-      :retrievalPlan.clarification==='subject'?subjectClarification:evidenceUnavailable;
+      :retrievalPlan.clarification==='subject'?targeted??subjectClarification
+        :operations.length&&operations.every(operation=>operation.unresolved)?subjectClarification:evidenceUnavailable;
     return {input:{...conversation,responseDepth:'brief',evidence,metrics:[],missing,clarification:notice.reply.answer},
       coverage:'No matching scoped records.',sources,notice};
   }
@@ -267,7 +270,7 @@ export function registerCommandIntelligence(registry,{readOptions=()=>({})}={}) 
   const planningByRequest=new WeakMap();
   for(const [id,[label,tier,kind,subjectSchema,prompt]] of Object.entries(definitions)) {
     const chat=id==='INT-08';
-    registry.register({id,label,tier,group:'command',promptVersion:chat?13:id==='INT-09'?2:1,schemaVersion:chat?5:1,subjectSchema,
+    registry.register({id,label,tier,group:'command',promptVersion:chat?14:id==='INT-09'?2:1,schemaVersion:chat?5:1,subjectSchema,
       ...(chat?{inputTokens:40_000,planner:askRetrievalPlanner}:{}),
       prompt:factsPrompt+' '+prompt,outputSchema:chat?chatOutput:id==='INT-17'?changelog:advice,
       acceptOutput(value,prepared,refs) {

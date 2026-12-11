@@ -474,9 +474,10 @@ test('Ask plans retrieval before reading and answering with exact VoyageWright e
   const read=(view,phase=0)=>({view,scope:'context',project:'Watchglass',target:'',phase,query:'Browser readiness'});
   const plans=[
     {depth:'detailed',reads:[read('planning-docs',2),read('project')]},
-    {depth:'planning',reads:[read('planning-docs',2),read('project')]},
-    {depth:'planning',reads:[read('planning-docs',2),read('project')]},
+    {depth:'planning',reads:[read('planning-docs',1),read('project')]},
+    {depth:'planning',reads:[{...read('planning-docs',1),query:'Open the Glass readiness'},read('project')]},
     {depth:'brief',reads:[read('project')]},
+    {depth:'detailed',reads:[read('planning-docs'),read('project')]},
   ];
   let planned=0;
   let answerInput;
@@ -486,7 +487,7 @@ test('Ask plans retrieval before reading and answering with exact VoyageWright e
       assert.equal(input.evidence,undefined);
       assert.deepEqual(sources,[]);
       if(planned===2) assert.equal(input.history[0].question,'Break down the second Watchglass increment.');
-      return {output:{data:{...plans[planned++],cards:false,clarification:'none'},refs:[]}};
+      return {output:{data:{...plans[planned++],cards:false,clarification:'none',clarificationOptions:[]},refs:[]}};
     }
     events.push('answer');
     answerInput=input;
@@ -497,7 +498,8 @@ test('Ask plans retrieval before reading and answering with exact VoyageWright e
       assert.match(doc.record.excerpt,/Review the retained Phase 1 receipt/);
       assert.match(doc.record.excerpt,/Record a scoped browser run/);
       assert.doesNotMatch(doc.record.excerpt,/Later phase contains/);
-      assert.ok(input.evidence.some(item=>item.type==='project'));
+      const project=input.evidence.find(item=>item.type==='project');
+      assert.equal(project?.record.milestones[0]?.acceptance,'Record the isolated browser evidence.');
     } else {
       assert.equal(doc,undefined);
     }
@@ -511,6 +513,8 @@ test('Ask plans retrieval before reading and answering with exact VoyageWright e
   t.after(()=>stage.close());
   assert.equal((await stage.run('/api/projects',{op:'create',id:projectId,
     fields:{name:'Watchglass',objective:'Verify the project runtime'}})).status,201);
+  assert.equal((await stage.run('/api/projects',{op:'milestone',id:projectId,milestone_id:crypto.randomUUID(),
+    name:'Phase 2 — Open the Glass',status:'planned',acceptance:'Record the isolated browser evidence.'})).status,201);
   const path='/api/intelligence';
   assert.equal((await stage.run(path,{op:'update_settings',revision:0,settings:{...DEFAULT_SETTINGS,
     enabled:true,consent:true,enabledGroups:{command:true},enabledCapabilities:{'INT-08':true}}})).status,200);
@@ -528,7 +532,7 @@ test('Ask plans retrieval before reading and answering with exact VoyageWright e
   assert.equal(events[0],'plan');
   assert.ok(events.indexOf('read')>0&&events.indexOf('read')<events.indexOf('answer'));
   assert.ok(!hits.some(path=>path==='/git/blobs/'+other));
-  const next=(await ask('Which boxes do we have to tick before starting the second Watchglass increment?')).body;
+  const next=(await ask('What does p2 still need before the team can start?')).body;
   assert.equal(next.state,'READY');
   assert.ok(next.presentation.reply.sections.length>0);
   const follow=(await ask('Could the team pick that up today?',[
@@ -541,10 +545,14 @@ test('Ask plans retrieval before reading and answering with exact VoyageWright e
   assert.equal(brief.state,'READY');
   assert.equal(brief.presentation.reply.sections,undefined,'brief replies discard unnecessary generated sections');
   assert.equal(hits.filter(path=>path.startsWith('/git/blobs/')).length,beforeBrief);
-  assert.deepEqual(depths,['detailed','planning','planning','brief']);
+  const named=(await ask('For OPEN the glass, sketch the evidence needed at the exit gate.')).body;
+  assert.equal(named.state,'READY',JSON.stringify({named,answerInput}));
+  assert.equal(named.sources[0].canonicalId,base+'/'+filename);
+  assert.ok(!hits.some(path=>path==='/git/blobs/'+other),'a phase name must not surface adjacent phase documents');
+  assert.deepEqual(depths,['detailed','planning','planning','brief','detailed']);
   const ledger=part.sqlite.prepare('SELECT operation_id, model FROM intelligence_requests WHERE capability=?').all('INT-08');
-  assert.equal(ledger.filter(row=>row.operation_id?.startsWith('plan:')).length,4);
-  assert.equal(ledger.filter(row=>!row.operation_id?.startsWith('plan:')).length,4);
+  assert.equal(ledger.filter(row=>row.operation_id?.startsWith('plan:')).length,5);
+  assert.equal(ledger.filter(row=>!row.operation_id?.startsWith('plan:')).length,5);
   assert.equal(answerDepth('How many tasks are blocked?'),'brief');
   assert.equal(answerDepth('Tell me more.'),'detailed');
   assert.equal(planningDocumentHref('Development_Docs/Projects/../other.md',location),null);
@@ -566,13 +574,14 @@ test('Ask restricts planner targets to the scoped reads and decides when to show
     {reads:[wideBlockers],cards:false,clarification:'none'},
     {reads:[{...wideBlockers,view:'workspace-blockers'}],cards:false,clarification:'none'},
     {reads:[wideBlockers],cards:false,clarification:'none'},
+    {reads:[],cards:false,clarification:'subject',clarificationOptions:['fixture cellar','the boardwalk']},
   ];
   let plannerCalls=0;
   let answerInput;
   const provider=createMockProvider(({schemaName,input,sources,model})=>{
     if(schemaName==='INT_08_plan') {
       assert.equal(model.maxOutputTokens,1500);
-      return {output:{data:{...planned[plannerCalls++],depth:'brief'},refs:[]}};
+      return {output:{data:{clarificationOptions:[],...planned[plannerCalls++],depth:'brief'},refs:[]}};
     }
     answerInput=input;
     const selected=input.metrics.slice(0,1).map(metric=>metric.id);
@@ -591,7 +600,7 @@ test('Ask restricts planner targets to the scoped reads and decides when to show
   assert.equal((await ask('Look up the fourth increment’s requirements.',{retrievalPlan:{reads:[docs]}})).status,400);
   const missing=(await ask('Look up the fourth increment’s requirements.')).body;
   assert.equal(missing.state,'READY');
-  assert.equal(missing.presentation.heading,'Evidence unavailable');
+  assert.equal(missing.presentation.heading,'More context needed');
   assert.deepEqual(missing.sources,[]);
   const recap=(await ask('Give me the workspace at a glance.')).body;
   assert.equal(recap.state,'READY');
@@ -620,8 +629,12 @@ test('Ask restricts planner targets to the scoped reads and decides when to show
   assert.equal(answerInput.blockerScope,'workspace, no project selected');
   const unbound=(await ask('Can you work out what has stalled that initiative?')).body;
   assert.equal(unbound.state,'READY');
-  assert.equal(unbound.presentation.heading,'Evidence unavailable');
+  assert.equal(unbound.presentation.heading,'More context needed');
   assert.deepEqual(unbound.sources,[]);
+  const choice=(await ask('I wrote down fixture cellar and the boardwalk. Did the one I meant clear its gate?')).body;
+  assert.equal(choice.state,'READY');
+  assert.equal(choice.presentation.reply.answer,'Did you mean fixture cellar or the boardwalk?');
+  assert.deepEqual(choice.sources,[]);
 });
 
 test('Ask on a Project uses the governing PDF’s exact phase instead of adjacent support plans',async t=>{

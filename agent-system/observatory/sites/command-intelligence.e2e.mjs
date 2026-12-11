@@ -34,7 +34,7 @@ test('Command Center navigation and owner Memory controls work through a real de
       const depth=input.question==='Walk me through this initiative and the work it covers.'?'detailed':'brief';
       const view=input.question==='Find memory about the replacement runner receipt'?'memory':input.context.project?'project':'projects';
       const reads=clarification==='none'?[{view,scope:'context',project:'',target:'',phase:0,query:''}]:[];
-      return {output:{data:{depth,cards:false,clarification,reads},refs:[]}};
+      return {output:{data:{depth,cards:false,clarification,clarificationOptions:[],reads},refs:[]}};
     }
     generated++;
     if(input.clarification) return {output:{data:{title:'',answer:input.clarification,

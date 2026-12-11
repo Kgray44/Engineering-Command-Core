@@ -61,7 +61,7 @@ function excerpt(markdown,path,query,phase) {
   const queryWords=new Set(words(query));
   const sections=[];
   let first=0;
-  let sectionPhase=phaseNumber(title);
+  let sectionPhase=phaseNumber(title)??phaseNumber(path);
   const otherPhaseStarts=[];
   for (let index=1;index<=lines.length;index++) {
     if(index!==lines.length&&!heading.test(lines[index])) continue;

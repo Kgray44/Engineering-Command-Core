@@ -6,7 +6,7 @@ import { activityHref } from '../src/github-activity.mjs';
 import { planningRepository } from '../src/planning-source.mjs';
 import { taskHref } from '../src/task-workspace.mjs';
 import { verifierRunHref } from '../src/verifier-routes.mjs';
-import { briefingWindow,groupAttention,projectRecommendations,summarizeEvents } from './command-facts.mjs';
+import { briefingWindow,groupAttention,phaseNumber,projectRecommendations,singlePhaseMention,summarizeEvents } from './command-facts.mjs';
 
 const readLimit=80;
 const eventLimit=600;
@@ -32,6 +32,18 @@ function matchingProject(catalog,question) {
   });
   const exact=matches.filter(candidate=>!matches.some(other=>other.id!==candidate.id&&other.match!==candidate.match&&other.match.includes(candidate.match)));
   return exact.length===1?exact[0].id:null;
+}
+
+function namedPhase(milestones,question) {
+  const requested=projectWords(question);
+  const matches=new Set();
+  for(const {name} of milestones) {
+    const phase=phaseNumber(name);
+    if(!phase) continue;
+    const label=name.replace(/^.*?\bphase[\s_-]+[\p{L}\d]+[\s:–—-]*/iu,'').trim();
+    if(label.length>=5&&requested.includes(projectWords(label))) matches.add(phase);
+  }
+  return matches.size===1?[...matches][0]:null;
 }
 
 function scopedProjectTasks(groups) {
@@ -122,7 +134,8 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
       ownerReview:bounded(project.owner_review),href:projectHref(id)},
       progress,aggregateProgress:aggregate_progress,telemetry,
       tasks:wideList(tasks.slice().sort((a,b)=>(taskPriority[b.state]??0)-(taskPriority[a.state]??0))),
-      milestones:wideList(milestones).map(({id,name,status,version})=>({id,name,status,version})),
+      milestones:wideList(milestones).map(({id,name,status,version,acceptance})=>({id,name,status,version,
+        ...(includeSubtree&&acceptance?{acceptance:bounded(acceptance,480)}:{})})),
       integrations:wideList(integrations).map(item=>({...item,href:mergeHref(item.task_id)})),
       history:wideList(history.slice().reverse(),6),
       recommendations:projectRecommendations({project,tasks,milestones}),
@@ -297,13 +310,16 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
     verification:async({id})=>(await verification(id)).map(row=>({...row,href:verifierRunHref(row.id,row.task_id)})),
     delivery:({id})=>delivery(id),
     repository:()=>repositoryOverview(),
-    'planning-docs':async({question,priorPlanningQuestion,projectId,taskId,phase,planned})=>{
+    'planning-docs':async({question,priorPlanningQuestion,projectId,taskId,phase,phaseQuestion,planned})=>{
       if(repository.toLowerCase()!==planningRepository.toLowerCase()||!changes) return null;
-      const [project,task]=await Promise.all([
+      const [project,task,milestones]=await Promise.all([
         projectId?projectCatalog().then(projects=>projects.find(item=>item.id===projectId)):null,
         taskId?listTasks().then(tasks=>tasks.find(item=>item.id===taskId)):null,
+        planned&&projectId?readOnce('phase-names:'+projectId,()=>all(
+          'SELECT name FROM milestones WHERE owner_id=? AND namespace=? AND project_id=? ORDER BY updated_at,id LIMIT 80',projectId)):[],
       ]);
-      return changes.read('planning-docs',{question,priorPlanningQuestion,phase,planned,labels:[project?.name,task?.title]});
+      const phaseTarget=namedPhase(milestones,phaseQuestion)??singlePhaseMention(phaseQuestion)??namedPhase(milestones,question)??phase;
+      return changes.read('planning-docs',{question,priorPlanningQuestion,phase:phaseTarget,planned,labels:[project?.name,task?.title]});
     },
     'recent-pulls':async({question,withChecks,planned,mergedOnly=undefined})=>{
       const github=await readGitHub();
