@@ -76,17 +76,31 @@ function SourceList({result,projection,onNavigate,max=12}) {
         {detail&&<small>{detail}</small>}</li>;
     })}</ul></details>;
 }
-function AnalysisResult({result,projection,onNavigate}) {
+function AnalysisResult({result,projection,onNavigate,headers}) {
+  const [message,setMessage]=useState('');
   if (!result) return null;
   const value=result.value;
   if (result.state!=='READY'||!value) return <p className="low" role="status">{textStates[result.state]??'Analysis could not be generated. The underlying records remain available.'}</p>;
   const labels={observations:'Observed facts',interpretation:'Interpretation',suggestedActions:'Suggested actions',missingEvidence:'Missing evidence'};
   return <div className="ecc-command-analysis" role="status">
-    <small>{result.synthetic?'Synthetic qualification':'AI-assisted'} · {result.cacheHit?'Cached · ':''}{result.coverage}</small>
+    <small>{result.synthetic?'Synthetic qualification':'AI-assisted'} · {result.cached?'Cached · ':''}{result.createdAt?dateText(result.createdAt)+' · ':''}{result.coverage}</small>
     {Object.keys(labels).map(name=>value[name]?.length>0&&<div key={name}><strong>{labels[name]}</strong>
       <ul>{value[name].map((line,i)=><li key={i}>{line}</li>)}</ul></div>)}
     {value.uncertainty&&<p><strong>Uncertainty</strong> {value.uncertainty}</p>}
     <SourceList result={result} projection={projection} onNavigate={onNavigate}/>
+    <div className="ecc-command-row ecc-command-wrap">
+      <button type="button" className="quiet-button" onClick={()=>{
+        const report=Object.entries(labels).filter(([key])=>value[key]?.length).map(([key,label])=>[label,...value[key]].join('\n')).join('\n\n');
+        const refs=result.sources?.map(source=>sourceLink(source)).filter(Boolean).map(href=>new URL(href,window.location.href).href).join('\n');
+        navigator.clipboard.writeText([report,value.uncertainty,refs].filter(Boolean).join('\n\n')).then(()=>setMessage('Analysis copied.'),()=>setMessage('Copy unavailable.'));
+      }}>Copy analysis</button>
+      {uuid.test(result.id??'')&&<button type="button" className="quiet-button" onClick={async()=>{
+        const reply=await fetch(intelligencePath,{method:'POST',headers:{...headers,'content-type':'application/json'},
+          body:JSON.stringify({op:'feedback',resultId:result.id,value:'helpful'})}).catch(()=>null);
+        setMessage(reply?.ok?'Feedback recorded.':'Feedback unavailable.');
+      }}>Mark helpful</button>}
+      {message&&<small>{message}</small>}
+    </div>
   </div>;
 }
 export function AnalyzeButton({capability,subject,headers,label,disabled=false}) {
@@ -105,7 +119,7 @@ export function AnalyzeButton({capability,subject,headers,label,disabled=false})
   }
   return <div className="ecc-command-control">
     <button type="button" className="quiet-button" onClick={run} disabled={disabled||result?.busy}>{result?.busy?'Analyzing…':label}</button>
-    <AnalysisResult result={result?.data}/>
+    <AnalysisResult key={result?.data?.id} result={result?.data} headers={headers}/>
   </div>;
 }
 
@@ -177,7 +191,7 @@ export function AskECC({headers,demo,projectId,currentTaskId}) {
               <SourceList result={answer.projection} projection={answer.projection} onNavigate={()=>dialog.current.close()}/></>
               :<p>No matching records were available for this question.</p>}
           </>}
-          <AnalysisResult result={answer.analysis} projection={answer.projection} onNavigate={()=>dialog.current.close()}/>
+          <AnalysisResult result={answer.analysis} projection={answer.projection} headers={headers} onNavigate={()=>dialog.current.close()}/>
           <button type="button" className="quiet-button" onClick={()=>{setQuestion('');setAnswer(null);input.current.focus();}}>Clear question</button>
         </div>}
       </form>}
@@ -316,6 +330,17 @@ export function CommitIntelligence({sha,headers,Panel}) {
     </>:<p role="status">{projection?'Exact commit evidence unavailable.':'Reading commit evidence…'}</p>}
   </Panel>;
 }
+function draftFromMergedChanges(changes) {
+  const groups={};
+  const conventional={feat:'Features',fix:'Fixes',perf:'Performance',refactor:'Improvements',
+    docs:'Verification and infrastructure',test:'Verification and infrastructure',ci:'Verification and infrastructure',build:'Verification and infrastructure'};
+  for (const change of changes) {
+    const prefix=/^(\w+)(?:\([^)]*\))?(!)?:/.exec(change.title??'');
+    const group=prefix?.[2]?'Breaking changes':conventional[prefix?.[1]]??'Other merged changes';
+    (groups[group]??=[]).push('- '+change.sha.slice(0,10)+' '+(change.title??'Commit')+' ('+change.href+')');
+  }
+  return Object.entries(groups).map(([group,items])=>'## '+group+'\n\n'+items.join('\n')).join('\n\n');
+}
 function releaseText(values) {
   return changed.filter(kind=>values[kind]?.length).map(kind=>'## '+categories[kind]+'\n\n'+values[kind].map(line=>'- '+line).join('\n')).join('\n\n');
 }
@@ -338,7 +363,7 @@ export function Changelog({headers,Panel,mainRevision}) {
       const selected=await readCommand('range',subject,headers,current.signal);
       if(!current.signal.aborted&&selected.data) {
         setRange(selected.data);
-        setDraft('## Merged commits\n\n'+selected.data.changes.map(item=>'- '+item.sha.slice(0,10)+' '+(item.title??'Commit')+' ('+item.href+')').join('\n'));
+        setDraft(draftFromMergedChanges(selected.data.changes));
       } else if(!current.signal.aborted) setStatus('Use exact main commits with the start before the end. Select a range of at most 30 commits.');
     } catch {if(!current.signal.aborted)setStatus('The merge range is temporarily unavailable.');}
     finally {if(!current.signal.aborted)setBusy(false);}

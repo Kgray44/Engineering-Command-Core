@@ -36,7 +36,10 @@ const definitions={
 const item=(type,canonicalId,revision,data)=>({type,canonicalId:String(canonicalId),revision:String(revision),data});
 const sourceItems=(kind,data,subject)=> {
   if (kind==='task') return [item('task',data.id,data.version,data)];
-  if (kind==='project') return [item('project',data.project.id,data.project.version,data)];
+  if (kind==='project') return [
+    item('project',data.project.id,data.project.version,{...data,tasks:undefined}),
+    ...data.tasks.map(task=>item('task',task.id,task.version,task)),
+  ];
   if (kind==='projects') return data.projects.map(project=>item('project',project.id,project.version,project));
   if (kind==='verification') return data.map(entry=>item('verifier',entry.id,entry.report_digest??entry.revision,entry));
   if (kind==='delivery') return data.map(entry=>item('delivery',entry.task_id,entry.id+':'+entry.version,entry));
@@ -62,7 +65,7 @@ const sourceItems=(kind,data,subject)=> {
   return [];
 };
 function withoutLinks(key,value) {
-  return key==='href'||key==='url'||key==='asOf'?undefined:value;
+  return ['href','url','asOf','observedAt','changesObservedAt'].includes(key)?undefined:value;
 }
 
 export async function prepareCommand({kind,reads,subject}) {
@@ -99,6 +102,7 @@ export function registerCommandIntelligence(registry,{readOptions=()=>({})}={}) 
   for(const [id,[label,tier,kind,subjectSchema,prompt]] of Object.entries(definitions)) {
     registry.register({id,label,tier,group:'command',promptVersion:1,schemaVersion:1,subjectSchema,
       prompt:factsPrompt+' '+prompt,outputSchema:id==='INT-17'?changelog:advice,
+      acceptOutput(_value,_prepared,refs) {return Array.isArray(refs)&&refs.length>0;},
       async prepare(context) {
         const {db,scope,subject,signal}=context;
         if (kind==='ask'&&!subject.question.trim()) return null;
