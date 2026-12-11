@@ -146,8 +146,7 @@ async function taskDeliverySequence(query,args,task) {
 const isStaged = sequence => sequence==='completion_first'||sequence==='pr_first';
 const prePublicationPurpose = sequence => sequence==='pr_first'?'custody':'completion';
 function activeSequence(policy, access, task, repository, now) {
-  return policy?.expires_at>now&&(policy.sequence!=='pr_first'||
-    exactPRFirstGrant(access,repository,now)?.task_id===task.id);
+  return policy?.expires_at>now&&isStaged(policy.sequence)&&exactPRFirstGrant(access,repository,now)?.task_id===task.id;
 }
 
 async function deliveryReview(query,args,row,task,{purpose='full',policyId=null}={}) {
