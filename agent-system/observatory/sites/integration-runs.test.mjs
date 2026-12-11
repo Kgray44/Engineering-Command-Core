@@ -1169,3 +1169,73 @@ test('initial same-PR publication requires an immutable source and its configure
   assert.equal(writes[1].head,lane);
   assert.equal(refs.get(frozen).object.sha,head);
 });
+
+test('authenticated CI repair continues the exact Task once and fails closed after integration drift',async t=>{
+  const {call,db,store}=setup(t,{});
+  db.exec(readFileSync(new URL('./drizzle/0016_projects.sql',import.meta.url),'utf8'));
+  const {id,attempt}=acceptedRow(db);
+  const run=(await call({op:'start',operation_id:uuid(),task_id:id})).body.run;
+  const engine={executor:'codex',state:'verifying',attempts:[{...attempt,state:'verifying',executor:'codex',
+    session_id:uuid(),finished_at:new Date().toISOString()}],event:{operation_id:uuid()}};
+  const record={id,repository:repo.full_name,owner_acceptance:'not_reviewed',prerequisites:{task_ids:[],capabilities:[]}};
+  db.prepare('UPDATE proposals SET version=2,engine=?,record=? WHERE task_id=?').run(JSON.stringify(engine),JSON.stringify(record),id);
+  db.prepare("UPDATE integration_runs SET version=2,state='blocked',pr_number=5,event=? WHERE id=?").run(JSON.stringify({operation_id:uuid()}),run.id);
+  const request=({integration_version=2,access='delivery_ci',paths=['src/fixture.mjs'],permit=true}={})=>taskOperation({
+    db:store,owner,namespace:'live',repository:repo.full_name,access,projectAware:true,validate:()=>true,
+    body:{op:'command',operation_id:uuid(),expected_version:2,task_id:id,
+      action:{type:'continue_candidate',attempt_id:attempt.id,revision:head,feedback:'worker supplied instructions'}},
+    deliveryRepair:{integration_id:run.id,integration_version,pr_number:5,base_sha:base,paths,
+      jobs:[{run_id:19,workflow_id:99,run_attempt:1,job_id:812}],recheck:async()=>permit},
+  });
+  assert.equal((await request({access:'worker'})).status,403);
+  assert.equal((await request({integration_version:1})).status,409);
+  assert.equal((await request({paths:['.github/workflows/fixture.yml']})).status,409);
+  assert.equal((await request({permit:false})).status,409);
+  assert.equal((await request()).status,200);
+  assert.equal((await request()).status,409);
+  const queued=JSON.parse(db.prepare('SELECT engine FROM proposals WHERE task_id=?').get(id).engine);
+  assert.equal(queued.state,'queued');
+  assert.equal(queued.attempts.at(-1).state,'checkpointed');
+  assert.equal(queued.resume_attempt_id,attempt.id);
+  assert.equal(queued.feedback_origin,'github_ci');
+  assert.equal(queued.ci_source_repair.pr_number,5);
+  assert.match(queued.feedback,/src\/fixture.mjs/);
+  assert.doesNotMatch(queued.feedback,/worker supplied/);
+});
+
+test('delivery poll queues an exact native CI failure on the existing Task and PR',async t=>{
+  const now=Date.now(), oldTime=new Date(now-120_000).toISOString(), tree=sha('f'), session=uuid();
+  const {call,db}=setup(t,{repairSource:async(run,options)=>{
+    assert.equal(run.pr_number,5);
+    assert.deepEqual(options,{requireExactNativeFailure:true});
+    return {head_sha:head,base_sha:base,pr_number:5,paths:['src/fixture.mjs'],jobs:[{run_id:19,workflow_id:99,run_attempt:1,job_id:812}]};
+  }});
+  for(const migration of ['0016_projects','0022_verifier','0023_delivery_policy','0024_verifier_operations'])
+    db.exec(readFileSync(new URL('./drizzle/'+migration+'.sql',import.meta.url),'utf8'));
+  const {id,attempt}=acceptedRow(db);
+  const run=(await call({op:'start',operation_id:uuid(),task_id:id})).body.run;
+  const engine={executor:'codex',state:'verifying',attempts:[{...attempt,state:'verifying',executor:'codex',
+    session_id:session,finished_at:oldTime}],event:{operation_id:uuid()}};
+  const task={id,repository:repo.full_name,owner_acceptance:'not_reviewed',prerequisites:{task_ids:[],capabilities:[]}};
+  db.prepare('UPDATE proposals SET version=2,engine=?,record=? WHERE task_id=?').run(JSON.stringify(engine),JSON.stringify(task),id);
+  const blocked={...run,version:2,state:'blocked',pr_number:5,policy:{approval:'verified_delivery_defaults'},
+    evidence:{reason:'ci_failure',base_sha:base},published_branch:'aads/repair-pr/'+run.id,same_pull_lane:{ruleset_id:77},
+    task:{...run.task,tree_sha:tree,delivery_task_version:2,authorization:'scoped_independent_verifier'}};
+  db.prepare("UPDATE integration_runs SET version=2,state='blocked',record=?,pr_number=5,updated_at=?,event=? WHERE id=?")
+    .run(JSON.stringify(blocked),oldTime,JSON.stringify({operation_id:uuid()}),run.id);
+  const snapshot={base_revision:base,spec_version:1,revision:head,implementation_session:session};
+  db.prepare('INSERT INTO verifier_reviews (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,state,snapshot,report,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
+    .run(owner,'live',repo.full_name,uuid(),id,2,attempt.id,head,'passed',JSON.stringify(snapshot),
+      JSON.stringify({outcome:'passed',session_id:uuid(),tree}),now);
+  const access={automatic_delivery_enabled:true,automatic_delivery_since:new Date(now-240_000).toISOString(),
+    automatic_delivery_tasks:[id],automatic_delivery_verifier_grant:{task_id:id,repository:repo.full_name,spec_version:1,
+      expires_at:now+240_000,lane_ruleset_id:77}};
+  const tick=()=>call({op:'delivery_tick',operation_id:uuid()},owner,'live',true,
+    {worker:true,deliveryWorker:true,taskValidate:()=>true,access,now});
+  const results=await Promise.all([tick(),tick()]);
+  assert.equal(results.filter(r=>r.body.step==='queue_ci_source_repair').length,1);
+  assert.equal((await tick()).body.step,null);
+  const stored=db.prepare('SELECT engine as json FROM proposals WHERE task_id=?').get(id);
+  assert.equal(JSON.parse(stored.json).ci_source_repair.integration_id,run.id);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM integration_runs WHERE task_id=?').get(id).count,1);
+});

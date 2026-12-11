@@ -1,3 +1,4 @@
+import { taskOperation } from './task-engine.mjs';
 import { settleSamePullAdvance } from './same-pull-ledger.mjs';
 import { resolveReviewedTaskRepair } from './same-pull-verifier.mjs';
 import { deliveryPolicy, nextDeliveryAction } from './delivery-policy.mjs';
@@ -238,7 +239,7 @@ async function observedRepairReview({query,scope,run,row,grant}) {
 }
 
 async function tickDelivery(context) {
-  const {db,owner,namespace,repository,access,body,now,clock}=context;
+  const {db,owner,namespace,repository,access,body,now,clock,github}=context;
   const requested=body.task_ids;
   if (!uuid(body.operation_id) || (requested!==undefined &&
       (!Array.isArray(requested)||requested.length>50||!requested.every(taskId)))) return errors(400,'Invalid delivery poll');
@@ -289,7 +290,14 @@ async function tickDelivery(context) {
         if (job) action={op:'rerun_job',id:run.id,expected_version:run.version,job_id:job.job_id};
       }
     }
-    if (!action) continue;
+    const canQueueCIRepair=!action && settings.auto_ci && context.taskValidate && github.repairSource &&
+      task.authorization==='scoped_independent_verifier' && run?.state==='blocked' &&
+      run.evidence?.reason==='ci_failure' && !run.same_pull_advance && !run.merge_attempt &&
+      run.same_pull_lane?.ruleset_id===grant?.lane_ruleset_id && positive(grant?.lane_ruleset_id) &&
+      run.published_branch==='aads/repair-pr/'+run.id && run.head_sha===task.head_sha &&
+      run.task?.attempt_id===task.attempt_id && run.task?.delivery_task_version===row.version &&
+      isRevision(run.evidence.base_sha);
+    if (!action&&!canQueueCIRepair) continue;
     const guard=async()=>{
       if(task.authorization==='scoped_independent_verifier' && !activeVerifierGrant(access,repository,clock())) return false;
       const active=await deliveryPolicy({...context,worker:false,body:{op:'delivery_policy'}});
@@ -300,6 +308,20 @@ async function tickDelivery(context) {
         (task.authorization!=='scoped_independent_verifier'||Boolean(activeVerifierGrant(access,repository,clock())));
     };
     if (!await guard()) continue;
+    if(canQueueCIRepair) {
+      const diagnostics=await github.repairSource(run,{requireExactNativeFailure:true});
+      if(!diagnostics || diagnostics.head_sha!==run.head_sha || diagnostics.base_sha!==run.evidence.base_sha ||
+          diagnostics.pr_number!==run.pr_number || !diagnostics.paths.length || diagnostics.paths.length>12) continue;
+      const response=await taskOperation({db,owner,namespace,repository,projectAware:true,access:'delivery_ci',now,
+        validate:context.taskValidate,body:{op:'command',operation_id:body.operation_id,task_id:task.id,expected_version:row.version,
+          action:{type:'continue_candidate',attempt_id:task.attempt_id,revision:run.head_sha}},
+        deliveryRepair:{integration_id:run.id,integration_version:run.version,pr_number:run.pr_number,
+          base_sha:diagnostics.base_sha,paths:diagnostics.paths,
+          jobs:diagnostics.jobs.map(({run_id,workflow_id,run_attempt,job_id})=>({run_id,workflow_id,run_attempt,job_id})),
+          recheck:guard},
+      });
+      return response.status<300?success({step:'queue_ci_source_repair',run}):response;
+    }
     const response=await integrationOperation({...context,worker:false,
       automation:{guard,tree:reviewed.tree,task_version:row.version,authorization:task.authorization},body:{...action,operation_id:body.operation_id}});
     return response.status<300?success({step:action.op,run:response.body.run}):response;
@@ -308,11 +330,11 @@ async function tickDelivery(context) {
 }
 
 export async function integrationOperation({db,owner,namespace,github,access,rerunJob,worker=false,body,
-  repository=REPO,now,clock=now===undefined?Date.now:()=>now,automation,deliveryWorker=false}) {
+  repository=REPO,now,clock=now===undefined?Date.now:()=>now,automation,deliveryWorker=false,taskValidate}) {
   now ??= clock();
   if (['delivery_policy','save_delivery_policy'].includes(body?.op)) return deliveryPolicy({db,owner,namespace,repository,access,worker,body});
   if (body?.op === 'delivery_tick') return worker && deliveryWorker ?
-    tickDelivery({db,owner,namespace,repository,access,body,github,rerunJob,now,clock}) : errors(403,'Delivery executor authorization required');
+    tickDelivery({db,owner,namespace,repository,access,body,github,rerunJob,now,clock,taskValidate}) : errors(403,'Delivery executor authorization required');
   const scope = [owner, namespace];
   const query = (sql, ...args) => db.prepare(sql).bind(...args);
   const get = async id => decode(await query(
