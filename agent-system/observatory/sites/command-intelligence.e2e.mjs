@@ -214,9 +214,20 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.keyboard.press('Alt+k');
   await page.emulateMedia({reducedMotion:'no-preference'});
   const source=dialog.getByRole('link',{name:'Synthetic delivery'});
+  // The labelled heading becomes inert as closing starts. Sample by DOM
+  // identity before the transition so accessibility lookup and close timing
+  // cannot hide a regression in the inert state.
+  await dialog.evaluate(element=>{
+    const observer=new MutationObserver(()=>{
+      if(!element.querySelector('.ecc-chat-portal-flight[data-direction="closing"]'))return;
+      element.dataset.closingSurfaceInert=String(element.querySelector('.ecc-chat-surface')?.inert===true);
+      observer.disconnect();
+    });
+    observer.observe(element,{childList:true,attributes:true,subtree:true});
+  });
   await source.click();
-  await dialog.locator('.ecc-chat-portal-flight[data-direction="closing"]').waitFor({state:'attached'});
-  assert.equal(await dialog.locator('.ecc-chat-surface').evaluate(node=>node.inert),true);
+  await page.waitForFunction(()=>document.querySelector('.ecc-ask-dialog')?.hasAttribute('data-closing-surface-inert'));
+  assert.equal(await page.locator('.ecc-ask-dialog').getAttribute('data-closing-surface-inert'),'true');
   await dialog.waitFor({state:'hidden'});
   await page.locator('main h1').and(page.locator(':focus')).waitFor();
   await page.emulateMedia({reducedMotion:'reduce'});
