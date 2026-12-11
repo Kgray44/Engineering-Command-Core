@@ -144,7 +144,7 @@ test('the integrated Verifier shows authoritative evidence, private visual revie
   const localTime=new Date(captureTime-captureTime.getTimezoneOffset()*60_000).toISOString().slice(0,19);
   await visual.getByLabel('Capture time').fill(localTime);
   if (providerMode) await visual.getByLabel('Synthetic fixture').check();
-  await visual.getByLabel('I checked this PNG',{exact:false}).check();
+  await visual.getByLabel('I checked the PNG',{exact:false}).check();
   await visual.getByRole('button',{name:'Attach screenshot',exact:true}).click();
   await visual.getByRole('img',{name:'Candidate of /workspace in empty results state'}).waitFor();
   await visual.getByLabel('Baseline run').selectOption(beforeId);
@@ -157,7 +157,8 @@ test('the integrated Verifier shows authoritative evidence, private visual revie
     await visual.getByRole('button',{name:'Helpful',exact:true}).click();
     await visual.getByText('Feedback saved.').waitFor();
   }
-  await visual.getByText('What a screenshot can show').click();
+  if (!providerMode) assert.equal(await visual.getByLabel('approve sending',{exact:false}).count(),0);
+  await visual.getByText('What a screenshot can show').press('Enter');
   await visual.getByText('A static image can support visual observations.',{exact:false}).waitFor();
   await capture('04-visual-review');
   await page.setViewportSize({width:390,height:844});
@@ -166,6 +167,7 @@ test('the integrated Verifier shows authoritative evidence, private visual revie
 
   await page.setViewportSize({width:1360,height:950});
   await page.getByRole('link',{name:'Open Task',exact:true}).click();
+  await page.getByRole('button',{name:'Completion recap',exact:true}).click();
   const recap=page.getByRole('region',{name:'Task completion recap'});
   try { await recap.getByText('PR #71').waitFor({timeout:7000}); }
   catch (error) {

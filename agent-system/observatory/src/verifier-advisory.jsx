@@ -1,6 +1,6 @@
 import React, {useEffect,useRef,useState} from 'react';
 import {Copy} from 'lucide-react';
-import {readIntelligenceSettings,requestVerificationAnalysis} from './verifier-intelligence-client.mjs';
+import {intelligenceRequest} from './intelligence-client.mjs';
 
 const messages={
   DISABLED:'Advisory analysis is disabled in Intelligence settings.',
@@ -73,7 +73,7 @@ export function VerifierAdvisory({capability, subject, headers, action, onReady,
     setFeedback('');
     setBusy(false);
     onReady?.(null);
-    readIntelligenceSettings(headers,controller.signal).then(async value=>{
+    intelligenceRequest(null,headers,controller.signal).then(async value=>{
       if (controller.signal.aborted) return;
       if (!value?.capabilities?.some(item=>item.id===capability) || !value.configured) {
         setState({status:'off',message:messages.NOT_CONFIGURED});
@@ -94,7 +94,7 @@ export function VerifierAdvisory({capability, subject, headers, action, onReady,
       }
       const resultId=remember(cacheKey);
       if (resultId && subject) {
-        const result=await requestVerificationAnalysis({op:'get_result',capability,resultId,subject},headers,controller.signal);
+        const result=await intelligenceRequest({op:'get_result',capability,resultId,subject},headers,controller.signal);
         if (controller.signal.aborted) return;
         if (result.state==='READY') {
           setState({status:'available',result});
@@ -116,7 +116,7 @@ export function VerifierAdvisory({capability, subject, headers, action, onReady,
     actionRequest.current=controller;
     setBusy(true); setMessage(''); setFeedback('');
     try {
-      const result=await requestVerificationAnalysis({op:'analyze',capability,subject,
+      const result=await intelligenceRequest({op:'analyze',capability,subject,
         ...(regenerate?{operationId:crypto.randomUUID()}:{})},headers,controller.signal);
       if (controller.signal.aborted) return;
       if (result.state==='READY') {
@@ -145,7 +145,7 @@ export function VerifierAdvisory({capability, subject, headers, action, onReady,
 
   async function rate(value) {
     try {
-      await requestVerificationAnalysis({op:'feedback',resultId:state.result.id,value},headers);
+      await intelligenceRequest({op:'feedback',resultId:state.result.id,value},headers);
       setFeedback('Feedback saved.');
     } catch { setFeedback('Feedback could not be saved.'); }
   }

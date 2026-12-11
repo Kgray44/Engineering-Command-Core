@@ -152,7 +152,14 @@
     {
       "idx": 21,
       "version": "6",
-      "when": 1796954000000,
+      "when": 1796954500000,
+      "tag": "0025_intelligence",
+      "breakpoints": true
+    },
+    {
+      "idx": 22,
+      "version": "6",
+      "when": 1796954600000,
       "tag": "0028_verifier_visual_evidence",
       "breakpoints": true
     }

@@ -1,7 +1,7 @@
 import React,{lazy,Suspense,useCallback,useEffect,useMemo,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {MotionConfig,motion,useReducedMotion} from 'motion/react';
-import {Activity,ArrowLeft,ArrowRight,BarChart3,Boxes,CheckCircle2,CircleX,CircleAlert,Clock3,GitPullRequest,Layers3,ListTodo,Plus,Radio,RefreshCw,ShieldCheck,Workflow} from 'lucide-react';
+import {Activity,ArrowLeft,ArrowRight,BarChart3,Boxes,CheckCircle2,CircleX,CircleAlert,Clock3,GitPullRequest,Layers3,ListTodo,Plus,Radio,RefreshCw,ShieldCheck,Settings2,Workflow} from 'lucide-react';
 import {demoRecords} from './demo-data.js';
 import {observedTaskTraceCoverage} from './trace-timeline.mjs';
 import {ExecutionFeed,TraceWaterfall} from './execution-feed.jsx';
@@ -27,8 +27,10 @@ import {TaskReportExport} from './task-report-export.jsx';
 import {mergeTaskAttempts} from './task-attempts.mjs';
 import {readTaskScope,TaskScopeFields,TaskScopeSummary} from './task-scope.jsx';
 import {parseVerifierHref,verifierRunHref,verifierTaskHref} from './verifier-routes.mjs';
+import {TaskIntelligence} from './task-intelligence.jsx';
 import './styles.css';
 
+const IntelligenceSettings=lazy(()=>import('./intelligence-settings.jsx').then(module=>({default:module.IntelligenceSettings})));
 const loadTaskControls=()=>import('./task-engine-controls.jsx');
 const TaskEngineControls=lazy(()=>loadTaskControls().then(module=>({default:module.TaskEngineControls})));
 const TaskCompletionRecap=lazy(()=>import('./verifier-intelligence.jsx').then(module=>({default:module.TaskCompletionRecap})));
@@ -46,7 +48,7 @@ const GitHubActivityDetails=lazy(()=>import('./github-activity-pages.jsx').then(
 const GitHubActivityList=lazy(()=>import('./github-activity-pages.jsx').then(m=>({default:m.GitHubActivityList})));
 
 const types=['visual','bug','backend','performance','security','research','documentation','feature','maintenance','integration'];
-const nav=[['overview','Overview',Activity],['projects','Projects',Boxes],['tasks','Task Control Center',ListTodo],['verifier','The Verifier',ShieldCheck],['merge','Merge Workspace',GitPullRequest],['analytics','Engineering analytics',BarChart3],['pulls','Pull requests',GitPullRequest],['runs','CI runs',Workflow],['create','New task',Plus]];
+const nav=[['overview','Overview',Activity],['projects','Projects',Boxes],['tasks','Task Control Center',ListTodo],['verifier','The Verifier',ShieldCheck],['merge','Merge Workspace',GitPullRequest],['analytics','Engineering analytics',BarChart3],['pulls','Pull requests',GitPullRequest],['runs','CI runs',Workflow],['create','New task',Plus],['intelligence','Intelligence settings',Settings2]];
 const fmt=v=>v&&!Number.isNaN(Date.parse(v))?new Date(v).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):'Unavailable';
 const date=v=>v&&!Number.isNaN(Date.parse(v))?new Date(v).toLocaleDateString(undefined,{month:'short',day:'numeric'}):'Unavailable';
 const short=v=>v?String(v).slice(0,10):'Unavailable';
@@ -127,12 +129,16 @@ const githubView=parseActivityHref(routeHash);
 const taskRoute=parseTaskHref(routeHash);
 const projectRoute=/^#projects(?:\/([a-f0-9-]+))?$/.exec(routeHash);
 const [newTaskProject,setNewTaskProject]=useState(null);
+const taskFormRef=useRef(null);
+const [activeWorkstream,setActiveWorkstream]=useState(null);
+const [workstreamReceipts,setWorkstreamReceipts]=useState({});
+const [completedWorkstream,setCompletedWorkstream]=useState(null);
 const mergeRoute=/^#merge(?:\?(.*))?$/.exec(routeHash);
 const [githubFilters,setGitHubFilters]=useState({
   pulls:{query:'',state:'',group:'',oldest:false},
   runs:{query:'',state:'',group:'',oldest:false}
 });
-const page=verifierRoute ? (verifierRoute.run?'verifier-run':'verifier') : projectRoute ? 'projects' : mergeRoute ? 'merge' : githubView ? (githubView.id ? 'github-detail' : githubView.kind) : taskRoute ? (taskRoute.id ? 'detail' : 'tasks') : localPage;
+const page=routeHash==='#intelligence'?'intelligence':verifierRoute ? (verifierRoute.run?'verifier-run':'verifier') : projectRoute ? 'projects' : mergeRoute ? 'merge' : githubView ? (githubView.id ? 'github-detail' : githubView.kind) : taskRoute ? (taskRoute.id ? 'detail' : 'tasks') : localPage;
 const onTaskDetail=page==='detail';
 const activeNavigation=githubView?.kind ?? (onTaskDetail?'tasks':page==='verifier-run'?'verifier':page);
 useEffect(()=>{
@@ -145,8 +151,11 @@ useEffect(()=>{
   };
 },[]);
 useEffect(()=>{
-  if(githubView||taskRoute||projectRoute||verifierRoute) window.scrollTo(0,0);
-  if(taskRoute||projectRoute||verifierRoute) heading.current?.focus({preventScroll:true});
+  if(githubView||taskRoute||projectRoute||verifierRoute||routeHash==="#intelligence") window.scrollTo(0,0);
+  if(taskRoute||projectRoute||verifierRoute||routeHash==="#intelligence") heading.current?.focus({preventScroll:true});
+  if(routeHash==='#intelligence'&&window.matchMedia('(max-width: 720px)').matches) {
+    document.querySelector('.nav-link.selected')?.scrollIntoView({block:'nearest',inline:'nearest'});
+  }
 },[routeHash]);
 const [engine,setEngine]=useState({status:'checking',tasks:[]});
 const [github,setGitHub]=useState(null),[proposals,setProposals]=useState(null);
@@ -328,6 +337,7 @@ const select=id=>{
 };
 const proposalControls=current&&!demo&&Object.hasOwn(proposals?.controls??{},current.id)?proposals.controls[current.id]:null;
 const navigate=id=>{
+  if(id==='intelligence'){window.location.hash='#intelligence';return;}
   setNewTaskProject(null);
   if(id==='verifier'){
     window.location.hash='#verifier';
@@ -358,7 +368,7 @@ const navigate=id=>{
   }
   setPage(id);setFormError('');setPublishError('');
   if(id==='analytics'&&demo){setDemo(false);refresh(false)}
-  if(id==='create'){setDraft(initialDraft);proposalRequest.current=null}
+  if(id==='create'){setDraft(initialDraft);proposalRequest.current=null;setActiveWorkstream(null);setCompletedWorkstream(null)}
 };
 const create=async e=>{
   e.preventDefault();
@@ -371,8 +381,8 @@ const create=async e=>{
   const useEngine=!publish&&engine.status==='available';
   if(!publish&&!['available','absent'].includes(engine.status)){setFormError('Task intake is unavailable while the source is being checked.');return}
   const body=JSON.stringify(payload);
-  if(proposalRequest.current?.body!==body||proposalRequest.current?.publish!==publish||proposalRequest.current?.useEngine!==useEngine) {
-    proposalRequest.current={body,publish,useEngine,id:crypto.randomUUID()};
+  if(proposalRequest.current?.projectId!==newTaskProject?.id||proposalRequest.current?.body!==body||proposalRequest.current?.publish!==publish||proposalRequest.current?.useEngine!==useEngine) {
+    proposalRequest.current={body,publish,useEngine,projectId:newTaskProject?.id,id:crypto.randomUUID()};
   }
   submitting.current=true;setSaving(true);setFormError('');
   const headers={'content-type':'application/json',...verificationHeaders,'x-observatory-request-id':proposalRequest.current.id};
@@ -395,6 +405,12 @@ const create=async e=>{
     setPublishError(j.github?.reason||'');
     await refresh(false);
     setRecords(previous=>previous.some(task=>task.id===j.task.id)?previous:[...previous,j.task]);
+    if(activeWorkstream){
+      setWorkstreamReceipts(receipts=>({...receipts,[activeWorkstream]:j.task.id}));
+      setCompletedWorkstream(j.task);
+      setActiveWorkstream(null);
+      return;
+    }
     setNewTaskProject(null);
     select(j.task.id);
   }catch(err){setFormError(err.message)}finally{submitting.current=false;setSaving(false)}
@@ -413,7 +429,7 @@ const retryPublication=async()=>{
 const [projectRefresh,setProjectRefresh]=useState(0);
 const [verifierRefresh,setVerifierRefresh]=useState(0);
 const [verifierActionSlot,setVerifierActionSlot]=useState(null);
-const title=({overview:'Engineering overview',projects:'Project Control Center',tasks:'Task Control Center',verifier:'The Verifier','verifier-run':'Verification run',detail:current?.title??'Task inspection',merge:'Merge Workspace',analytics:'Engineering analytics',create:'Create task',pulls:'Pull requests',runs:'CI runs','github-detail':githubView?.kind==='pulls'?'Pull request':'CI run'})[page],desc=({overview:'Systems intelligence / Engineering operations',projects:'Manage milestones and engineering work by project',tasks:'Create and manage private proposals. Inspect Tasks and their execution records.',verifier:'Independent verification and engineering assurance','verifier-run':'',detail:'Complete execution trace and acceptance evidence',merge:'Inspect pull requests, required checks, and verified merges into main',analytics:'Delivery, verification, and execution observations',create:'Structured engineering task intake',pulls:'Find changes and inspect their GitHub details',runs:'Inspect workflow outcomes, jobs, and steps','github-detail':'Kgray44 / Aetherwake'})[page];
+const title=({overview:'Engineering overview',projects:'Project Control Center',tasks:'Task Control Center',verifier:'The Verifier','verifier-run':'Verification run',detail:current?.title??'Task inspection',merge:'Merge Workspace',analytics:'Engineering analytics',create:'Create task',intelligence:'Intelligence settings',pulls:'Pull requests',runs:'CI runs','github-detail':githubView?.kind==='pulls'?'Pull request':'CI run'})[page],desc=({overview:'Systems intelligence / Engineering operations',projects:'Manage milestones and engineering work by project',tasks:'Create and manage private proposals. Inspect Tasks and their execution records.',verifier:'Independent verification and engineering assurance','verifier-run':'',detail:'Complete execution trace and acceptance evidence',merge:'Inspect pull requests, required checks, and verified merges into main',analytics:'Delivery, verification, and execution observations',create:'Structured engineering task intake',intelligence:'Connection, privacy and spending controls',pulls:'Find changes and inspect their GitHub details',runs:'Inspect workflow outcomes, jobs, and steps','github-detail':'Kgray44 / Aetherwake'})[page];
 useEffect(()=>{document.title=title+' · Aetherwake Observatory'},[title]);
 const githubUi={Metric,Panel,Rise,Status};
 const jumpToSection=id=>{
@@ -538,6 +554,11 @@ return <div className="app-shell"><Ambient/><aside className="sidebar"><div clas
     binding={JSON.stringify([canonical.version,canonical.landed_ci,integrationRuns.runs.map(run=>run.version),refreshId.current])}/>}
 </Suspense></Panel></Rise>}
 {page==='detail'&&current&&<Rise delay={.17}><Panel title="Full engineering record"><RawTaskRecord key={current.id} records={{task:current,attempts:related(current.id,'attempt'),evidence:related(current.id,'evidence'),telemetry:related(current.id,'telemetry'),context_snapshots:related(current.id,'context_snapshot'),verification_profiles:profiles.filter(p=>p.profile_id===current.acceptance?.profile_id)}}/></Panel></Rise>}
-{page==='create'&&<div className="detail-layout"><Rise><Panel title="Define engineering task" kicker="CONTROL PLANE / INTAKE">{newTaskProject&&<p>Project <a href={'#projects/'+newTaskProject.id}>{newTaskProject.name}</a></p>}<form className="form" onSubmit={create} onChange={e=>setDraft(taskDraft(e.currentTarget))}><label>Task title <input name="title" placeholder="Vela intelligence state transitions" required minLength={4} maxLength={160}/></label><label>Tangible objective <textarea name="objective" placeholder="Define exactly what behavior must exist, with clear scope…" required/></label><div className="form-grid"><label>Primary category <select name="primary">{types.map(c=><option key={c}>{c}</option>)}</select></label><label>Verification profile <input name="profile_id" defaultValue="visual-gpu" required/></label></div>{engine.status==='available'&&<label>Priority <select name="priority" defaultValue="normal">{['low','normal','high','urgent'].map(priority=><option key={priority}>{priority}</option>)}</select></label>}<label>Prerequisite task IDs <input name="dependencies" placeholder="task_001, task_002"/></label><label>Prerequisites that must merge into main <input name="merged_dependencies"/><small>Use Task IDs from the prerequisite list above.</small></label><label>Required capabilities <input name="capabilities" placeholder="GPU renderer, visual test harness"/></label><TaskScopeFields checks={checks}/><label>Acceptance criteria <textarea name="criteria" required placeholder={'Transitions match approved reference\nPerformance target is met\nOwner visual approval recorded'}/></label>{canPublish&&<label>Visibility <select name="visibility" defaultValue="private"><option value="private">Private Observatory</option><option value="public">Public GitHub proposal</option></select></label>}{engine.status==='error'&&!publicIntake&&<p className="notice error" role="alert">Task engine unavailable: {engine.error}</p>}{formError&&<div className="notice error"><CircleAlert size={16}/>{formError}</div>}<div className="form-actions"><motion.button type="submit" className="primary-button" disabled={saving||(!publicIntake&&!['available','absent'].includes(engine.status))||!Object.values(checks).every(Boolean)} whileTap={{scale:.97}}><Plus size={16}/>{saving?'Saving…':publicIntake?(proposals.publication_configured?'Create and publish proposal':'Queue public proposal'):(engine.status==='available'?'Create Task':'Create proposed task')}</motion.button><button type="button" className="quiet-button" onClick={()=>navigate('tasks')}>Cancel</button></div></form></Panel></Rise><StickySectionAside><Rise delay={.08}><TaskAdmission checks={checks} tasks={tasks} summaries={engine.status==='available'?summaries:undefined} draft={draft} publicIntake={publicIntake} publicationConfigured={proposals?.publication_configured}/></Rise></StickySectionAside></div>}
+{page==='intelligence'&&<Suspense fallback={<p>Loading Intelligence settings…</p>}><IntelligenceSettings headers={verificationHeaders} Panel={Panel}/></Suspense>}
+{page==='create'&&<div className="detail-layout"><Rise><Panel title="Define engineering task" kicker="CONTROL PLANE / INTAKE">{newTaskProject&&<p>Project <a href={'#projects/'+newTaskProject.id}>{newTaskProject.name}</a> <button type="button" className="text-button" onClick={()=>setNewTaskProject(null)}>Remove project</button></p>}{!demo&&<TaskIntelligence headers={verificationHeaders} formRef={taskFormRef} updateDraft={()=>setDraft(taskDraft(taskFormRef.current))} project={newTaskProject} selectProject={setNewTaskProject} canChooseProject={engine.status==='available'} workstreamReceipts={workstreamReceipts} activeWorkstream={activeWorkstream}
+  onSelectWorkstream={id=>{setActiveWorkstream(id);setCompletedWorkstream(null)}}/>}{completedWorkstream&&<p className="notice" role="status">
+  Registered <a href={taskHref(completedWorkstream.id)} target="_blank" rel="noreferrer">{completedWorkstream.title}</a>.
+  Select another proposed workstream or edit this draft to continue.</p>}<form ref={taskFormRef} className="form" onSubmit={create}
+  onChange={e=>{setDraft(taskDraft(e.currentTarget));setCompletedWorkstream(null)}}><label>Task title <input name="title" placeholder="Vela intelligence state transitions" required minLength={4} maxLength={160}/></label><label>Tangible objective <textarea name="objective" placeholder="Define exactly what behavior must exist, with clear scope…" required/></label><div className="form-grid"><label>Primary category <select name="primary">{types.map(c=><option key={c}>{c}</option>)}</select></label><label>Verification profile <input name="profile_id" defaultValue="visual-gpu" required/></label></div>{engine.status==='available'&&<label>Priority <select name="priority" defaultValue="normal">{['low','normal','high','urgent'].map(priority=><option key={priority}>{priority}</option>)}</select></label>}<label>Prerequisite task IDs <input name="dependencies" placeholder="task_001, task_002"/></label><label>Prerequisites that must merge into main <input name="merged_dependencies"/><small>Use Task IDs from the prerequisite list above.</small></label><label>Required capabilities <input name="capabilities" placeholder="GPU renderer, visual test harness"/></label><TaskScopeFields checks={checks}/><label>Acceptance criteria <textarea name="criteria" required placeholder={'Transitions match approved reference\nPerformance target is met\nOwner visual approval recorded'}/></label>{canPublish&&<label>Visibility <select name="visibility" defaultValue="private"><option value="private">Private Observatory</option><option value="public">Public GitHub proposal</option></select></label>}{engine.status==='error'&&!publicIntake&&<p className="notice error" role="alert">Task engine unavailable: {engine.error}</p>}{formError&&<div className="notice error"><CircleAlert size={16}/>{formError}</div>}<div className="form-actions"><motion.button type="submit" className="primary-button" disabled={saving||Boolean(completedWorkstream)||(!publicIntake&&!['available','absent'].includes(engine.status))||!Object.values(checks).every(Boolean)} whileTap={{scale:.97}}><Plus size={16}/>{saving?'Saving…':publicIntake?(proposals.publication_configured?'Create and publish proposal':'Queue public proposal'):(engine.status==='available'?'Create Task':'Create proposed task')}</motion.button><button type="button" className="quiet-button" onClick={()=>navigate('tasks')}>Cancel</button></div></form></Panel></Rise><StickySectionAside><Rise delay={.08}><TaskAdmission checks={checks} tasks={tasks} summaries={engine.status==='available'?summaries:undefined} draft={draft} publicIntake={publicIntake} publicationConfigured={proposals?.publication_configured}/></Rise></StickySectionAside></div>}
 </motion.div><footer><span>ENGINEERING RECORDS ARE NOT AGENT INTENT · EVIDENCE IS NOT APPROVAL</span><span>{deployedRevision?'BUILD '+short(deployedRevision)+' · ':''}CONTROL SURFACE / V1</span></footer></main></div>}
 createRoot(document.getElementById('root')).render(<MotionConfig reducedMotion="user"><App/></MotionConfig>);

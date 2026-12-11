@@ -1,5 +1,5 @@
 const evidencePath='/api/verifier/v1/intelligence';
-const analysisPath='/api/intelligence';
+
 
 export const evidenceUrl = ({runId,taskId,compareTo,imageId}) => {
   const params=new URLSearchParams();
@@ -21,8 +21,7 @@ async function request(url,headers,signal,body) {
 
 export const readVerificationIntelligence = (selection,headers,signal) => request(evidenceUrl(selection),headers,signal);
 export const changeVisualAttachment = (runId,body,headers) => request(evidenceUrl({runId}),headers,undefined,body);
-export const readIntelligenceSettings = (headers,signal) => request(analysisPath,headers,signal);
-export const requestVerificationAnalysis = (body,headers,signal) => request(analysisPath,headers,signal,body);
+
 
 export function analysisSubject(identity, options = {}) {
   return identity?.report ? {runId:identity.run,revision:identity.revision,report:identity.report,...options} : null;
