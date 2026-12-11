@@ -560,3 +560,61 @@ for(const kind of ['no grant','other specification','auto PR off','revoked after
   const {body:{claim}}=await run({op:'claim',receipt:crypto.randomUUID()},'worker',now+1,{reviewDeliveryAccess});
   assert.equal(claim.purpose??'full','full');
 });
+
+test('live Verifier scheduler consumes only the remaining mixed CI budget and intersects file authority',async t=>{
+  const {run,sqlite,task,engine}=fixture(t);
+  task.prerequisites={task_ids:[],capabilities:[]};
+  engine.executor='codex';
+  Object.assign(engine.attempts[0],{branch:'codex/aads-task-'+task_id.slice(5),finished_at:'2026-12-10T00:00:01Z',executor:'codex'});
+  const grant={...stagedAccess.automatic_delivery_verifier_grant,verifier_continuation_paths:['src/no-intersection.mjs']};
+  const reviewDeliveryAccess={...stagedAccess,automatic_delivery_verifier_grant:grant};
+  const channel=(body,access='owner',now=1200)=>run(body,access,now,{reviewDeliveryAccess,taskValidate:()=>true});
+  assert.equal((await channel({op:'policy',task_id,mode:'independent',max_repairs:2,expires_at:60_000})).body.policy.delivery_sequence,'pr_first');
+  const policyId=sqlite.prepare('SELECT id FROM verifier_policies').get().id;
+  const integration_id=crypto.randomUUID(), pr_number=7, successor='d'.repeat(40), id='attempt_'+crypto.randomUUID();
+  const published_source={attempt_id,task_version:2,lane_ruleset_id:73,policy_id:policyId};
+  const ci_source_repair={integration_id,pr_number,revision,base_sha:base,published_source,
+    paths:['src/fixture.mjs'],jobs:[{run_id:7,workflow_id:8,run_attempt:1,job_id:9}]};
+  const integration={id:integration_id,repository,head_sha:revision,pr_number,state:'blocked',publication:{tree_sha:tree},
+    published_branch:'aads/repair-pr/'+integration_id,same_pull_lane:{ruleset_id:73},evidence:{base_sha:base,observed_head:revision},
+    policy:{approval:'verified_delivery_defaults',sequence:'pr_first',verifier_policy_id:policyId},
+    task:{id:task_id,attempt_id,delivery_task_version:2,tree_sha:tree}};
+  sqlite.prepare("INSERT INTO integration_runs(owner_id,namespace,id,task_id,task_attempt_id,head_sha,pr_number,state,version,updated_at,record,event) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
+    .run('owner','live',integration_id,task_id,attempt_id,revision,pr_number,'blocked',1,new Date(1000).toISOString(),JSON.stringify(integration),JSON.stringify({operation_id:crypto.randomUUID()}));
+  Object.assign(engine,{feedback_origin:'github_ci',ci_source_repair,event:{operation_id:crypto.randomUUID()}});
+  engine.attempts[0].state='checkpointed';
+  engine.attempts.push({...engine.attempts[0],id,state:'verifying',revision,candidate_revision:successor});
+  sqlite.prepare('UPDATE proposals SET record=?,engine=?,version=4').run(JSON.stringify(task),JSON.stringify(engine));
+  const reject=async (prior,candidate,now)=>{
+    const receipt=crypto.randomUUID();
+    const {body:{claim}}=await channel({op:'claim',receipt},'worker',now);
+    assert.equal(claim.purpose,'full');
+    assert.equal(claim.published_binding.pr_number,pr_number);
+    assert.equal(claim.published_binding.head_sha,revision);
+    assert.equal(claim.ci_source_repair.jobs[0].run_id,7);
+    assert.equal((await channel({op:'report',id:claim.id,receipt,report:{...successful(),base:prior,revision:candidate,
+      outcome:'repair-required',criteria:[{id:'proof-1',status:'failed',finding:'unfinished',repair:'Continue assigned work',evidence:[]}]}},'worker',now+1)).status,200);
+    return claim;
+  };
+  assert.equal((await reject(revision,successor,1210)).repair_count,1);
+  const state=()=>JSON.parse(sqlite.prepare('SELECT engine FROM proposals').get().engine);
+  await channel({op:'claim',receipt:crypto.randomUUID()},'worker',1212);
+  assert.equal(state().state,'verifying','neither scoped source may broaden the authorized paths');
+  grant.verifier_continuation_paths=['src/fixture.mjs','src/no-intersection.mjs'];
+  await channel({op:'claim',receipt:crypto.randomUUID()},'worker',1213);
+  assert.equal(state().state,'queued');
+  assert.equal(state().resume_attempt_id,id);
+  assert.deepEqual(state().ci_source_repair,ci_source_repair);
+  assert.match(state().feedback,/src\/fixture\.mjs/u);
+  assert.doesNotMatch(state().feedback,/no-intersection/u);
+  const queued=state(), candidate='e'.repeat(40);
+  queued.state='verifying';
+  queued.attempts.push({...queued.attempts.at(-1),id:'attempt_'+crypto.randomUUID(),state:'verifying',revision:successor,candidate_revision:candidate});
+  queued.event={operation_id:crypto.randomUUID()};
+  sqlite.prepare('UPDATE proposals SET engine=?,version=version+2').run(JSON.stringify(queued));
+  assert.equal((await reject(successor,candidate,1220)).repair_count,2);
+  await channel({op:'claim',receipt:crypto.randomUUID()},'worker',1222);
+  assert.equal(state().state,'verifying');
+  assert.equal(state().verifier_repairs.length,1);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM integration_runs').get().n,1);
+});

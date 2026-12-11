@@ -1,7 +1,7 @@
 import { initialPublicationPaths, initialPublicationReceipt } from './initial-publication-scope.mjs';
 import { taskOperation } from './task-engine.mjs';
 import { reserveSamePullAdvance, settleSamePullAdvance } from './same-pull-ledger.mjs';
-import { allowedVerifierContinuationPaths, resolvePublishedVerifierRepair, resolveReviewedTaskRepair } from './same-pull-verifier.mjs';
+import { allowedVerifierContinuationPaths, boundNativeContinuation, resolvePublishedVerifierRepair, resolveReviewedTaskRepair } from './same-pull-verifier.mjs';
 import { deliveryPolicy, nextDeliveryAction } from './delivery-policy.mjs';
 import { exactPRFirstGrant, reviewPurposeSQL } from './verifier-delivery-phase.mjs';
 import { isRevision, REPO } from './github.mjs';
@@ -138,7 +138,8 @@ function eligibleDeliveryCandidate(row,repository,grant) {
 
 async function taskDeliverySequence(query,args,task) {
   if (task?.authorization!=='scoped_independent_verifier') return null;
-  return await query(`SELECT id, expires_at, json_extract(configuration,'$.delivery_sequence') AS sequence
+  return await query(`SELECT id, expires_at, json_extract(configuration,'$.delivery_sequence') AS sequence,
+          json_extract(configuration,'$.max_repairs') AS max_repairs
     FROM verifier_policies WHERE owner_id=? AND namespace=? AND repository=? AND task_id=?
     AND json_extract(configuration,'$.delivery_sequence') IN ('completion_first','pr_first')`,...args,task.id).first()??null;
 }
@@ -270,13 +271,22 @@ async function observedRepairReview({query,scope,run,row,grant,now}) {
   const original={...run,head_sha:advance.prior};
   const proof=advance.authority?.kind==='verifier_continuation'?
     await resolvePublishedVerifierRepair({query,scope,row,run:original,grant,now,base:advance.base}):
-    await resolveReviewedTaskRepair({query,scope,row,run:original,specVersion:grant.spec_version});
+    await exactCIReview(query,scope,row,original,grant,advance.base);
   return proof && proof.review_id===recorded.review_id && proof.id===recorded.repair_id &&
     proof.attempt_id===recorded.attempt_id && proof.candidate_sha===run.head_sha &&
     proof.retained_branch===recorded.branch && proof.tree_sha===recorded.tree_sha && proof.tree_sha===advance.tree &&
     JSON.stringify(proof.authority??null)===JSON.stringify(advance.authority??null) &&
     JSON.stringify(proof.chain??null)===JSON.stringify(advance.chain??null)
     ? {revision:proof.candidate_sha,tree:proof.tree_sha} : null;
+}
+
+async function exactCIReview(query,scope,row,run,grant,base) {
+  const staged=isStaged(run.policy?.sequence);
+  const cause=JSON.parse(row.engine).ci_source_repair;
+  if(staged&&!boundNativeContinuation(cause,run,base))return null;
+  return resolveReviewedTaskRepair({query,scope,row,run,specVersion:grant.spec_version,...(staged?
+    {requiredBinding:{integration_id:run.id,pr_number:run.pr_number,head_sha:run.head_sha,base_sha:base,
+      lane_ruleset_id:grant.lane_ruleset_id}}:{})});
 }
 
 async function pendingRepairProof({query,scope,run,row,grant,now}) {
@@ -293,7 +303,7 @@ async function pendingRepairProof({query,scope,run,row,grant,now}) {
   if(!cause||cause.integration_id!==run.id||cause.pr_number!==run.pr_number||cause.revision!==run.head_sha||
       cause.base_sha!==run.evidence.base_sha||!Array.isArray(cause.paths)||!cause.paths.length||
       cause.paths.length>12||!cause.paths.every(repairablePath))return null;
-  const proof=await resolveReviewedTaskRepair({query,scope,run,row,specVersion:grant.spec_version});
+  const proof=await exactCIReview(query,scope,row,run,grant,run.evidence.base_sha);
   return proof?{...proof,paths:cause.paths}:null;
 }
 
@@ -382,7 +392,8 @@ async function tickDelivery(context) {
       run.same_pull_lane?.ruleset_id===grant?.lane_ruleset_id && positive(grant?.lane_ruleset_id) &&
       run.published_branch==='aads/repair-pr/'+run.id && run.head_sha===task.head_sha &&
       run.task?.attempt_id===task.attempt_id && run.task?.delivery_task_version===row.version &&
-      isRevision(run.evidence.base_sha);
+      isRevision(run.evidence.base_sha) && (!stagedPolicy||Number.isSafeInteger(stagedPolicy.max_repairs)&&stagedPolicy.max_repairs<=3&&
+        (JSON.parse(row.engine).verifier_repairs?.length??0)<stagedPolicy.max_repairs);
     if (!action&&!canQueueCIRepair) continue;
     const guard=async()=>{
       if(task.authorization==='scoped_independent_verifier' && !activeVerifierGrant(access,repository,clock())) return false;
@@ -410,6 +421,8 @@ async function tickDelivery(context) {
           action:{type:'continue_candidate',attempt_id:task.attempt_id,revision:run.head_sha}},
         deliveryRepair:{integration_id:run.id,integration_version:run.version,pr_number:run.pr_number,
           base_sha:diagnostics.base_sha,paths:diagnostics.paths,
+          ...(stagedPolicy?{published_source:{attempt_id:task.attempt_id,task_version:row.version,
+            lane_ruleset_id:grant.lane_ruleset_id,policy_id:stagedPolicy.id}}:{}),
           jobs:diagnostics.jobs.map(({run_id,workflow_id,run_attempt,job_id})=>({run_id,workflow_id,run_attempt,job_id})),
           recheck:guard},
       });

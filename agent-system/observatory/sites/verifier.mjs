@@ -213,7 +213,7 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
       const purpose=stage && !stage.published?(sequence==='pr_first'?'custody':'completion'):'full';
       const published=stage?.published?JSON.parse(stage.published):null;
       const snapshot=JSON.stringify({...(policy?{policy:configuration}:{}),...(stage?{purpose}:{}),
-        ...(published?{published_binding:published,repair_count:engine.verifier_repairs?.length??0,
+        ...(published?{published_binding:published,repair_count:(engine.verifier_repairs?.length??0)+(engine.ci_source_repair?1:0),
           continuation_scope:prGrant?.task_id===body.task_id&&allowedVerifierContinuationPaths(prGrant.verifier_continuation_paths)?'authorized':'not_configured'}:{}),title:task.title,
         ...(purpose==='custody'?{criteria:[]}:{objective:task.objective,criteria,acceptance:task.acceptance}),
         project_id:taskRow.project_id??null,trigger:policy?(repair?'reverification':'automatic'):'manual',

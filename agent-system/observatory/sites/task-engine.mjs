@@ -1,3 +1,4 @@
+import { boundNativeContinuation, matchesNativeSnapshot } from './same-pull-verifier.mjs';
 import { repairablePath } from './source-repair.mjs';
 import { readLandedCIReceipts } from './landed-ci-receipts.mjs';
 import { executionOptions, validateExecutionSettings, allowedThinking } from '../execution-options.mjs';
@@ -1028,7 +1029,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
   if(body.op==='recover_worker_candidate' && lifecycle.executor==='codex_cloud') return failure(409,'Cloud reviews cannot be recovered as native candidates');
   let verifierReceipt, ciReceipt;
   if(ciFollowup) {
-    const {integration_id,integration_version,pr_number,base_sha,paths,jobs}=deliveryRepair;
+    const {integration_id,integration_version,pr_number,base_sha,paths,jobs,published_source}=deliveryRepair;
     const positive=n=>Number.isSafeInteger(n)&&n>0;
     if(!repository || task.repository!==repository || task.owner_acceptance!=='not_reviewed' ||
         lifecycle.executor!=='codex'||lifecycle.pending_spec||blockedTasks.has(body.task_id)||lifecycle.ci_source_repair||
@@ -1036,7 +1037,8 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
         !Array.isArray(paths)||paths.length<1||paths.length>12||!paths.every(repairablePath)||
         !Array.isArray(jobs)||!jobs.length||jobs.length>5||!jobs.every(j=>[j.run_id,j.workflow_id,j.run_attempt,j.job_id].every(positive)))
       return failure(409,'Exact current native CI repair authority required');
-    ciReceipt={integration_id,pr_number,base_sha,revision:body.action.revision,paths,jobs};
+    ciReceipt={integration_id,pr_number,base_sha,revision:body.action.revision,paths,jobs,
+      ...(published_source?{published_source}:{})};
     body={...body,action:{...body.action,feedback:[
       'Repair the required CI failure on this exact PR. Retain the task objective and do not alter or weaken CI or protection.',
       'Change only these previously reviewed paths: '+paths.join(', '),
@@ -1065,6 +1067,18 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
     const published=snapshot.purpose==='full'&&snapshot.published_binding&&publishedVerifierRepair&&
       JSON.stringify(snapshot.published_binding)===JSON.stringify(publishedVerifierRepair.binding);
     if(snapshot.published_binding&&!published)return failure(409,'Current published continuation authorization required');
+    let continuationPaths=publishedVerifierRepair?.paths;
+    if(published&&lifecycle.ci_source_repair) {
+      const ci=lifecycle.ci_source_repair, binding=snapshot.published_binding;
+      const origin=lifecycle.attempts.find(a=>a.id===ci.published_source?.attempt_id&&a.candidate_revision===binding.head_sha);
+      if(!origin||!boundNativeContinuation(ci,{id:binding.integration_id,pr_number:binding.pr_number,head_sha:binding.head_sha,
+          task:{attempt_id:origin.id,delivery_task_version:ci.published_source.task_version},
+          same_pull_lane:{ruleset_id:binding.lane_ruleset_id},policy:{verifier_policy_id:review.policy_id}},binding.base_sha)||
+          !matchesNativeSnapshot(snapshot.ci_source_repair,ci,origin.id))return failure(409,'Current native CI repair evidence is required');
+      if(history.length+1>=max_repairs)return failure(409,'Repair budget exhausted after native CI continuation');
+      continuationPaths=continuationPaths.filter(path=>ci.paths.includes(path));
+      if(!continuationPaths.length)return failure(409,'Native CI repair and Verifier do not share an authorized file scope');
+    }
     let boundedCompletion=false;
     if(!published&&snapshot.purpose==='completion'&&snapshot.trigger!=='manual'&&
         snapshot.policy?.delivery_sequence==='completion_first'&&JSON.parse(review.configuration).delivery_sequence==='completion_first') {
@@ -1097,7 +1111,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
     if(history.some(r=>r.revision===body.action.revision||(!published&&!boundedCompletion&&r.fingerprint===fingerprint)))
       return failure(409,'Repeated Verifier finding requires review');
     const notes=failed.map(c=>c.id+': '+c.repair);
-    if(published)notes.unshift('Continue the original Task without opening another PR. Only change these authorized paths: '+publishedVerifierRepair.paths.join(', '));
+    if(published)notes.unshift('Continue the original Task without opening another PR. Only change these authorized paths: '+continuationPaths.join(', '));
     body={...body,action:{...body.action,feedback:notes.join('\n').slice(0,2000)}};
     verifierReceipt={review_id:body.operation_id,report_digest:review.report_digest,fingerprint,revision:body.action.revision,
       ...(published||boundedCompletion?{task_version:currentRow.version}:{}),
