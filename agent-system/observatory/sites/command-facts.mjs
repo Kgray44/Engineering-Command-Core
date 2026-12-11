@@ -110,11 +110,9 @@ export function selectAskOperations(question, context={}, depth=answerDepth(ques
   if (depth==='planning'&&!context.projectId&&!tasks.length) {
     const targeted=/\b(?:next\s+(?:for|in|on)|phase|project)\b/i.test(question);
     if(targeted) add('task-search');
+    add('overview');
+    add('attention');
     add('projects');
-    if(!targeted) {
-      add('overview');
-      add('attention');
-    }
   }
   if (depth==='detailed'&&!context.projectId&&!tasks.length) {
     add('projects');
