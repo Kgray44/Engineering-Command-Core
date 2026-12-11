@@ -1040,3 +1040,21 @@ test('refresh reconciles a reserved repair on the same PR without invoking a mer
   assert.equal(refreshed.body.run.same_pull_advance.status,'observed');
   assert.equal(observations,2);
 });
+test('a retained same-PR lane cannot enroll a second run for a continued Task', async t => {
+  const { call, db } = setup(t, {});
+  const task = acceptedRow(db);
+  const enroll = () => call({op:'start',operation_id:uuid(),task_id:task.id});
+  const initial = (await enroll()).body.run;
+  const retained = {...initial,pr_number:35,published_branch:'aads/repair-pr/'+initial.id,stopped:true};
+  db.prepare('UPDATE integration_runs SET record=?,pr_number=?,version=version+1,event=? WHERE id=?')
+    .run(JSON.stringify(retained),35,JSON.stringify({operation_id:uuid()}),initial.id);
+  const prior = db.prepare('SELECT engine FROM proposals WHERE task_id=?').get(task.id);
+  const engine = JSON.parse(prior.engine);
+  engine.attempts.at(-1).id = uuid();
+  db.prepare('UPDATE proposals SET engine=?,version=version+1 WHERE task_id=?').run(JSON.stringify({...engine,event:{operation_id:uuid()}}),task.id);
+  assert.equal((await enroll()).status,409);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM integration_runs WHERE task_id=?').get(task.id).count,1);
+  // A different Task is not held by this reservation.
+  const other = acceptedRow(db);
+  assert.equal((await call({op:'start',operation_id:uuid(),task_id:other.id})).status,201);
+});

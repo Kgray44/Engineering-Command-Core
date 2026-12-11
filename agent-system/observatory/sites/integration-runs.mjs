@@ -212,6 +212,14 @@ function actionFor(body) {
 }
 
 
+
+// The first repair-lane integration owns publication across Task attempts.
+// A stopped run or expired grant must not silently fall back to another PR.
+const retainedLane = `EXISTS (SELECT 1 FROM integration_runs prior
+  WHERE prior.owner_id=p.owner_id AND prior.namespace=p.namespace AND prior.task_id=p.task_id
+    AND json_extract(prior.record,'$.repository')=json_extract(p.record,'$.repository')
+    AND json_extract(prior.record,'$.published_branch')='aads/repair-pr/' || prior.id)`;
+
 async function tickDelivery(context) {
   const {db,owner,namespace,repository,access,body,now,clock}=context;
   const requested=body.task_ids;
@@ -234,6 +242,7 @@ async function tickDelivery(context) {
         AND json_extract(p.engine,'$.accepted_at')>=?) OR
         (p.task_id=? AND json_extract(p.engine,'$.state')='verifying' AND json_extract(p.engine,'$.attempts[#-1].finished_at')>=?))
       AND (? IS NULL OR p.task_id IN (SELECT value FROM json_each(?)))
+      AND (i.id IS NOT NULL OR NOT ${retainedLane})
       AND (i.id IS NULL OR ((i.state NOT IN ('merged','deployed') OR (i.state='merged' AND COALESCE(json_extract(i.record,'$.landed_ci.state'),'pending')='pending')) AND json_extract(i.record,'$.policy.approval')='verified_delivery_defaults'
         AND COALESCE(json_extract(i.record,'$.stopped'),0)=0 AND i.updated_at<=?))
     ORDER BY CASE WHEN i.id IS NULL THEN 1 ELSE 0 END,COALESCE(i.updated_at,p.created_at),p.task_id LIMIT 12`,
@@ -442,7 +451,8 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
       const inserted = await query(`INSERT INTO integration_runs
         (owner_id, namespace, id, task_id, task_attempt_id, head_sha, pr_number, state, version, updated_at, record, event)
         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
-        WHERE ? IS NULL OR EXISTS (SELECT 1 FROM proposals WHERE owner_id = ? AND namespace = ? AND task_id = ? AND version = ?)
+        WHERE ? IS NULL OR EXISTS (SELECT 1 FROM proposals p WHERE p.owner_id = ? AND p.namespace = ? AND p.task_id = ? AND p.version = ?
+          AND NOT ${retainedLane})
         RETURNING record`, ...scope, run.id, task?.id ?? null, task?.attempt_id ?? null, run.head_sha, run.pr_number,
       run.state, run.version, at, JSON.stringify(run), JSON.stringify(makeEvent(run, action.operation_id, 'start', digest)),
       task?.id ?? null, ...scope, task?.id ?? null, source?.version ?? null).first();
