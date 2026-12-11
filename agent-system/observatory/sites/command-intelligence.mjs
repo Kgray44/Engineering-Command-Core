@@ -88,11 +88,14 @@ function presentAttention(value,prepared) {
 
 const sourceItems=(kind,data,subject)=> {
   if (kind==='task') return [item('task',data.id,data.version,data)];
-  if (kind==='attention') return [
-    item('overview','overview','attention',{title:data.problemsOnly?'Recorded workspace problems':'Current attention items',total:data.items.length,
-      mandatory:data.items.filter(entry=>entry.mandatory).length,truncated:data.truncated||data.items.length>30}),
-    ...data.items.slice(0,30).map(attentionSource).sort((a,b)=>a.revision.localeCompare(b.revision)),
-  ];
+  if (kind==='attention') {
+    const limit=subject.responseDepth==='planning'?6:30;
+    return [
+      item('overview','overview','attention',{title:data.problemsOnly?'Recorded workspace problems':'Current attention items',total:data.items.length,
+        mandatory:data.items.filter(entry=>entry.mandatory).length,truncated:data.truncated||data.items.length>limit}),
+      ...data.items.slice(0,limit).map(attentionSource).sort((a,b)=>a.revision.localeCompare(b.revision)),
+    ];
+  }
   if (kind==='blockers') return [
     item(data.project?'project':'overview',data.project?.id??'overview',data.project?.version??'blockers',
       {title:data.project?.name??'Workspace blockers',scope:data.project?'Selected project’s direct Tasks':'Workspace Tasks',blockedTaskCount:data.total}),
@@ -150,15 +153,14 @@ function withoutLinks(key,value) {
   return ['href','url','asOf','observedAt','changesObservedAt'].includes(key)?undefined:value;
 }
 
-export async function prepareCommand({kind,reads,subject}) {
-
+export async function prepareCommand({kind,reads,subject,fitsTextInput}) {
   const chat=kind==='ask';
   const conversation=chat?{question:redactText(subject.question),history:safeChatHistory(subject.history)}:null;
   const responseDepth=chat?answerDepth(conversation.question):null;
   const operations=chat?selectChatReads({...subject,...conversation}):[{kind,...subject}];
   const packets=await Promise.all(operations.map(async operation=>{
     const {kind,searchQuestion,...selection}=operation;
-    const args=chat?{...selection,question:searchQuestion,taskId:subject.taskId,projectId:subject.projectId}:subject;
+    const args=chat?{...selection,question:searchQuestion,taskId:subject.taskId,projectId:subject.projectId,responseDepth}:subject;
     const data=await reads.read(kind,args);
     return {kind,data,sources:data?sourceItems(kind,data,args):[]};
   }));
@@ -167,7 +169,8 @@ export async function prepareCommand({kind,reads,subject}) {
   const ids=new Set();
   const documentLocations={};
   const encoder=new TextEncoder();
-  const limit=chat?17_800-encoder.encode(JSON.stringify(conversation)).length:19_000;
+  const recordLimit=responseDepth==='brief'?17_800:36_000;
+  const limit=chat?recordLimit-encoder.encode(JSON.stringify(conversation)).length:19_000;
   let size=0;
   for (const record of packets.flatMap(packet=>packet.sources)) {
     const key=record.type+'|'+record.canonicalId+'|'+record.revision;
@@ -185,15 +188,28 @@ export async function prepareCommand({kind,reads,subject}) {
   const missing=packets.filter(packet=>!packet.sources.length).map(packet=>packet.kind);
   if (!sources.length) return null;
   const recentPulls=packets.some(packet=>packet.kind==='recent-pulls'&&packet.sources.length>0);
-  const pullSummary=recentPulls?summarizeRecentPulls(conversation.question,evidence):null;
+  const blockers=packets.find(packet=>packet.kind==='blockers')?.data;
+  const recordedReply=blockers?blockerReply(blockers):null;
+  let pullSummary;
+  const makeInput=(evidenceTruncated=false)=>{
+    pullSummary=recentPulls?summarizeRecentPulls(conversation.question,evidence):null;
+    return { ...(chat?{...conversation,responseDepth,metrics:chatMetrics(evidence)}:{}), evidence, missing,
+      ...(blockers?{blockerScope:blockers.project?'selected project, direct Tasks':'workspace, no project selected'}:{}),
+      ...(pullSummary?{pullRequestCounts:pullSummary.counts}:{}),
+      ...(evidenceTruncated?{evidenceTruncated:true}:{}) };
+  };
+  let input=makeInput();
+  // Preserve earlier, more relevant packets and rebuild metrics for the retained evidence.
+  while(chat&&fitsTextInput&&sources.length>1&&!fitsTextInput(input,sources.map(ref=>ref.id))) {
+    const removed=sources.pop();
+    evidence.pop();
+    delete documentLocations[removed.id];
+    input=makeInput(true);
+  }
   const workspaceOverview=chat&&isWorkspaceOverview(conversation.question);
   const hasPlanningDocs=Object.keys(documentLocations).length>0;
   const summary=pullSummary??(workspaceOverview?workspaceSummary(evidence):null);
-  const blockers=packets.find(packet=>packet.kind==='blockers')?.data;
-  const recordedReply=blockers?blockerReply(blockers):null;
-  return {input:{ ...(chat?{...conversation,responseDepth,metrics:chatMetrics(evidence)}:{}), evidence, missing,
-      ...(blockers?{blockerScope:blockers.project?'selected project, direct Tasks':'workspace, no project selected'}:{}),
-      ...(pullSummary?{pullRequestCounts:pullSummary.counts}:{}) },
+  return {input,
     ...(recordedReply?{heading:recordedReply.heading,recordedReply}:{}),
     ...(workspaceOverview?{heading:'Workspace overview'}:{}),
     ...(recentPulls?{heading:pullChatHeading(conversation.question)}:{}),
@@ -202,6 +218,7 @@ export async function prepareCommand({kind,reads,subject}) {
     coverage:kind==='attention'?'Current Needs attention records in this workspace.'
       :missing.length?'Partial application coverage. Missing '+missing.join(', ')+'.'
       :recentPulls?'Up to five pull requests from the scoped GitHub list. Changes are represented by PR titles. Requested checks cover only linked runs in the snapshot.'
+      :input.evidenceTruncated?'The retained sources cover a subset of the scoped records.'
       :hasPlanningDocs?'Scoped application records and committed GitHub planning excerpts.'
       :'Scoped application records. Coverage and limits are in the observations.',
     sources};
@@ -211,7 +228,8 @@ export function registerCommandIntelligence(registry,{readOptions=()=>({})}={}) 
   const planningByRequest=new WeakMap();
   for(const [id,[label,tier,kind,subjectSchema,prompt]] of Object.entries(definitions)) {
     const chat=id==='INT-08';
-    registry.register({id,label,tier,group:'command',promptVersion:chat?7:id==='INT-09'?2:1,schemaVersion:chat?4:1,subjectSchema,
+    registry.register({id,label,tier,group:'command',promptVersion:chat?8:id==='INT-09'?2:1,schemaVersion:chat?4:1,subjectSchema,
+      ...(chat?{inputTokens:40_000}:{}),
       prompt:factsPrompt+' '+prompt,outputSchema:chat?chatOutput:id==='INT-17'?changelog:advice,
       acceptOutput(value,prepared,refs) {return Array.isArray(refs)&&refs.length>0&&(!chat||acceptChat(value,prepared,refs));},
       ...(chat?{present:presentChat,referenceIds:(_value,prepared)=>prepared.summary?.refs??[]}:{}),
@@ -229,7 +247,7 @@ export function registerCommandIntelligence(registry,{readOptions=()=>({})}={}) 
           options.planningMemo=planningByRequest.get(context.readContext);
         }
 
-        return prepareCommand({kind,subject,reads:commandReads({db,scope,...options,
+        return prepareCommand({kind,subject,fitsTextInput:context.fitsTextInput,reads:commandReads({db,scope,...options,
           // Read the same interval twice, while still fetching fresh records for revalidation.
           ...((chat||kind==='attention')?{now:context.requestedAt}:{}),
           changes:options.fetcher?createChangeReader({db,scope,signal,...options}):null})});

@@ -108,10 +108,11 @@ export function selectAskOperations(question, context={}, depth=answerDepth(ques
   if (wantsPlanningDocuments(question,depth,context)) add('planning-docs');
   if (context.projectId) add('project',context.projectId);
   if (depth==='planning'&&!context.projectId&&!tasks.length) {
-    add('projects');
+    const targeted=/\b(?:next\s+(?:for|in|on)|phase|project)\b/i.test(question);
+    if(targeted) add('task-search');
     add('overview');
     add('attention');
-    if(/\b(?:next\s+(?:for|in|on)|phase|project)\b/i.test(question)) add('task-search');
+    add('projects');
   }
   if (depth==='detailed'&&!context.projectId&&!tasks.length) {
     add('projects');

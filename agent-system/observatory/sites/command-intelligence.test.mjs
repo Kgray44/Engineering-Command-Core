@@ -4,14 +4,17 @@ import { needsFailureContext, selectChatReads, summarizeRecentPulls } from './as
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { briefingWindow, groupAttention, summarizeEvents, projectRecommendations, selectAskOperations } from './command-facts.mjs';
-import { validateCommandRequest } from './command-intelligence.mjs';
+import { registerCommandIntelligence, validateCommandRequest } from './command-intelligence.mjs';
 import { validateMergedRange } from './command-changes.mjs';
 import { createCommandCore } from './command-core.mjs';
 import { applyMigrations, openPartition } from './sqlite-runtime.mjs';
 import { prepareCommand } from './command-intelligence.mjs';
 import { createChangeReader } from './command-changes.mjs';
-import { createMockProvider } from './intelligence/index.mjs';
-import { DEFAULT_SETTINGS } from './intelligence/store.mjs';
+import { bindIntelligenceScope, createCapabilityRegistry, createMockProvider } from './intelligence/index.mjs';
+import { DEFAULT_MODELS, selectModel } from './intelligence/pricing.mjs';
+import { redactPayload, utf8Size } from './intelligence/security.mjs';
+import { createIntelligenceService } from './intelligence/service.mjs';
+import { createIntelligenceStore, DEFAULT_SETTINGS } from './intelligence/store.mjs';
 import { startStage } from './staging-fixture.mjs';
 
 test('briefing local dates span midnight and honor daylight saving transitions', () => {
@@ -515,6 +518,49 @@ test('Ask varies depth and cites bounded, exact VoyageWright planning excerpts',
   assert.equal(answerDepth('How many tasks are blocked?'),'brief');
   assert.equal(answerDepth('Tell me more.'),'detailed');
   assert.equal(planningDocumentHref('Development_Docs/Projects/../other.md',location),null);
+});
+
+test('a planning follow-up fits the model envelope and retains its highest-priority sources',async t=>{
+  const part=openPartition(':memory:');
+  t.after(()=>part.sqlite.close());
+  applyMigrations(part.sqlite);
+  const scope=bindIntelligenceScope({owner:'synthetic-owner',applicationId:'voyagewright',repository:'Kgray44/treasurehuntSoT',namespace:'live'});
+  const document={path:'Development_Docs/Projects/Watchglass/Phase_2_Plan.md',revision:'a'.repeat(40),commit:'b'.repeat(40),
+    title:'Watchglass Phase 2',heading:'Milestones',excerpt:'Recorded prerequisites for later readiness. '.repeat(54),start:2,end:30};
+  const task={id:'task_'+crypto.randomUUID(),version:1,title:'Review the Watchglass milestone',state:'blocked'};
+  const projects=Array.from({length:40},(_,i)=>({id:String(i),version:1,state:'active',
+    name:'Review current status and prerequisites for rollout. '.repeat(29).slice(0,1280)}));
+  const overview={counts:{completed:2,merged:1},active:6,blocked:4,coverage:{status:'observed'},workers:[],events:[],
+    interval:{start:'2026-12-10T00:00:00Z',end:'2026-12-11T00:00:00Z'}};
+  const packets={'planning-docs':[document],'task-search':[task],projects:{projects},overview,attention:{items:[]}};
+  const reads={read:kind=>packets[kind]};
+  const subject={question:"What's next?",history:[{question:'Give me all the details on Watchglass Phase 2',reply:'More planning details.'}]};
+  const registry=createCapabilityRegistry();
+  registerCommandIntelligence({register(definition){
+    if(definition.id!=='INT-08') return;
+    registry.register({...definition,prepare:({fitsTextInput})=>prepareCommand({kind:'ask',subject,reads,fitsTextInput})});
+  }});
+  const full=await prepareCommand({kind:'ask',subject,reads});
+  const definition=registry.get('INT-08');
+  const measured=utf8Size(JSON.stringify([redactPayload(full.input),full.sources.map(ref=>ref.id),definition.prompt,definition.outputSchema]))+1024;
+  const model=selectModel(DEFAULT_SETTINGS,definition);
+  assert.equal(model.inputTokens,40_000);
+  assert.equal(selectModel(DEFAULT_SETTINGS,{tier:'analytical'}).inputTokens,DEFAULT_MODELS.analytical.inputTokens);
+  assert.ok(measured>model.inputTokens,'the record-only cap can exceed even the larger request allowance');
+  await createIntelligenceStore(part.DB,scope).update({...DEFAULT_SETTINGS,enabled:true,consent:true,
+    enabledGroups:{command:true},enabledCapabilities:{'INT-08':true}},0,registry);
+  const provider=createMockProvider(({input})=>{
+    assert.equal(input.evidenceTruncated,true);
+    assert.deepEqual(input.evidence.slice(0,4).map(({type})=>type),['planning-document','task','overview','overview']);
+    assert.equal(input.evidence[2].record.blocked,4);
+    assert.ok(input.evidence.length<full.input.evidence.length);
+    return {output:{data:{title:'Next Watchglass gate',answer:'Review the milestone prerequisite first.',
+      keyPoints:[],sections:[{heading:'Prerequisite',body:'Review the recorded gate.',points:[]}],metricIds:[],nextStep:'',limitation:''},
+      refs:input.evidence.slice(0,2).map(record=>record.id)}};
+  });
+  const result=await createIntelligenceService({registry}).analyze({db:part.DB,scope,capability:'INT-08',provider,subject});
+  assert.equal(result.state,'READY',JSON.stringify(result));
+  assert.deepEqual(result.sources.map(source=>source.canonicalId),[document.path,task.id]);
 });
 
 test('shared service rejects missing and foreign refs and marks amended Project evidence stale', async t=>{

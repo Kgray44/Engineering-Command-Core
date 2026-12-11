@@ -38,7 +38,10 @@ export function createIntelligenceService({ registry, clock = Date.now, priceCar
   const healthAttempts = new Map();
   async function prepare({ definition, db, scope, subject, signal, policy, model, readContext, adapters, synthetic, requestedAt }) {
     try {
-      const snapshot = await definition.prepare({ db, scope, subject, signal, policy, readContext, adapters, requestedAt, privacy: {
+      // The preparation and admission checks use the same UTF-8 envelope measurement.
+      const textSize = (input, refs) => utf8Size(JSON.stringify([input, refs, definition.prompt, definition.outputSchema])) + 1024;
+      const fitsTextInput = (input, refs) => textSize(redactPayload(input), refs) <= model.inputTokens;
+      const snapshot = await definition.prepare({ db, scope, subject, signal, policy, readContext, adapters, requestedAt, fitsTextInput, privacy: {
         visual: policy.visual, restricted: policy.restricted, synthetic,
       } });
       if (!snapshot || !Array.isArray(snapshot.sources) || snapshot.sources.length > 40 ||
@@ -57,8 +60,7 @@ export function createIntelligenceService({ registry, clock = Date.now, priceCar
         coverage: typeof snapshot.coverage === 'string' ? redactText(snapshot.coverage).slice(0, 500) : 'Selected evidence',
       };
       // For bounded short-context text, count UTF-8 bytes plus framing, and reserve conservatively for low-detail images.
-      const estimatedInput = utf8Size(JSON.stringify([prepared.input, prepared.sources.map(ref => ref.id),
-        definition.prompt, definition.outputSchema])) + 1024 + images.length * 4096;
+      const estimatedInput = textSize(prepared.input, prepared.sources.map(ref => ref.id)) + images.length * 4096;
       if (estimatedInput > model.inputTokens) return state('NOT_ELIGIBLE');
       const fingerprint = await digest([scope, definition.id, definition.promptVersion, definition.schemaVersion, model,
         priceCard.version, priceCard.rates[model.id], policy.revision, aliases(prepared.sources), prepared.input,
