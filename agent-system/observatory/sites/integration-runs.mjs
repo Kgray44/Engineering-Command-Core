@@ -1,4 +1,5 @@
 import { settleSamePullAdvance } from './same-pull-ledger.mjs';
+import { resolveReviewedTaskRepair } from './same-pull-verifier.mjs';
 import { deliveryPolicy, nextDeliveryAction } from './delivery-policy.mjs';
 import { isRevision, REPO } from './github.mjs';
 import { operationId } from './proposal-controls.mjs';
@@ -220,6 +221,20 @@ const retainedLane = `EXISTS (SELECT 1 FROM integration_runs prior
     AND json_extract(prior.record,'$.repository')=json_extract(p.record,'$.repository')
     AND json_extract(prior.record,'$.published_branch')='aads/repair-pr/' || prior.id)`;
 
+async function observedRepairReview({query,scope,run,row,grant}) {
+  const recorded=run.reviewed_source, advance=run.same_pull_advance;
+  if(!grant || grant.task_id!==run.task?.id || run.task.authorization!=='scoped_independent_verifier' ||
+      advance?.status!=='observed' || advance.pr_number!==run.pr_number || advance.candidate!==run.head_sha ||
+      !isRevision(advance.base) || (run.evidence?.base_sha && run.evidence.base_sha!==advance.base) ||
+      run.published_branch!=='aads/repair-pr/'+run.id ||
+      recorded?.id!==run.task.id || recorded.task_version!==row?.version) return null;
+  const proof=await resolveReviewedTaskRepair({query,scope,row,run:{...run,head_sha:advance.prior},specVersion:grant.spec_version});
+  return proof && proof.review_id===recorded.review_id && proof.id===recorded.repair_id &&
+    proof.attempt_id===recorded.attempt_id && proof.candidate_sha===run.head_sha &&
+    proof.retained_branch===recorded.branch && proof.tree_sha===recorded.tree_sha && proof.tree_sha===advance.tree
+    ? {revision:proof.candidate_sha,tree:proof.tree_sha} : null;
+}
+
 async function tickDelivery(context) {
   const {db,owner,namespace,repository,access,body,now,clock}=context;
   const requested=body.task_ids;
@@ -236,7 +251,10 @@ async function tickDelivery(context) {
   const grant=activeVerifierGrant(access,repository,now);
   const {results}=await query(`SELECT p.version,p.record,p.engine,i.record AS integration
     FROM proposals p LEFT JOIN integration_runs i ON i.owner_id=p.owner_id AND i.namespace=p.namespace AND i.task_id=p.task_id
-      AND i.task_attempt_id=json_extract(p.engine,'$.attempts[#-1].id')
+      AND (i.task_attempt_id=json_extract(p.engine,'$.attempts[#-1].id') OR
+        (json_extract(i.record,'$.same_pull_advance.status')='observed'
+          AND json_extract(i.record,'$.published_branch')='aads/repair-pr/' || i.id
+          AND json_extract(i.record,'$.reviewed_source.attempt_id')=json_extract(p.engine,'$.attempts[#-1].id')))
     WHERE p.owner_id=? AND p.namespace=? AND json_extract(p.record,'$.repository')=?
       AND ((json_extract(p.record,'$.owner_acceptance')='accepted' AND json_extract(p.engine,'$.state')='completed'
         AND json_extract(p.engine,'$.accepted_at')>=?) OR
@@ -252,9 +270,11 @@ async function tickDelivery(context) {
   for (const row of results) {
     const task=eligibleDeliveryCandidate(row,repository,grant);
     if (!task) continue;
-    const reviewed=await deliveryReview(query,args,row,task);
-    if (!reviewed) continue;
     const run=row.integration?JSON.parse(row.integration):null;
+    const review=(current,activeGrant)=>run?.same_pull_advance?.status==='observed' ?
+      observedRepairReview({query,scope:args,run,row:current,grant:activeGrant}) : deliveryReview(query,args,current,task);
+    const reviewed=await review(row,grant);
+    if (!reviewed) continue;
     let action=run?nextDeliveryAction({run,settings,capabilities,review:reviewed}):
       settings.auto_pr&&capabilities.pr?{op:'start',task_id:task.id,head_sha:task.head_sha}:null;
     if (run && !action && settings.auto_ci && access.ci_enabled && run.evidence?.reason==='ci_infrastructure' &&
@@ -274,7 +294,7 @@ async function tickDelivery(context) {
       if(active.status!==200 || active.body.version!==policy.body.version) return false;
       const latest=await query('SELECT version,record,engine FROM proposals WHERE owner_id=? AND namespace=? AND task_id=?',
         owner,namespace,task.id).first();
-      return latest?.version===row.version&&await deliveryReview(query,args,latest,task).then(proof=>proof?.tree===reviewed.tree)&&
+      return latest?.version===row.version&&await review(latest,activeVerifierGrant(access,repository,clock())).then(proof=>proof?.tree===reviewed.tree)&&
         (task.authorization!=='scoped_independent_verifier'||Boolean(activeVerifierGrant(access,repository,clock())));
     };
     if (!await guard()) continue;
@@ -481,6 +501,9 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
     if (automation && !await automation.guard()) return false;
     if (!current.task) return true;
     const latest=await candidateRow(current.task.id);
+    if(current.same_pull_advance?.status==='observed') return !!(automation &&
+      await observedRepairReview({query,scope:[owner,namespace,repository],row:latest,run:current,
+        grant:activeVerifierGrant(access,repository,clock())}));
     if (current.task.authorization!=='scoped_independent_verifier')
       return acceptedCandidate(latest,repository)?.attempt_id===current.task.attempt_id;
     if (!automation && !deliveryWorker) return false;
@@ -849,7 +872,8 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
       if (source.pr_number) {
         next.pr_number = source.pr_number;
         next.published_branch = branch;
-        applyEvidence(next, await github.inspect(next));
+        applyEvidence(next, await github.inspect(current.same_pull_advance?.status==='observed' ?
+        {...next,expected_base:current.same_pull_advance.base} : next));
         if (next.evidence.tree_sha !== source.tree_sha) return errors(409, 'The opened pull request does not match the reviewed candidate');
         return await update(next, current.version, action.operation_id, 'publication_observed') ? success({ access, run: next }) : conflict();
       }
@@ -961,7 +985,8 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
         return errors(409, 'CI rerun submission is still in progress');
       }
       if (action.op === 'retry') next.stopped = false;
-      applyEvidence(next, await github.inspect(next));
+      applyEvidence(next, await github.inspect(current.same_pull_advance?.status==='observed' ?
+        {...next,expected_base:current.same_pull_advance.base} : next));
       if (ciPolicy?.status === 'armed' && (['merged','merge_ready'].includes(next.state) ||
           stopAutomation.has(next.evidence.reason))) setCIPolicy('disarmed',next.evidence.reason ?? next.state);
       if (reconcileCI() && next.state !== 'merged' && !stopAutomation.has(next.evidence.reason)) next.state = 'repairing';

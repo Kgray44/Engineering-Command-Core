@@ -1061,3 +1061,67 @@ test('a retained same-PR lane cannot enroll a second run for a continued Task', 
   const other = acceptedRow(db);
   assert.equal((await call({op:'start',operation_id:uuid(),task_id:other.id})).status,201);
 });
+
+test('delivery polling keeps the original PR and requires the fresh exact repair receipt', async t => {
+  const repaired=sha('e'), tree=sha('f'), landed=sha('c'), now=Date.now();
+  let submissions=0, observedMerge=false;
+  const {call,db}=setup(t,{
+    inspect:async run=>{
+      assert.equal(run.pr_number,5); assert.equal(run.head_sha,repaired);
+      return observedMerge?{state:'merged',merged_sha:landed}:{state:'merge_ready',base_sha:base,tree_sha:tree,
+        strict_base:true,checks:[{context:'native-required',app:8}]};
+    },
+    requestMerge:async (number,revision,method,queue,expected,guard)=>{
+      assert.deepEqual([number,revision,method,queue,expected],[5,repaired,'squash',undefined,base]);
+      assert.equal(await guard(),true);
+      submissions++; observedMerge=true;
+      return {status:'submitted'};
+    },
+    inspectLanded:async (sha,reviewedTree,checks)=>{
+      assert.deepEqual([sha,reviewedTree,checks],[landed,tree,[{context:'native-required',app:8}]]);
+      return {state:'passed'};
+    },
+  });
+  for(const migration of ['0022_verifier','0023_delivery_policy','0024_verifier_operations'])
+    db.exec(readFileSync(new URL('./drizzle/'+migration+'.sql',import.meta.url),'utf8'));
+  const {id,attempt}=acceptedRow(db);
+  const original=(await call({op:'start',operation_id:uuid(),task_id:id})).body.run;
+  const repairId=uuid(), nextId='attempt_'+repairId, sessionId=uuid(), reviewId=uuid();
+  const finished_at=new Date(now-100_000).toISOString();
+  const state={state:'verifying',attempts:[
+    {...attempt,state:'checkpointed',session_id:sessionId},
+    {...attempt,id:nextId,state:'verifying',executor:'codex',session_id:sessionId,revision:head,candidate_revision:repaired,finished_at}
+  ],event:{operation_id:uuid()}};
+  const record={id,repository:repo.full_name,owner_acceptance:'not_reviewed'};
+  db.prepare('UPDATE proposals SET record=?,engine=?,version=2 WHERE task_id=?').run(JSON.stringify(record),JSON.stringify(state),id);
+  const delivered={...original,version:2,head_sha:repaired,pr_number:5,state:'checking',
+    task:{...original.task,authorization:'scoped_independent_verifier',delivery_task_version:1,tree_sha:sha('9')},
+    policy:{...original.policy,approval:'verified_delivery_defaults'},published_branch:'aads/repair-pr/'+original.id,
+    same_pull_advance:{status:'observed',prior:head,candidate:repaired,tree,base,pr_number:5},
+    reviewed_source:{id,head_sha:repaired,parent_sha:head,tree_sha:tree,attempt_id:nextId,task_version:2,
+      repair_id:repairId,review_id:reviewId,branch:attempt.branch}};
+  db.prepare('UPDATE integration_runs SET record=?,head_sha=?,pr_number=?,state=?,version=?,updated_at=?,event=? WHERE id=?')
+    .run(JSON.stringify(delivered),repaired,5,'checking',2,finished_at,JSON.stringify({operation_id:uuid()}),original.id);
+  const access={automatic_delivery_enabled:true,automatic_delivery_tasks:[id],publish_enabled:true,merge_enabled:true,
+    automatic_delivery_since:new Date(now-300_000).toISOString(),
+    automatic_delivery_verifier_grant:{task_id:id,repository:repo.full_name,spec_version:1,expires_at:now+240_000}};
+  const tick=(offset)=>call({op:'delivery_tick',operation_id:uuid()},owner,'live',true,{access,worker:true,deliveryWorker:true,now:now+offset});
+  const snapshot={base_revision:head,spec_version:1,revision:repaired,implementation_session:sessionId};
+  const report={outcome:'passed',session_id:uuid(),tree};
+  const put=(review)=>db.prepare('INSERT INTO verifier_reviews (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,state,snapshot,report,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
+    .run(owner,'live',repo.full_name,review,id,2,nextId,repaired,'passed',JSON.stringify(snapshot),JSON.stringify(report),now);
+  assert.equal((await tick(0)).body.step,null);
+  put(uuid());
+  assert.equal((await tick(0)).body.step,null);
+  db.prepare('DELETE FROM verifier_reviews WHERE task_id=?').run(id);
+  put(reviewId);
+  assert.equal((await tick(0)).body.step,'refresh');
+  assert.equal((await tick(31_000)).body.step,'merge');
+  const result=(await tick(62_000)).body;
+  assert.equal(result.step,'verify_landed');
+  assert.equal(result.run.id,original.id);
+  assert.equal(result.run.pr_number,5);
+  assert.equal(result.run.landed_ci.state,'passed');
+  assert.equal(submissions,1);
+  assert.equal(db.prepare('SELECT count(*) AS count FROM integration_runs WHERE task_id=?').get(id).count,1);
+});
