@@ -312,3 +312,39 @@ test('known failure still reports Git stage even if cleanup is busy', async t=>{
     {message:'Verifier custody Git validation failed: fetch',custodyStage:'fetch'});
   assert.equal(removals,2);
 });
+
+test('native repair custody retains original Task tree while delivery keeps the immediate parent anchor', async t=>{
+  const f=await fixture(t);
+  const voyage='Kgray44/treasurehuntSoT';
+  git(f.workspace,'remote','set-url','origin','https://github.com/'+voyage+'.git');
+  await writeFile(join(f.workspace,'src/item.txt'),'repaired candidate');
+  git(f.workspace,'commit','-am','repair native CI');
+  const revision=git(f.workspace,'rev-parse','HEAD'), tree=git(f.workspace,'rev-parse','HEAD^{tree}');
+  const claim={...f.claim,repository:voyage,revision,base_revision:f.revision,task_base_revision:f.base,
+    ci_source_repair:{base_sha:f.base,revision:f.revision}};
+  const options={...f.options,application:'voyagewright',repository:voyage,claim};
+  const proof=await prepareVerifierCustody(options);
+  assert.equal(git(proof.cwd,'cat-file','-t',f.base+'^{tree}'),'tree');
+  assert.equal(git(proof.cwd,'show',f.base+':src/item.txt'),'base');
+  assert.equal(git(proof.cwd,'merge-base','--is-ancestor',f.base,f.revision),'');
+  assert.equal((await readFile(join(proof.cwd,'.git','shallow'),'utf8')).trim(),f.base);
+  assert.equal((await prepareVerifierCustody(options)).cwd,proof.cwd);
+  const deliveryClaim={repository:voyage,task_id:task,attempt_id:attempt,revision,base_revision:f.revision,tree};
+  assert.deepEqual(await readVerifierDeliveryObjects({...options,claim:deliveryClaim}),
+    {objectDir:join(proof.cwd,'.git','objects'),shallowBase:f.revision});
+  await assert.rejects(prepareVerifierCustody({...options,claim:{...claim,task_base_revision:f.revision}}),/seal|history/i);
+  await writeFile(join(proof.cwd,'.git','shallow'),f.revision);
+  await assert.rejects(readVerifierDeliveryObjects({...options,claim:deliveryClaim}),/independent exact Git objects/i);
+});
+
+test('native repair rejects missing original objects and off-lineage failed Git heads', async t=>{
+  const f=await fixture(t);
+  await writeFile(join(f.workspace,'src/item.txt'),'repaired');
+  git(f.workspace,'commit','-am','repair');
+  const revision=git(f.workspace,'rev-parse','HEAD');
+  const claim={...f.claim,revision,base_revision:f.revision,task_base_revision:f.base,
+    ci_source_repair:{base_sha:f.base,revision:f.revision}};
+  await assert.rejects(prepareVerifierCustody({...f.options,claim:{...claim,task_base_revision:'e'.repeat(40)}}),/ancestry|Git/i);
+  // The source has the new candidate, but that candidate cannot attest its own prior CI failure.
+  await assert.rejects(prepareVerifierCustody({...f.options,claim:{...claim,ci_source_repair:{base_sha:f.base,revision}}}),/ancestry|Git/i);
+});
