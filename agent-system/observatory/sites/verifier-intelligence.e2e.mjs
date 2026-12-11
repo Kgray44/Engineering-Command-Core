@@ -54,7 +54,7 @@ function mockResult(request) {
   const siblings=request.input.facts.findings;
   return {output:{refs:request.sources,data:{
     observations:[{text:request.input.comparison?'This earlier run passed the matching filter criterion.':
-      'The independent report recorded a filter layout failure.',refs:[request.sources[0]]}],
+      'The independent report recorded a filter layout failure.',refs:[request.input.comparison?.ref??request.sources[0]]}],
     hypotheses:[],disagreements:[],recommendations:[],unavailable:[],
     groups:[{label:'Filter toolbar',kind:'related-behavior',findingIds:siblings.map(item=>item.id),
       refs:siblings.map(item=>item.ref),rationale:'Both observations concern the filter toolbar.',
@@ -123,6 +123,9 @@ test('the integrated Verifier shows authoritative evidence, private visual revie
   if (providerMode) {
     await compare.getByRole('button',{name:'Explain differences'}).click();
     await compare.getByText('This earlier run passed the matching filter criterion.').waitFor();
+    await compare.getByText('Source · verification-comparison-', {exact:false}).waitFor();
+    await compare.getByText('Analysis source references').click();
+    await compare.getByText(beforeId+'/',{exact:false}).waitFor();
   }
   await capture('03-attempt-comparison');
 

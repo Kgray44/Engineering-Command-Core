@@ -72,8 +72,8 @@ function AttachmentForm({data,headers,onChange}) {
           capturedAt:new Date(millis).toISOString(),synthetic:fields.get('synthetic')==='on',
           acceptedBaseline:fields.get('baseline')==='on',designReference:fields.get('reference')==='on'}},headers);
       form.reset();
-      setStatus('Screenshot attached to this verification run.');
-      onChange();
+      form.closest('details').open=false;
+      onChange('Screenshot attached to this verification run.');
     } catch (error) { setStatus(error.message); }
     finally {setWorking(false);}
   }
@@ -167,7 +167,7 @@ export function VerifierVisualReview({data,related,compareTo,onCompare,headers,r
     </> : <p className="vi-muted">{data.citedArtifacts.length?'The report cites screenshot artifacts. Attach a private copy with capture metadata to review it here.':
       'No screenshot artifact was cited by the independent Verifier for this run.'}</p>}
     {message && <p role="status">{message}</p>}
-    <AttachmentForm data={data} headers={headers} onChange={refresh}/>
+    <AttachmentForm data={data} headers={headers} onChange={status=>{setMessage(status);refresh();}}/>
     {eligible && <VerifierAdvisory key={JSON.stringify(subject)} capability="INT-10" subject={subject}
       action="Review visual evidence" headers={headers} enabled={consent} requiresMock={candidate.metadata.synthetic}
       beforeAction={<label className="vi-check vi-transmit"><input type="checkbox" checked={consent}
