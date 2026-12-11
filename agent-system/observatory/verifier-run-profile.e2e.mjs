@@ -109,18 +109,19 @@ test('Verification run profile is durable, incremental, and usable on a small sc
   const profile = page.getByRole('article', {name:'Verification run'});
   await profile.getByRole('heading', {name:'Keyboard focus restoration'}).waitFor();
   await profile.getByText('Restore focus to the opening control', {exact:true}).waitFor();
-  assert.equal(await profile.locator('.vr-objectives li').getByText('Running', {exact:true}).count(), 1);
+  assert.equal(await profile.getByRole('region',{name:'Verification checklist'}).locator('li').getByText('Checking now', {exact:true}).count(), 1);
   const duration = profile.locator('.vr-metric').filter({hasText:'Execution time'}).locator('dd');
   const initialDuration = await duration.textContent();
   await page.waitForFunction(initial => document.querySelector('.vr-metric dd')?.textContent !== initial, initialDuration);
   await page.reload();
   await profile.getByRole('heading', {name:'Keyboard focus restoration'}).waitFor();
-  assert.equal(await profile.locator('.vr-objectives li').getByText('Running', {exact:true}).count(), 1);
+  assert.equal(await profile.getByRole('region',{name:'Verification checklist'}).locator('li').getByText('Checking now', {exact:true}).count(), 1);
 
   finalized = true;
   await profile.locator('.vr-header').getByText('Repair required', {exact:true}).waitFor({timeout:10_000});
   assert.ok(urls.some(url => url.searchParams.get('after') === '6'));
   assert.equal(await duration.textContent(), '6s');
+  await profile.getByRole('region',{name:'Verification checklist'}).getByText('Focus moved to the page header.', {exact:false}).waitFor();
   await profile.getByText('Blocking finding', {exact:true}).waitFor();
   await profile.getByText('Verification queued', {exact:true}).waitFor();
   await profile.getByText('Verification finalized', {exact:true}).waitFor();
@@ -129,9 +130,10 @@ test('Verification run profile is durable, incremental, and usable on a small sc
   assert.equal(await profile.getByRole('link', {name:'View independent resolution'}).getAttribute('href'),
     '#verifier/run/' + fixtures.diagnostic);
   const sections = profile.getByRole('navigation', {name:'Verification run sections'});
-  await sections.getByRole('button', {name:'Overview', exact:true}).click();
+  await sections.getByRole('button', {name:'Objectives', exact:true}).click();
   await profile.getByText('Restore focus to the opening control', {exact:true}).click();
   await profile.locator('.vr-objective-body').getByText('Focus moved to the page header.').waitFor();
+  await sections.getByRole('button', {name:'Overview', exact:true}).click();
   assert.equal(await profile.getByRole('link', {name:'Inspect implementation attempt'})
     .getAttribute('href'), '#tasks/' + fixtures.task + '?attempt=' + fixtures.attempt);
 
