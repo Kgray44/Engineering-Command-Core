@@ -64,12 +64,19 @@ const sourceItems=(kind,data,subject)=> {
     ...data.pullRequests.map(entry=>item('pull',entry.id,data.observedAt??'snapshot',entry)),
     ...(data.main?[item('commit',data.main,data.main,{sha:data.main})]:[]),
   ];
-  if (kind==='overview'||kind==='briefing') return [
-    item('overview','overview',data.interval.start+'/'+data.interval.end,{counts:data.counts,
-      active:data.active,blocked:data.blocked,workers:data.workers.slice(0,6),
-      freshWorkers:data.workers.filter(worker=>worker.fresh).length,coverage:data.coverage,interval:data.interval,usage:data.usage}),
-    ...data.events.slice(0,5).map(entry=>item('event',entry.id,entry.at,entry)),
-  ];
+  if (kind==='overview'||kind==='briefing') {
+    const chat=Boolean(subject.question);
+    const wantsWorkers=!chat||/\b(workers?|heartbeats?)\b/i.test(subject.question);
+    const wantsUsage=!chat||/\b(tokens?|usage|spend|cost)\b/i.test(subject.question);
+    const workers=chat?data.workers.map(({id,state,fresh})=>({id,state,fresh})).sort((a,b)=>a.id.localeCompare(b.id)):data.workers;
+    const coverage=chat?{...data.coverage,githubAt:undefined}:data.coverage;
+    return [
+      item('overview','overview',data.interval.start+'/'+data.interval.end,{counts:data.counts,active:data.active,blocked:data.blocked,
+        ...(wantsWorkers?{workers:workers.slice(0,6),freshWorkers:workers.filter(worker=>worker.fresh).length}:{}),
+        coverage,interval:data.interval,...(wantsUsage?{usage:data.usage}:{})}),
+      ...data.events.slice(0,5).map(entry=>item('event',entry.id,entry.at,entry)),
+    ];
+  }
   return [];
 };
 function withoutLinks(key,value) {
@@ -127,7 +134,10 @@ export function registerCommandIntelligence(registry,{readOptions=()=>({})}={}) 
         }
         const options={...context.readContext,...readOptions(context)};
         options.token=options.readToken;
-        return prepareCommand({kind,subject,reads:commandReads({db,scope, ...options,
+
+        return prepareCommand({kind,subject,reads:commandReads({db,scope,...options,
+          // Read the same interval twice, while still fetching fresh records for revalidation.
+          ...(chat?{now:context.requestedAt}:{}),
           changes:options.fetcher?createChangeReader({db,scope,signal,...options}):null})});
       },
     });

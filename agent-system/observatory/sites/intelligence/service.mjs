@@ -36,9 +36,9 @@ function estimateAccounting(result, rates, ceiling, synthetic) {
 export function createIntelligenceService({ registry, clock = Date.now, priceCard = PRICE_CARD }) {
   const pending = new Map();
   const healthAttempts = new Map();
-  async function prepare({ definition, db, scope, subject, signal, policy, model, readContext, adapters, synthetic }) {
+  async function prepare({ definition, db, scope, subject, signal, policy, model, readContext, adapters, synthetic, requestedAt }) {
     try {
-      const snapshot = await definition.prepare({ db, scope, subject, signal, policy, readContext, adapters, privacy: {
+      const snapshot = await definition.prepare({ db, scope, subject, signal, policy, readContext, adapters, requestedAt, privacy: {
         visual: policy.visual, restricted: policy.restricted, synthetic,
       } });
       if (!snapshot || !Array.isArray(snapshot.sources) || snapshot.sources.length > 40 ||
@@ -79,7 +79,8 @@ export function createIntelligenceService({ registry, clock = Date.now, priceCar
     if (!enabledData(policy, definition)) return state('DATA_RESTRICTED');
     const model = selectModel(policy, definition, escalation);
     if (!model) return state('NOT_ELIGIBLE');
-    const context = { definition, db, scope, subject, signal, policy, model, readContext, adapters, synthetic: provider?.synthetic === true };
+    const context = { definition, db, scope, subject, signal, policy, model, readContext, adapters,
+      requestedAt: clock(), synthetic: provider?.synthetic === true };
     const snapshot = await prepare(context);
     if (snapshot.state) return snapshot;
     const { prepared, fingerprint, estimatedInput } = snapshot;

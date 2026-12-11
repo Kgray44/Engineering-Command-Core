@@ -176,6 +176,38 @@ test('source fingerprints revalidate state while ignoring clocks for the same ex
 });
 
 
+test('Ask ignores refreshed heartbeats but rejects changed worker state', async t=>{
+  const part=openPartition(':memory:');
+  t.after(()=>part.sqlite.close());
+  applyMigrations(part.sqlite);
+  part.sqlite.prepare('INSERT INTO application_partition VALUES (1,?,?,?)').run('aetherwake','synthetic/observatory','engineering');
+  const now=Date.now();
+  part.sqlite.prepare('INSERT INTO task_worker_liveness (owner_id,namespace,worker_id,seen_at,state) VALUES (?,?,?,?,?)')
+    .run('synthetic-staging-owner','live','fixture-worker',now-500,'idle');
+  let changed=false;
+  const provider=createMockProvider(({input,sources})=>{
+    const metric=input.metrics.find(value=>value.label==='Workers with a recent heartbeat');
+    assert.equal(metric.value,1);
+    part.sqlite.prepare('UPDATE task_worker_liveness SET seen_at=?,state=? WHERE worker_id=?')
+      .run(now+(changed?100:50),changed?'running':'idle','fixture-worker');
+    return {output:{data:{title:'Worker heartbeat',answer:'One worker reported a recent heartbeat.',
+      keyPoints:[],metricIds:[metric.id],nextStep:'',limitation:''},refs:[sources[0]]}};
+  });
+  const stage=await startStage(part,{intelligenceProvider:provider});
+  t.after(()=>stage.close());
+  const path='/api/intelligence';
+  const policy=await stage.run(path,{op:'update_settings',revision:0,settings:{...DEFAULT_SETTINGS,
+    enabled:true,consent:true,enabledGroups:{command:true},enabledCapabilities:{'INT-08':true}}});
+  assert.equal(policy.status,200);
+  const ask=question=>stage.run(path,{op:'analyze',capability:'INT-08',subject:{question},operationId:crypto.randomUUID()});
+  const refreshed=(await ask('Which workers have a recent heartbeat?')).body;
+  assert.equal(refreshed.state,'READY');
+  assert.equal(refreshed.presentation.metrics[0].value,1);
+  changed=true;
+  const updated=(await ask('Which workers currently have a recent heartbeat?')).body;
+  assert.equal(updated.state,'STALE');
+});
+
 test('shared service rejects missing and foreign refs and marks amended Project evidence stale', async t=>{
   const part=openPartition(':memory:');
   t.after(()=>part.sqlite.close());
