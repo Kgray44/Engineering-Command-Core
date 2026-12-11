@@ -1065,7 +1065,7 @@ test('a retained same-PR lane cannot enroll a second run for a continued Task', 
 
 test('delivery polling keeps the original PR and requires the fresh exact repair receipt', async t => {
   const repaired=sha('e'), tree=sha('f'), landed=sha('c'), now=Date.now();
-  let submissions=0, observedMerge=false, proofFrozen=false, repairPublished=false, allowed=true;
+  let submissions=0, landedReads=0, observedMerge=false, proofFrozen=false, repairPublished=false, allowed=true;
   const {call,db}=setup(t,{
     publicationSource:async()=>proofFrozen?{available:true,branch_exists:true,tree_sha:tree}:{transfer_required:true},
     repairDiffAllowed:async (prior,next,paths)=>allowed&&prior===head&&next===repaired&&paths[0]==='src/fixture.mjs',
@@ -1073,7 +1073,7 @@ test('delivery polling keeps the original PR and requires the fresh exact repair
       head_sha:repairPublished?repaired:head,tree_sha:tree,proof_branch:request.proof_branch,proof_head:repaired,proof_tree:tree}),
     inspect:async run=>{
       assert.equal(run.pr_number,5); assert.equal(run.head_sha,repaired);
-      return observedMerge?{state:'merged',merged_sha:landed}:{state:'merge_ready',base_sha:base,tree_sha:tree,
+      return observedMerge?{state:'merged',merged_sha:landed,base_sha:landed,tree_sha:tree,observed_head:repaired,pr_number:5}:{state:'merge_ready',base_sha:base,tree_sha:tree,
         strict_base:true,checks:[{context:'native-required',app:8}]};
     },
     requestMerge:async (number,revision,method,queue,expected,guard)=>{
@@ -1084,6 +1084,7 @@ test('delivery polling keeps the original PR and requires the fresh exact repair
     },
     inspectLanded:async (sha,reviewedTree,checks)=>{
       assert.deepEqual([sha,reviewedTree,checks],[landed,tree,[{context:'native-required',app:8}]]);
+      landedReads++;
       return {state:'passed'};
     },
   });
@@ -1146,12 +1147,31 @@ test('delivery polling keeps the original PR and requires the fresh exact repair
   repairPublished=true;
   assert.equal((await tick(62_000)).body.step,'refresh');
   assert.equal((await tick(93_000)).body.step,'refresh');
-  assert.equal((await tick(124_000)).body.step,'merge');
+  const mergeResult=(await tick(124_000)).body;
+  assert.equal(mergeResult.step,'merge');
+  assert.equal(mergeResult.run.state,'merged');
+  const snapshotRun=(value)=>db.prepare('UPDATE integration_runs SET record=?,version=version+1,event=? WHERE id=?')
+    .run(JSON.stringify({...value,version:db.prepare('SELECT version FROM integration_runs WHERE id=?').get(original.id).version+1}),
+      JSON.stringify({operation_id:uuid(),kind:'fixture'}),original.id);
+  for(const override of [
+    {merge_attempt:{...mergeResult.run.merge_attempt,base_sha:landed}},
+    {merge_attempt:{...mergeResult.run.merge_attempt,head_sha:head}},
+    {merge_attempt:{...mergeResult.run.merge_attempt,checks:[]}},
+    {evidence:{...mergeResult.run.evidence,tree_sha:head}},
+    {evidence:{...mergeResult.run.evidence,pr_number:6}},
+  ]) {
+    snapshotRun({...mergeResult.run,...override});
+    assert.equal((await tick(155_000)).body.step,null);
+  }
+  assert.equal(landedReads,0);
+  // Main may also have moved beyond the confirmed landed revision.
+  snapshotRun({...mergeResult.run,evidence:{...mergeResult.run.evidence,base_sha:sha('8')}});
   const result=(await tick(155_000)).body;
   assert.equal(result.step,'verify_landed');
   assert.equal(result.run.id,original.id);
   assert.equal(result.run.pr_number,5);
   assert.equal(result.run.landed_ci.state,'passed');
+  assert.equal(landedReads,1);
   assert.equal(submissions,1);
   assert.equal(db.prepare('SELECT count(*) AS count FROM integration_runs WHERE task_id=?').get(id).count,1);
 });
