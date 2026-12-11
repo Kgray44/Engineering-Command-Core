@@ -166,14 +166,32 @@ async function sourceIdentity({sourceRoot,claim,repository,git,registryPath}) {
   return {objects,revision,partial};
 }
 
-async function planSnapshot(git,capsule,claim) {
+function repairHistory(claim) {
+  if(claim.ci_source_repair===undefined) return {};
+  const {task_base_revision:original}=claim;
+  const failed=claim.ci_source_repair?.revision;
+  if(![original,failed].every(value=>sha.test(value??'')) || failed===claim.revision)
+    throw Error('Verifier native repair ancestry is invalid');
+  return {history_base_revision:original,ci_failed_revision:failed};
+}
+
+async function verifyHistory(git,cwd,identity) {
+  await git(cwd,['merge-base','--is-ancestor',identity.base_revision,identity.revision]);
+  if(identity.history_base_revision) {
+    await git(cwd,['merge-base','--is-ancestor',identity.history_base_revision,identity.ci_failed_revision]);
+    await git(cwd,['merge-base','--is-ancestor',identity.ci_failed_revision,identity.base_revision]);
+  }
+}
+
+async function planSnapshot(git,capsule,claim,seal) {
   const identity=(await git(capsule,['show','-s','--format=%H %T',claim.revision])).split(' ');
   if(identity.length!==2||identity[0]!==claim.revision||!sha.test(identity[1])||
       (claim.tree!==undefined&&claim.tree!==null&&claim.tree!==identity[1])) throw Error('Verifier source candidate tree mismatch');
-  await git(capsule,['merge-base','--is-ancestor',claim.base_revision,claim.revision]);
-  const history=(await git(capsule,['rev-list','--max-count=9',claim.base_revision+'..'+claim.revision])).split('\n').filter(Boolean);
+  await verifyHistory(git,capsule,seal);
+  const boundary=seal.history_base_revision??claim.base_revision;
+  const history=(await git(capsule,['rev-list','--max-count=9',boundary+'..'+claim.revision])).split('\n').filter(Boolean);
   if(history.length>8||history.some(value=>!sha.test(value))) throw Error('Verifier source needs bounded exact ancestry');
-  const snapshots=[...new Set([claim.revision,...history,claim.base_revision])];
+  const snapshots=[...new Set([claim.revision,...history,boundary])];
   let checkoutBytes=0n,packBytes=0n;
   const blobs=new Set(),ids=new Set();
   for(const revision of snapshots) {
@@ -229,8 +247,11 @@ export async function readVerifierDeliveryObjects({targetRoot,application,reposi
     throw Error('Verifier delivery seal identity mismatch');
   const cwd=await safeDir(join(home,'checkout'));
   const gitDir=await safeDir(join(cwd,'.git'));
-  if(await metadata(join(gitDir,'HEAD'),1024)!==claim.revision||
-      await metadata(join(gitDir,'shallow'),4096)!==claim.base_revision||
+  const boundary=prior.history_base_revision??claim.base_revision;
+  if(!sha.test(boundary) || (prior.history_base_revision!==undefined && !sha.test(prior.ci_failed_revision??'')) ||
+      (prior.history_base_revision===undefined && prior.ci_failed_revision!==undefined) ||
+      await metadata(join(gitDir,'HEAD'),1024)!==claim.revision||
+      await metadata(join(gitDir,'shallow'),4096)!==boundary||
       !await standaloneObjects(gitDir)) throw Error('Verifier delivery requires independent exact Git objects');
   const objectDir=join(gitDir,'objects');
   for(const entry of await readdir(objectDir,{withFileTypes:true})) {
@@ -241,6 +262,8 @@ export async function readVerifierDeliveryObjects({targetRoot,application,reposi
     if(!(await readdir(bucket,{withFileTypes:true})).every(child=>child.isFile()&&!child.isSymbolicLink()))
       throw Error('Untrusted verifier delivery object entry');
   }
+  // Delivery creates its own bare scratch repo. Keep the reviewed immediate
+  // parent as its transfer boundary, not the extra history given to the reviewer.
   return {objectDir,shallowBase:claim.base_revision};
 }
 
@@ -249,15 +272,16 @@ async function checkSealed({git,home,cwd,seal}) {
   if(given===null) throw Object.assign(Error('Verifier custody requires reconciliation before another transfer'),
     {code:'custody_reconciliation_required'});
   const prior=JSON.parse(given);
-  if(!['application','repository','task_id','attempt_id','revision','base_revision'].every(key=>prior?.[key]===seal[key])||
+  if(!['application','repository','task_id','attempt_id','revision','base_revision','history_base_revision','ci_failed_revision'].every(key=>prior?.[key]===seal[key])||
       !sha.test(prior.tree??'')||(seal.tree!==null&&prior.tree!==seal.tree)) throw Error('Verifier custody seal identity mismatch');
   await safeDir(cwd);
   const gitDir=await safeDir(join(cwd,'.git'));
   if(!await standaloneObjects(gitDir)||
       await metadata(join(gitDir,'HEAD'),1024)!==seal.revision||
+      await metadata(join(gitDir,'shallow'),4096)!==(seal.history_base_revision??seal.base_revision)||
       (await git(cwd,['remote']))!=='' || (await git(cwd,['rev-parse','HEAD^{tree}']))!==prior.tree ||
       (await git(cwd,['status','--porcelain=v1','--untracked-files=normal']))!=='') throw Error('Verifier custody seal requires an independent clean detached checkout');
-  await git(cwd,['merge-base','--is-ancestor',seal.base_revision,seal.revision]);
+  await verifyHistory(git,cwd,seal);
   return {cwd,tree:prior.tree};
 }
 
@@ -282,7 +306,7 @@ export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim
   const reserve=requiredBytes=>checkStorage({targetRoot,systemDrive,requiredBytes});
   if(!await reserve(0n))return null;
   const seal={application,repository,task_id:claim.task_id,attempt_id:claim.attempt_id,revision:claim.revision,
-    base_revision:claim.base_revision,tree:claim.tree??null};
+    base_revision:claim.base_revision,...repairHistory(claim),tree:claim.tree??null};
   const appPath=await makeDir(join(targetRoot,application));
   // A full stack of long identifiers breaks valid Windows Git paths.
   const home=join(appPath,custodyKey(claim));
@@ -298,12 +322,12 @@ export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim
   try {
     await git(capsule,['init','--bare','--template=']);
     await writeFile(join(capsule,'objects','info','alternates'),identity.objects.replaceAll('\\','/')+'\n',{flag:'wx',mode:0o600});
-    await writeFile(join(capsule,'shallow'),claim.base_revision+'\n',{flag:'wx',mode:0o600});
+    await writeFile(join(capsule,'shallow'),(seal.history_base_revision??claim.base_revision)+'\n',{flag:'wx',mode:0o600});
     await git(capsule,['update-ref','refs/heads/candidate',claim.revision]);
     // The capsule has no source config or promisor remote. Lazy fetch is
     // disabled; planning reads every tracked blob in each exact snapshot
     // and refuses missing objects before any fetch/checkout can begin.
-    const plan=await planSnapshot(git,capsule,claim);
+    const plan=await planSnapshot(git,capsule,claim,seal);
     if(!enoughTime()||!await reserve(plan.required>minimumReserve?plan.required:minimumReserve))return null;
     // Large, registry-attested complete Voyage object closures may need more time to
     // move. The same absolute claim still leaves 20 minutes for independent review.
@@ -325,7 +349,7 @@ export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim
     await git(cwd,['fetch','--update-shallow','--no-tags','--no-recurse-submodules','--no-write-fetch-head',
       pathToFileURL(capsule).href,'refs/heads/candidate:refs/ecc/candidate'],{timeout:custodyBudget});
     if(!enoughTime()||!await reserve(plan.checkoutBytes+64n*miB))return null;
-    await git(cwd,['merge-base','--is-ancestor',claim.base_revision,claim.revision]);
+    await verifyHistory(git,cwd,seal);
     await git(cwd,['checkout','--detach','--no-recurse-submodules',claim.revision],{timeout:custodyBudget});
     if(!enoughTime()||!await reserve(0n))return null;
     if(identity.partial) {
