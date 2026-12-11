@@ -3,7 +3,7 @@ import { validateExecutionSettings } from '../execution-options.mjs';
 import { isRevision } from './github.mjs';
 import { operationId } from './proposal-controls.mjs';
 import { sha256 } from './task-telemetry.mjs';
-import { currentVerifierCandidate } from './verifier-candidate.mjs';
+import { currentVerifierCandidate, verifierRepairEvidence } from './verifier-candidate.mjs';
 import { isVerifierWorkerId, redactVerifierText, verifierTelemetryOperation } from './verifier-telemetry.mjs';
 
 export const verifierPath = '/api/verifier/v1';
@@ -183,6 +183,7 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
         ...(Number.isFinite(candidateReady)&&candidateReady<=now?{candidate_ready_at:candidateReady}:{}),
         instructions:task.instructions,prerequisites:task.prerequisites,addenda:engine.addenda??[],
         spec_version:attempt.spec_version??engine.spec_version??1,base_revision:attempt.revision,
+        ...verifierRepairEvidence(task,engine,attempt),
         implementation_session:attempt.session_id,revision:body.revision,branch:attempt.branch});
       if (snapshot.length>100_000) return fail(409,'Verifier specification is too large');
       await q(`INSERT INTO verifier_reviews (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,policy_id,state,snapshot,updated_at,requested_at)
