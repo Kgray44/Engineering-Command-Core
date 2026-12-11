@@ -38,6 +38,44 @@ test('VoyageWright pinned sparse provisioning retains source, defers heavy paths
   } finally { rmSync(temp,{recursive:true,force:true,maxRetries:4}); }
 });
 
+test('a timed-out pinned fetch with a retained shallow lock retries from a fresh private checkout', async t => {
+  const temp=mkdtempSync(join(tmpdir(),'ecc-fresh-fetch-'));
+  t.after(()=>rmSync(temp,{recursive:true,force:true,maxRetries:4}));
+  const origin=join(temp,'origin'),root=join(temp,'work');
+  mkdirSync(origin);mkdirSync(root);
+  const git=(cwd,...args)=>execFileSync('git',args,{cwd,encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
+  git(origin,'init','-q');git(origin,'config','user.name','Test');git(origin,'config','user.email','test@example.invalid');
+  writeFileSync(join(origin,'fixture.txt'),'test\n');git(origin,'add','.');git(origin,'commit','-qm','fixture');
+  const revision=git(origin,'rev-parse','HEAD'),repository='Kgray44/Aetherwake';
+  const task={id:'task_12345678-1234-4234-8234-123456789abc',repository};
+  const attempt={id:'attempt_42345678-1234-4234-8234-123456789abc',revision};
+  const workspaces=[];
+  let poisoned;
+  const target=await provisionTaskWorkspace({root, task, attempt, repository, cloneOrigin:pathToFileURL(origin).href,
+    author:{name:'Test',email:'test@example.invalid'},
+    gitCommand:async (binary,args,options)=>{
+      assert.equal(binary,'git');
+      if(args[0]==='fetch'){
+        const path=join(options.cwd,'.git','shallow.lock');
+        workspaces.push(options.cwd);
+        if(workspaces.length===1){
+          poisoned=options.cwd;
+          writeFileSync(path,'incomplete transaction');
+          throw Object.assign(Error('deadline'),{killed:true});
+        }
+        if(existsSync(path))throw Object.assign(Error('incomplete transaction'),{code:128,stderr:'shallow.lock: File exists'});
+        assert.notEqual(options.cwd,poisoned);
+      }
+      return {stdout:git(options.cwd,...args)};
+    }});
+  assert.equal(workspaces.length,2);
+  assert.equal(git(target,'rev-parse','HEAD'),revision);
+  assert.equal(git(target,'status','--porcelain'),'');
+  assert.equal(git(target,'remote','get-url','origin'),'https://github.com/Kgray44/Aetherwake.git');
+  assert.equal(existsSync(poisoned),false);
+});
+
+
 test('private staging supports explicit owner-admitted dispatch without permitting automation or verification bypass', async () => {
   const { checkStagingDispatch } = await import('./observatory-task-worker.mjs');
   const base = { application:'voyagewright', repository:'Kgray44/treasurehuntSoT',
