@@ -6,6 +6,7 @@ import { createIntelligenceService } from './service.mjs';
 import { createIntelligenceStore, DEFAULT_SETTINGS } from './store.mjs';
 import { createOpenAIProvider } from './provider.mjs';
 import { createCommandCore } from '../command-core.mjs';
+import { registerTaskIntelligence } from '../task-intelligence.mjs';
 
 function fixture(t) {
   const part = openPartition(':memory:');
@@ -105,7 +106,7 @@ test('provider tolerates rate limits, refusal, malformed output, network failure
     schema: { type: 'object' } };
   const provider = createOpenAIProvider({ apiKey: 'synthetic-provider-key', fetcher: async (url, options) => {
     assert.equal(url, 'https://api.openai.com/v1/responses');
-    assert.equal(options.redirect, 'error');
+    assert.equal(options.redirect, 'manual');
     assert.equal(options.headers.authorization, 'Bearer synthetic-provider-key');
     const body = JSON.parse(options.body);
     assert.equal(body.store, false);
@@ -126,6 +127,27 @@ test('provider tolerates rate limits, refusal, malformed output, network failure
       signal.addEventListener('abort', () => { clearTimeout(keepAlive); reject(signal.reason); }, { once: true });
     }) });
   assert.equal((await timed.generate(request)).state, 'TIMEOUT');
+});
+
+test('a successful Smart title result contains a usable title', () => {
+  const registry = createCapabilityRegistry();
+  registerTaskIntelligence(registry);
+  const definition = registry.get('INT-11');
+  assert.equal(definition.validateOutput({ data: { title: null }, refs: [] }), false);
+  assert.equal(definition.validateOutput({ data: { title: 'Show each build event once' }, refs: [] }), true);
+});
+
+test('provider rejects redirects without following them or retrying', async () => {
+  const seen = [];
+  const provider = createOpenAIProvider({ apiKey: 'synthetic', fetcher: async (url, options) => {
+    seen.push([url, options.redirect]);
+    return new Response('', { status: 307, headers: { location: 'https://example.invalid/' } });
+  } });
+  const model = { id: 'gpt-6-luna', effort: 'none', maxOutputTokens: 40 };
+  assert.equal((await provider.health({ model })).state, 'UNAVAILABLE');
+  assert.equal((await provider.generate({ model })).state, 'UNAVAILABLE');
+  assert.deepEqual(seen, [['https://api.openai.com/v1/models/gpt-6-luna', 'manual'],
+    ['https://api.openai.com/v1/responses', 'manual']]);
 });
 
 test('owner-only browser ingress never exposes the provider secret or accepts forged scope', async t => {
