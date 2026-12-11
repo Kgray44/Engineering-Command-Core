@@ -373,6 +373,54 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
     }
   }
 
+  // Read-only validation for the separate fast-forward PR lane; the
+  // immutable publication path below keeps its original rules.
+  async function samePullSource(input) {
+    const {integration_id,pr_number,branch,prior,candidate,tree,base,proof_branch,repair_id,lane_ruleset_id}=input??{};
+    const idPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+    if (!token || !idPattern.test(integration_id) || !idPattern.test(repair_id) || !positive(pr_number) ||
+        branch!=='aads/repair-pr/'+integration_id || proof_branch!=='aads/integration/'+repair_id ||
+        !positive(lane_ruleset_id) || ![prior,candidate,tree,base].every(isRevision) || prior===candidate) return null;
+    const uncachedRead=(url,init)=>read(url,{...init,cache:'no-store'});
+    const reader=githubReader(uncachedRead,AbortSignal.timeout(8000),token,Date.now,null,0,repository);
+    async function get(path) {
+      const result=await reader.get(path);
+      if(result.hasNext)throw Error('Incomplete same-PR observation');
+      return result.data;
+    }
+    try {
+      const path='/rulesets/'+lane_ruleset_id;
+      const [branchRules,exactProof]=await Promise.all([
+        get('/rules/branches/'+encodeURIComponent(branch)+'?per_page=100'),
+        publicationSource({head_sha:candidate,parent_sha:prior},proof_branch),
+      ]);
+      if(!exactProof.available||!exactProof.branch_exists||exactProof.tree_sha!==tree||exactProof.pr_number||
+          !Array.isArray(branchRules)||!['non_fast_forward','deletion'].every(type=>branchRules.some(rule=>
+            rule.type===type&&rule.ruleset_id===lane_ruleset_id&&rule.ruleset_source_type==='Repository'&&rule.ruleset_source===repository)))return null;
+      let rules=await get(path);
+      if(rules?.enforcement==='active'&&!Object.hasOwn(rules,'bypass_actors')&&publishToken) {
+        const policy=githubReader(uncachedRead,AbortSignal.timeout(4000),publishToken,Date.now,null,0,repository);
+        const response=await policy.get(path);if(response.hasNext)return null;
+        rules=response.data;
+      }
+      if(rules?.id!==lane_ruleset_id||rules.enforcement!=='active'||!Array.isArray(rules.bypass_actors)||rules.bypass_actors.length)return null;
+      const [pr,ref,main]=await Promise.all([get('/pulls/'+pr_number),
+        get('/git/ref/heads/'+branch.split('/').map(encodeURIComponent).join('/')),get('/git/ref/heads/main')]);
+      const actual=pr?.head?.sha;
+      if(pr?.number!==pr_number||pr.state!=='open'||pr.draft||pr.stack||
+          pr.head?.repo?.full_name!==repository||pr.base?.repo?.full_name!==repository||
+          !positive(pr.base.repo.id)||pr.head.repo.id!==pr.base.repo.id||pr.base.ref!=='main'||pr.base.sha!==base||
+          pr.head.ref!==branch||![prior,candidate].includes(actual)||
+          ref?.ref!=='refs/heads/'+branch||ref.object?.type!=='commit'||ref.object.sha!==actual||
+          main?.ref!=='refs/heads/main'||main.object?.type!=='commit'||main.object.sha!==base)return null;
+      const commit=await get('/git/commits/'+actual);
+      if(commit?.sha!==actual||!isRevision(commit.tree?.sha)||
+          (actual===candidate&&(commit.tree.sha!==tree||commit.parents?.length!==1||commit.parents[0]?.sha!==prior)))return null;
+      return {repository,pr_number,branch,head_sha:actual,base_sha:base,tree_sha:commit.tree.sha,
+        proof_branch,proof_head:candidate,proof_tree:tree};
+    } catch { return null; }
+  }
+
   async function openCandidatePull(task, branch, source, authorize) {
     if (!publishToken) return { status: 'rejected' };
     try {
@@ -492,5 +540,5 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
     }
   }
   return { inspect, inspectLanded, preview: candidate => inspect(candidate, true), requestMerge, rerunTarget,
-    mergeStatus, publicationSource, openCandidatePull, repairSource, transferAnchor };
+    mergeStatus, publicationSource, samePullSource, openCandidatePull, repairSource, transferAnchor };
 }

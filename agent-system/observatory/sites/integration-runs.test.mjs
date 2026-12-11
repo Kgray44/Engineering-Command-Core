@@ -972,3 +972,40 @@ test('candidate publication creates an exact protected ref before opening a pull
   assert.match((await github.publicationSource(task, branch)).reason, /different commit/);
   assert.equal(writes.length, 0);
 });
+
+test('same-PR readback requires the protected repair ref and independently frozen proof', async () => {
+  const id=uuid(), repair=uuid(), lane='aads/repair-pr/'+id, proof='aads/integration/'+repair;
+  const tree=sha('f'), old=sha('e'), rule=(type,ruleset_id)=>({type,ruleset_id,ruleset_source_type:'Repository',ruleset_source:repo.full_name});
+  let headRepo=repo, bypass=[], proofHead=head, branchHead=old, prHead=old;
+  const github=githubIntegration(async (input,options)=>{
+    assert.equal(options.method??'GET','GET');
+    const u=new URL(input), route=decodeURIComponent(u.pathname.split('/').slice(4).join('/'));
+    if(route==='rules/branches/'+lane)return Response.json([rule('non_fast_forward',33),rule('deletion',33)]);
+    if(route==='rules/branches/'+proof)return Response.json([rule('update',34),rule('deletion',34)]);
+    if(route==='rulesets/33')return Response.json({id:33,enforcement:'active',bypass_actors:bypass});
+    if(route==='rulesets/34')return Response.json({id:34,enforcement:'active',bypass_actors:[]});
+    if(route==='git/ref/heads/'+lane)return Response.json({ref:'refs/heads/'+lane,object:{type:'commit',sha:branchHead}});
+    if(route==='git/ref/heads/'+proof)return Response.json({ref:'refs/heads/'+proof,object:{type:'commit',sha:proofHead}});
+    if(route==='git/ref/heads/main')return Response.json({ref:'refs/heads/main',object:{type:'commit',sha:base}});
+    if(route==='git/commits/'+head)return Response.json({sha:head,tree:{sha:tree},parents:[{sha:old}]});
+    if(route==='git/commits/'+old)return Response.json({sha:old,tree:{sha:merged},parents:[{sha:base}]});
+    if(route==='pulls/5')return Response.json({number:5,state:'open',base:{repo,ref:'main',sha:base},head:{repo:headRepo,ref:lane,sha:prHead}});
+    if(route==='pulls')return Response.json([]);
+    assert.fail(route);
+  },'fixture-read-token');
+  const input={integration_id:id,pr_number:5,branch:lane,prior:old,candidate:head,tree,base,
+    proof_branch:proof,repair_id:repair,lane_ruleset_id:33};
+  assert.equal((await github.samePullSource(input)).head_sha,old);
+  branchHead=head;
+  assert.equal(await github.samePullSource(input),null);
+  prHead=head;
+  assert.equal((await github.samePullSource(input)).tree_sha,tree);
+  headRepo={...repo,id:repo.id+1};
+  assert.equal(await github.samePullSource(input),null);
+  headRepo=repo;
+  bypass=[{actor_id:2}];
+  assert.equal(await github.samePullSource(input),null);
+  bypass=[];
+  proofHead=old;
+  assert.equal(await github.samePullSource(input),null);
+});
