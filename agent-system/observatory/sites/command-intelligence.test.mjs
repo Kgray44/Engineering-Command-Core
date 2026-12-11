@@ -557,15 +557,24 @@ test('Ask restricts planner targets to the scoped reads and decides when to show
   part.sqlite.prepare('INSERT INTO application_partition VALUES (1,?,?,?)').run('aetherwake','synthetic/observatory','engineering');
   const docs={view:'planning-docs',scope:'context',project:'Unavailable project',target:'',phase:4,query:'requirements'};
   const overview={view:'overview',scope:'workspace',project:'',target:'',phase:0,query:''};
+  const wideBlockers={...overview,view:'blockers'};
   const planned=[
     {reads:[docs],cards:false,clarification:'none'},
     {reads:[overview],cards:true,clarification:'none'},
     {reads:[overview],cards:false,clarification:'none'},
     {reads:[],cards:false,clarification:'failure'},
+    {reads:[wideBlockers],cards:false,clarification:'none'},
+    {reads:[{...wideBlockers,view:'workspace-blockers'}],cards:false,clarification:'none'},
+    {reads:[wideBlockers],cards:false,clarification:'none'},
   ];
   let plannerCalls=0;
-  const provider=createMockProvider(({schemaName,input,sources})=>{
-    if(schemaName==='INT_08_plan') return {output:{data:{...planned[plannerCalls++],depth:'brief'},refs:[]}};
+  let answerInput;
+  const provider=createMockProvider(({schemaName,input,sources,model})=>{
+    if(schemaName==='INT_08_plan') {
+      assert.equal(model.maxOutputTokens,1500);
+      return {output:{data:{...planned[plannerCalls++],depth:'brief'},refs:[]}};
+    }
+    answerInput=input;
     const selected=input.metrics.slice(0,1).map(metric=>metric.id);
     return {output:{data:{title:'Current workspace',answer:input.clarification??'The workspace has no active or blocked Tasks.',
       keyPoints:[],sections:[],metricIds:selected,nextStep:'',limitation:''},refs:sources.slice(0,1)}};
@@ -599,6 +608,20 @@ test('Ask restricts planner targets to the scoped reads and decides when to show
   assert.equal(ambiguous.state,'READY');
   assert.equal(ambiguous.presentation.heading,'Which failure?');
   assert.deepEqual(ambiguous.sources,[]);
+  assert.equal((await stage.run('/api/projects',{op:'create',id:projectId,
+    fields:{name:'Fixture Cellar',objective:'Verify the project tree'}})).status,201);
+  const scoped=(await ask('Is anything holding up the work nested beneath Fixture Cellar?')).body;
+  assert.equal(scoped.state,'READY');
+  assert.equal(answerInput.blockerScope,'selected project and its subprojects');
+  assert.equal(scoped.sources[0].canonicalId,projectId);
+  const workspace=(await ask('Step back and show current constraints anywhere in the workspace.',
+    {subject:{question:'Step back and show current constraints anywhere in the workspace.',projectId}})).body;
+  assert.equal(workspace.state,'READY');
+  assert.equal(answerInput.blockerScope,'workspace, no project selected');
+  const unbound=(await ask('Can you work out what has stalled that initiative?')).body;
+  assert.equal(unbound.state,'READY');
+  assert.equal(unbound.presentation.heading,'Evidence unavailable');
+  assert.deepEqual(unbound.sources,[]);
 });
 
 test('Ask on a Project uses the governing PDF’s exact phase instead of adjacent support plans',async t=>{
