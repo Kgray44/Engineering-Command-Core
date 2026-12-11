@@ -39,13 +39,17 @@
   border-radius: 50%;
   background: radial-gradient(circle closest-side,#100c16 32%,#170f22 45%,#332041 58%,#4b275f75 65%,#3d214449 73%,transparent 91%);
 }
-.ecc-ask-aura:not(:has(canvas))::before {
+.ecc-ask-aura::before {
   content: "";
   position: absolute;
   inset: 0;
   border-radius: inherit;
-  background: conic-gradient(from 18deg,#e68cff,#4b2386,#a06dff,#663695,#e89ada,#734bd7,#e68cff);
-  mask-image: radial-gradient(circle closest-side,transparent 31%,#0005 43%,#000d 53%,#0009 61%,transparent 77%);
+  background:
+    radial-gradient(ellipse at 33% 25%,#e4a2f8ba 0,transparent 31%),
+    radial-gradient(ellipse at 63% 73%,#ac72ef9c 0,transparent 32%),
+    radial-gradient(ellipse at 69% 22%,#d77ff7c9 0,transparent 24%),
+    conic-gradient(from 18deg,#9c5bc1,#4a2e82,#a16cdd,#5c3890,#c282ce,#6f49c5,#9c5bc1);
+  mask-image: radial-gradient(circle closest-side,transparent 32%,#0003 42%,#0009 51%,#000d 57%,#0006 64%,transparent 77%);
 }
 .ecc-ask-aura-canvas,.ecc-ask-aura-viewport { position: absolute; inset: 0; }
 .ecc-ask-aura-canvas {
