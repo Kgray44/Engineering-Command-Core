@@ -111,9 +111,9 @@ const sourceItems=(kind,data,subject)=> {
     {...review,criterion:group.criterion,outcomes:group.outcomes,distinctTasks:group.distinctTasks,coverage:group.coverage})));
   if (kind==='delivery') return data.map(entry=>item('delivery',entry.task_id,entry.id+':'+entry.version,entry));
   if (kind==='task-search') return data.map(task=>item('task',task.id,task.version,task));
-  if (kind==='planning-docs') return data.map(({path,revision,title,heading,excerpt,commit,start,end})=>({
-    ...item('planning-document',path,revision,{title,heading,excerpt,path}),
-    location:{commit,start,end},
+  if (kind==='planning-docs') return data.map(({path,revision,title,heading,excerpt,commit,start,end,page,phase,authority})=>({
+    ...item('planning-document',path,revision,{title,heading,excerpt,path,...(page?{page,authority,...(phase?{phase}:{})}:{})}),
+    location:page?{commit,page}:{commit,start,end},
   }));
   if (kind==='memory') return data.map(lesson=>item('memory',lesson.id,lesson.version,lesson));
   if (kind==='run') return [item('ci-run',data.id,data.revision+':'+data.attempt,data)];
@@ -228,7 +228,7 @@ export function registerCommandIntelligence(registry,{readOptions=()=>({})}={}) 
   const planningByRequest=new WeakMap();
   for(const [id,[label,tier,kind,subjectSchema,prompt]] of Object.entries(definitions)) {
     const chat=id==='INT-08';
-    registry.register({id,label,tier,group:'command',promptVersion:chat?8:id==='INT-09'?2:1,schemaVersion:chat?4:1,subjectSchema,
+    registry.register({id,label,tier,group:'command',promptVersion:chat?9:id==='INT-09'?2:1,schemaVersion:chat?4:1,subjectSchema,
       ...(chat?{inputTokens:40_000}:{}),
       prompt:factsPrompt+' '+prompt,outputSchema:chat?chatOutput:id==='INT-17'?changelog:advice,
       acceptOutput(value,prepared,refs) {return Array.isArray(refs)&&refs.length>0&&(!chat||acceptChat(value,prepared,refs));},

@@ -106,8 +106,9 @@ export function createChangeReader({ db,scope,fetcher,token,planningMemo,signal=
       if (scope.namespace!=='live') return null;
       try {
         if (kind==='planning-docs') {
-          const documents=githubReader(fetcher,AbortSignal.any([signal,AbortSignal.timeout(5500)]),token,Date.now,null,0,repository);
-          return await readPlanningDocuments({reader:documents,scope,token,memo:planningMemo,...subject});
+          const documentSignal=AbortSignal.any([signal,AbortSignal.timeout(5500)]);
+          const documents=githubReader(fetcher,documentSignal,token,Date.now,null,0,repository);
+          return await readPlanningDocuments({reader:documents,scope,token,memo:planningMemo,signal:documentSignal,...subject});
         }
         if (kind==='commit') return await commit(subject);
         if (kind==='pull') return await pull(subject.number,subject.head,subject.base);

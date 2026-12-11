@@ -3,6 +3,7 @@ import { answerDepth } from './command-facts.mjs';
 import { needsFailureContext, selectChatReads, summarizeRecentPulls } from './ask-chat.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import PdfPrinter from 'pdfmake';
 import { briefingWindow, groupAttention, summarizeEvents, projectRecommendations, selectAskOperations } from './command-facts.mjs';
 import { registerCommandIntelligence, validateCommandRequest } from './command-intelligence.mjs';
 import { validateMergedRange } from './command-changes.mjs';
@@ -518,6 +519,78 @@ test('Ask varies depth and cites bounded, exact VoyageWright planning excerpts',
   assert.equal(answerDepth('How many tasks are blocked?'),'brief');
   assert.equal(answerDepth('Tell me more.'),'detailed');
   assert.equal(planningDocumentHref('Development_Docs/Projects/../other.md',location),null);
+});
+
+test('Ask on a Project uses the governing PDF’s exact phase instead of adjacent support plans',async t=>{
+  const part=openPartition(':memory:');
+  t.after(()=>part.sqlite.close());
+  applyMigrations(part.sqlite);
+  const repository='Kgray44/treasurehuntSoT',applicationId='voyagewright';
+  part.sqlite.prepare('INSERT INTO application_partition VALUES (1,?,?,?)').run(applicationId,repository,'engineering');
+  const printer=new PdfPrinter({Helvetica:{normal:'Helvetica'}});
+  const doc=printer.createPdfKitDocument({defaultStyle:{font:'Helvetica'},content:[
+    'Contents','Phase 4: See the governing roadmap.',
+    {text:'39. Implementation phases',pageBreak:'before'},
+    'Mutations are owned by the canonical subsystem and require recorded authorization.',
+    'Phase Name Mainline-safe outcome',
+    '3 Prior work Already integrated as a separate milestone.',
+    '4 Work stream Four Adds the dormant maintenance controls and records the acceptance gate.',
+    '5 Future work Contains the separate closure outcome.',
+  ]});
+  const pdf=await new Promise((resolve,reject)=>{
+    const parts=[];
+    doc.on('data',chunk=>parts.push(chunk));
+    doc.on('end',()=>resolve(Buffer.concat(parts)));
+    doc.on('error',reject);
+    doc.end();
+  });
+  const commit='e'.repeat(40),folder='f'.repeat(40),sha='a'.repeat(40),pilot='b'.repeat(40);
+  const prefix='Development_Docs/Projects/Project_Admiralty';
+  const file='Admiralty_Administration_Governing_Document.pdf';
+  const reads=[];
+  const fetcher=async url=>{
+    const path=new URL(url).pathname.replace('/repos/'+repository,'');
+    reads.push(path);
+    const blob=(id,content)=>Response.json({sha:id,size:content.length,encoding:'base64',content:content.toString('base64')});
+    if(path==='/git/ref/heads/main')return Response.json({ref:'refs/heads/main',object:{type:'commit',sha:commit}});
+    if(path==='/contents/Development_Docs/Projects')return Response.json([{type:'dir',name:'Project_Admiralty',path:prefix,sha:folder}]);
+    if(path.startsWith('/contents/Development_Docs/'))return Response.json([]);
+    if(path==='/git/trees/'+folder)return Response.json({sha:folder,truncated:false,tree:[
+      {type:'blob',mode:'100644',path:file,size:pdf.length,sha},
+      {type:'blob',mode:'100644',path:'Admiralty_Support_Pilot_S2_Test_Plan.md',size:100,sha:pilot},
+      {type:'blob',mode:'100644',path:'Archive/Admiralty_Governing_Document.pdf',size:100,sha:pilot},
+    ]});
+    if(path==='/git/blobs/'+sha)return blob(sha,pdf);
+    return new Response(null,{status:404});
+  };
+  const provider=createMockProvider(({input})=>{
+    const governing=input.evidence.find(({type})=>type==='planning-document');
+    assert.equal(input.responseDepth,'detailed');
+    assert.equal(governing.record.phase,'4');
+    assert.equal(governing.record.page,2);
+    assert.match(governing.record.excerpt,/Phase 4 Work stream Four Adds the dormant maintenance controls/);
+    assert.doesNotMatch(governing.record.excerpt,/Future work|Prior work|See the governing roadmap/);
+    assert.ok(input.evidence.some(item=>item.type==='project'));
+    return {output:{data:{title:'Phase 4 work stream',answer:'Phase 4 adds the maintenance work stream.',
+      sections:[{heading:'Planned scope',body:'The governing plan lists the maintenance controls.',points:[]}],
+      keyPoints:[],metricIds:[],nextStep:'',limitation:''},refs:[governing.id]}};
+  });
+  const stage=await startStage(part,{applicationId,applicationRepository:repository,githubToken:'synthetic-planning-read',
+    fetcher,intelligenceProvider:provider});
+  t.after(()=>stage.close());
+  assert.equal((await stage.run('/api/projects',{op:'create',id:projectId,fields:{name:'Project Admiralty',objective:'Synthetic phase reference'}})).status,201);
+  assert.equal((await stage.run('/api/intelligence',{op:'update_settings',revision:0,settings:{...DEFAULT_SETTINGS,
+    enabled:true,consent:true,enabledGroups:{command:true},enabledCapabilities:{'INT-08':true}}})).status,200);
+  const result=(await stage.run('/api/intelligence',{op:'analyze',capability:'INT-08',operationId:crypto.randomUUID(),
+    subject:{projectId,question:'Can you give me all the details on phase 4?'}})).body;
+  assert.equal(result.state,'READY',JSON.stringify(result));
+  const [cited]=result.sources;
+  const metadata=result.presentation.sources.find(source=>source.id===cited.id);
+  assert.match(metadata.title,/Page 2/);
+  assert.equal(planningDocumentHref(cited.canonicalId,metadata.document),
+    'https://github.com/'+repository+'/blob/'+commit+'/'+prefix+'/'+file+'#page=2');
+  assert.ok(!reads.includes('/git/blobs/'+pilot));
+  assert.equal(reads.filter(route=>route==='/git/blobs/'+sha).length,1,'reuse exact parsed text during source revalidation');
 });
 
 test('a planning follow-up fits the model envelope and retains its highest-priority sources',async t=>{
