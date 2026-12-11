@@ -568,7 +568,7 @@ test('Ask on a Project uses the governing PDF’s exact phase instead of adjacen
   const provider=createMockProvider(({input})=>{
     depths.push(input.responseDepth);
     const governing=input.evidence.find(({type})=>type==='planning-document');
-    assert.equal(input.responseDepth,input.question===opening?'detailed':'planning');
+    assert.equal(input.responseDepth,input.question===opening?'detailed':input.question==='Is this phase ready?'?'brief':'planning');
     assert.equal(governing.record.phase,'4');
     assert.equal(governing.record.page,2);
     assert.match(governing.record.excerpt,/Phase 4 Work stream Four Adds the dormant maintenance controls/);
@@ -595,14 +595,15 @@ test('Ask on a Project uses the governing PDF’s exact phase instead of adjacen
     'https://github.com/'+repository+'/blob/'+commit+'/'+prefix+'/'+file+'#page=2');
   assert.ok(!reads.includes('/git/blobs/'+pilot));
   assert.equal(reads.filter(route=>route==='/git/blobs/'+sha).length,1,'reuse exact parsed text during source revalidation');
-  for(const question of ['What should happen before we start Phase 4?','What are the prerequisites?']){
+  for(const question of ['What should happen before we start Phase 4?','What are the prerequisites?','What are the prerequisites for this phase?','Is this phase ready?']){
     const follow=(await stage.run('/api/intelligence',{op:'analyze',capability:'INT-08',operationId:crypto.randomUUID(),
       subject:{projectId,question,history:[{question:opening,reply:'Phase 4 is outlined in the governing PDF.'}]}})).body;
     assert.equal(follow.state,'READY',JSON.stringify(follow));
     assert.equal(follow.sources[0].canonicalId,prefix+'/'+file);
-    assert.deepEqual(follow.presentation.reply.sections[0].points,['Record the authorization.']);
+    if(question==='Is this phase ready?') assert.equal(follow.presentation.reply.sections,undefined);
+    else assert.deepEqual(follow.presentation.reply.sections[0].points,['Record the authorization.']);
   }
-  assert.deepEqual(depths,['detailed','planning','planning']);
+  assert.deepEqual(depths,['detailed','planning','planning','planning','brief']);
   assert.equal(answerDepth('What happened before Phase 4?'),'brief');
 });
 

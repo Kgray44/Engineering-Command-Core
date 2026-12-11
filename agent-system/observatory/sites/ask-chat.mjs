@@ -52,6 +52,7 @@ export function needsFailureContext({question,history=[],taskId,projectId}) {
 }
 
 function isPlanningFollowup(question) {
+  if(/\b(?:this|that|the current) phase\b/i.test(question)) return true;
   return /^(?:(?:and\s+)?(?:what(?:['’]s| is| comes)?|what (?:do|should) (?:i|we) do) next|what are (?:the |our )?next steps)[?.!]?$/i.test(question.trim())||
     (asksAboutReadiness(question)&&!/\b(?:phases?|projects?|programs?|tasks?)\b/i.test(question));
 }
