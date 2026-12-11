@@ -17,7 +17,7 @@ export function WorkspaceIcon({ id, type = 'project', size = 21 }) {
   return <IconMark icon={decodeIcon(id,type)} size={size}/>;
 }
 /** A single form field; legacy glyphs pass through unless the owner changes them. */
-export function WorkspaceIconPicker({ defaultValue = '', name = 'icon', type = 'category', workspaceIcons = [], preserve = false, accent }) {
+export function WorkspaceIconPicker({ defaultValue = '', name = 'icon', type = 'category', workspaceIcons = [], preserve = false, accent, assist }) {
   const [value, setValue] = useState(() => typeof defaultValue === 'string' ? defaultValue : '');
   const initial = typeof defaultValue === 'string' ? defaultValue : '';
   const key = decodeIcon(value,type);
@@ -66,6 +66,7 @@ export function WorkspaceIconPicker({ defaultValue = '', name = 'icon', type = '
       </span>}
       <button type="button" className="category-icon-picker__clear" aria-pressed={!value} onClick={() => setValue('')}>No icon</button>
     </div>
+    {assist?.(setValue)}
     <input className="category-icon-picker__search" ref={searchRef} aria-label={type==="project"?"Search project icons":"Search category icons"} type="search"
       placeholder="Search icons…" maxLength={75} value={search} onChange={event => setSearch(event.target.value)}
       onKeyDown={event => {

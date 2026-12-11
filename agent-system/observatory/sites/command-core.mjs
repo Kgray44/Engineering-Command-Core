@@ -1,3 +1,9 @@
+import { bindIntelligenceScope, createCapabilityRegistry } from './intelligence/index.mjs';
+import { resolvePriceCard } from './intelligence/pricing.mjs';
+import { createOpenAIProvider } from './intelligence/provider.mjs';
+import { intelligenceRoute } from './intelligence/routes.mjs';
+import { createIntelligenceService } from './intelligence/service.mjs';
+import { registerTaskIntelligence } from './task-intelligence.mjs';
 import { applicationId, repositoryName, uuid } from './application-config.mjs';
 import { readBounded } from './github.mjs';
 import { projectOperation } from './projects.mjs';
@@ -48,9 +54,13 @@ function scopedEnvironment(env, binding) {
 }
 
 export function createCommandCore({ applications, portfolio = { id: 'engineering', name: 'Engineering' },
-  legacyApplication, trustedIdentity, trustedWorkerIngress, ...workerOptions }) {
+  legacyApplication, trustedIdentity, trustedWorkerIngress, intelligenceProvider, intelligenceRegistrars = [], intelligencePriceCard, ...workerOptions }) {
   if (typeof trustedIdentity !== 'function') throw Error('Verified request identity adapter required');
   if (!Array.isArray(applications) || !applications.length || !applicationId.test(portfolio.id)) throw Error('Invalid portfolio');
+  const registry = createCapabilityRegistry();
+  registerTaskIntelligence(registry);
+  for (const register of intelligenceRegistrars) register(registry);
+  const intelligence = createIntelligenceService({ registry, priceCard: resolvePriceCard(intelligencePriceCard) });
   const byId = new Map();
   const byOrigin = new Map();
   const bindings = new Set();
@@ -249,6 +259,22 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
         if (!await checkPartition(env, originRuntime, scoped)) return error('Application partition unavailable', 503);
         if (url.pathname === '/api/status' && request.method === 'GET') {
           return response({ status: 'ready', application: originRuntime.application, revision: workerOptions.sourceRevision ?? null });
+        }
+        if (url.pathname === '/api/intelligence') {
+          const verification = request.headers.get('x-observatory-verification');
+          if (verification !== null && !uuid.test(verification)) return error('Invalid verification namespace', 400);
+          const namespace = verification ? 'verification:' + verification : 'live';
+          const scope = bindIntelligenceScope({
+            applicationId: originRuntime.application.id, repository: originRuntime.application.repository, owner, namespace,
+          });
+          // The inference secret stays at this owner-facing composition boundary.
+          const provider = intelligenceProvider ?? createOpenAIProvider({
+            apiKey: namespace === 'live' ? env.ECC_INTELLIGENCE_OPENAI_API_KEY : undefined,
+          });
+          return await intelligenceRoute({ request, db: scoped.DB, scope, service: intelligence, provider,
+            readContext: namespace === 'live' ? { fetcher: workerOptions.fetcher ?? fetch, readToken: scoped.GITHUB_READ_TOKEN }
+              : intelligenceProvider?.synthetic ? { fetcher: workerOptions.fetcher } : undefined,
+          });
         }
         if (url.pathname === '/api/projects' || url.pathname.startsWith('/api/projects/')) {
           let body;

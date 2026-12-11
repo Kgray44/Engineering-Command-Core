@@ -1,4 +1,4 @@
-import Ajv from 'ajv';
+import { compileSchema } from './schema.mjs';
 
 export const MODEL_TIERS = Object.freeze(['routine', 'analytical', 'complex', 'exceptional']);
 export const INTELLIGENCE_STATES = Object.freeze([
@@ -6,11 +6,12 @@ export const INTELLIGENCE_STATES = Object.freeze([
   'RATE_LIMITED', 'BUDGET_EXHAUSTED', 'DATA_RESTRICTED', 'SOURCE_UNAVAILABLE', 'REFUSED',
   'INVALID_OUTPUT', 'FAILED', 'CANCELLED', 'TIMEOUT', 'UNAVAILABLE',
 ]);
+const opaqueAlias = /^[A-Za-z][A-Za-z0-9_.:-]{0,179}$/;
 const providerErrors = new Set([
   'NOT_CONFIGURED', 'NOT_ELIGIBLE', 'RATE_LIMITED', 'REFUSED', 'INVALID_OUTPUT', 'FAILED',
   'CANCELLED', 'TIMEOUT', 'UNAVAILABLE',
 ]);
-const validateSource = new Ajv().compile({
+const validateSource = compileSchema({
   type: 'object', additionalProperties: false, required: ['id', 'type', 'canonicalId', 'revision'],
   properties: Object.fromEntries(['id', 'type', 'canonicalId', 'revision'].map(key =>
     [key, { type: 'string', minLength: 1, maxLength: 250 }])),
@@ -32,7 +33,6 @@ function freezeSchema(schema) {
 }
 
 export function createCapabilityRegistry() {
-  const ajv = new Ajv({ strict: true, allowUnionTypes: true });
   const capabilities = new Map();
   return Object.freeze({
     register(definition) {
@@ -50,8 +50,8 @@ export function createCapabilityRegistry() {
         },
       });
       const registered = Object.freeze({
-        ...definition, outputSchema: envelope, validateOutput: ajv.compile(envelope),
-        validateSubject: ajv.compile(structuredClone(subjectSchema)),
+        ...definition, outputSchema: envelope, validateOutput: compileSchema(envelope, true),
+        validateSubject: compileSchema(structuredClone(subjectSchema)),
       });
       capabilities.set(id, registered);
       return registered;
@@ -78,7 +78,7 @@ export async function invokeCapability({ definition, prepared, model, provider, 
   if (!provider?.configured) return intelligenceState('NOT_CONFIGURED');
   if (signal?.aborted) return intelligenceState('CANCELLED');
   if (!prepared || !Array.isArray(prepared.sources) || prepared.sources.length > 40 ||
-      !prepared.sources.every(ref => validateSource(ref)) ||
+      !prepared.sources.every(ref => validateSource(ref) && opaqueAlias.test(ref.id)) ||
       new Set(prepared.sources.map(ref => ref.id)).size !== prepared.sources.length) {
     return intelligenceState('SOURCE_UNAVAILABLE');
   }
@@ -103,11 +103,14 @@ export async function invokeCapability({ definition, prepared, model, provider, 
   }
   const value = sanitizeOutput(output.data);
   if (!definition.validateOutput({ data: value, refs: output.refs }) ||
-      (definition.acceptOutput && definition.acceptOutput(value, prepared) !== true)) {
+      (definition.acceptOutput && definition.acceptOutput(value, prepared, output.refs) !== true)) {
     return intelligenceState('INVALID_OUTPUT', accounting);
   }
+  const refs = [...new Set([...output.refs, ...(definition.referenceIds?.(value, prepared) ?? [])])];
+  if (refs.some(id => !manifest.has(id))) return intelligenceState('INVALID_OUTPUT', accounting);
   return intelligenceState('READY', {
-    value, sources: [...new Set(output.refs)].map(id => manifest.get(id)), coverage: prepared.coverage,
+    value, sources: refs.map(id => manifest.get(id)), coverage: prepared.coverage,
     model: model.id, tier: model.tier, ...accounting,
+    ...(definition.present ? { presentation: sanitizeOutput(definition.present(value, prepared)) } : {}),
   });
 }
