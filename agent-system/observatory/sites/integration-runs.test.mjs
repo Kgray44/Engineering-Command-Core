@@ -1186,7 +1186,9 @@ for(const cause of ['native CI','Verifier','two Verifier continuations'])test('d
   const reported=(await worker('integration_report',3,{...fields(claimProof,sending.version),status:'submitted'})).body.run;
   assert.equal(reported.transfer.status,'verified');
   assert.equal((await tick(31_000)).body.step,'queue_repair_advance');
-  const claimAdvance=(await worker('integration_claim',31_001)).body.job;
+  if(byVerifier)assert.equal((await worker('integration_claim',31_001)).body.job,null,'the unqualified worker cannot send an exact-CAS advance');
+  const claimAdvance=(await worker('integration_claim',31_001,{supports_exact_cas:true})).body.job;
+  assert.equal(Boolean(claimAdvance.advance.exact_cas),byVerifier);
   assert.equal(claimAdvance.advance.pr_number,5);
   if(two)assert.deepEqual(claimAdvance.advance.chain,[middle,repaired]);
   allowed=false;

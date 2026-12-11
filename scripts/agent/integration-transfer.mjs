@@ -4,6 +4,7 @@ import { lstat, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { advanceReviewedPullHead } from './same-pull-advance.mjs';
+import { githubExactRefPublisher } from './github-exact-ref.mjs';
 
 import { readVerifierDeliveryObjects } from './ecc-verifier-custody.mjs';
 
@@ -37,7 +38,7 @@ async function optionalFile(path, max, filesystem) {
 }
 
 export async function transferReviewedCandidate({ job, workspace, scratchRoot, token, gitBin, authorize, authorizeAdvance, signal, repository = aetherwakeRepository,
-  verifierCustodyRoot, application, run = runFile, filesystem = { lstat, mkdtemp, readFile, realpath, rm, writeFile } }) {
+  verifierCustodyRoot, application, graphqlRead=fetch, run = runFile, filesystem = { lstat, mkdtemp, readFile, realpath, rm, writeFile } }) {
   if (typeof repository !== 'string' || !repositoryName.test(repository) || /\/(?:\.|\.\.)$/.test(repository)) return { status: 'failed' };
   const remote = 'https://github.com/' + repository + '.git';
   const { task, integration_id: id } = job;
@@ -133,7 +134,10 @@ export async function transferReviewedCandidate({ job, workspace, scratchRoot, t
       const proofRef = 'refs/heads/' + job.branch;
       const proof = await git(scratch, ['ls-remote','--refs','--exit-code','--',remote,proofRef], {env});
       if (proof !== head + '\t' + proofRef) return {status:'failed'};
+      const requireExact=Boolean(chain||advance.exact_cas||job.proof?.authority?.kind==='verifier_continuation');
+      const publishExact=requireExact?await githubExactRefPublisher({repository,token,signal,read:graphqlRead}):undefined;
       return await advanceReviewedPullHead({
+        requireExact,publishExact,
         branch:advance.branch, prior:advance.previous_head, candidate:head, expectedTree:tree, remote,chain,
         read:args=>git(scratch,args,{env:args[0]==='show'?objectEnv:env}),
         authorize:async ()=>!signal?.aborted && await authorizeAdvance(tree,shallowBase,advance) === true && !signal?.aborted,

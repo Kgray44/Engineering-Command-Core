@@ -212,7 +212,8 @@ function actionFor(body) {
       ['approve','reject'].includes(body.decision)) {
     return { ...action, repair_id: body.repair_id, candidate_sha: body.candidate_sha, tree_sha: body.tree_sha, decision: body.decision };
   }
-  if (op === 'integration_claim' && uuid(body.worker_id)) return { ...action, worker_id: body.worker_id };
+  if (op === 'integration_claim' && uuid(body.worker_id)) return { ...action, worker_id: body.worker_id,
+    supports_exact_cas:body.supports_exact_cas===true };
   if (['integration_begin', 'integration_report'].includes(op) && uuid(body.worker_id) && uuid(body.claim_id) &&
       (op === 'integration_begin' ? isRevision(body.tree_sha) && (body.shallow_base === undefined || isRevision(body.shallow_base)) :
         ['submitted', 'failed', 'unknown'].includes(body.status))) {
@@ -650,6 +651,7 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
       return errors(409,'Exact frozen repair proof is not available');
     return writeRepair({...current,transfer:{...transfer,kind:'repair_advance',
       advance:{branch:current.published_branch,previous_head:current.head_sha,tree_sha:proof.tree_sha,pr_number:current.pr_number,
+        ...(isStaged(current.policy?.sequence)?{exact_cas:true}:{}),
         ...(proof.chain?{chain:[...proof.chain]}:{})}}},
       'transfer_repair_advance_queued');
   }
@@ -657,7 +659,7 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
     if(!deliveryWorker)return errors(403,'Repair delivery requires the dedicated worker');
     const transfer=current.transfer;
     if(action.op==='integration_claim') {
-      if(transfer.status!=='queued'||!exactProof(await currentProof(),transfer.proof))return success({job:null});
+      if(transfer.status!=='queued'||(transfer.advance?.exact_cas&&!action.supports_exact_cas)|| !exactProof(await currentProof(),transfer.proof))return success({job:null});
       const claimed={...transfer,status:'claimed',worker_id:action.worker_id,claim_id:action.operation_id,
         expires_at:new Date(now+transferLeaseMs).toISOString()};
       const result=await writeRepair({...current,transfer:claimed},'transfer_repair_claimed');

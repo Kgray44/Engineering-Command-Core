@@ -434,12 +434,18 @@ test('two verified Git continuations preserve their first-parent chain and fast-
   const snapshot=await prepareVerifierCustody({...f.options,claim});
   const read=args=>Promise.resolve(git(snapshot.cwd,...args));
   const opts={branch:lane,prior:published,candidate,expectedTree:snapshot.tree,remote,read,chain:[middle,candidate],
-    authorize:async()=>true,publish:async args=>{assert.ok(args.every(arg=>!arg.startsWith('--force')));git(snapshot.cwd,...args);}};
+    authorize:async()=>true,publish:async()=>assert.fail('no non-atomic fallback'),
+    publishExact:async ({prior,candidate})=>{
+      assert.equal(git(bare,'rev-parse',ref),prior);
+      git(snapshot.cwd,'push',remote,candidate+':refs/heads/frozen');
+      assert.equal(git(bare,'merge-base','--is-ancestor',prior,candidate),'');
+      git(bare,'update-ref',ref,candidate,prior);
+    }};
   assert.equal(git(bare,'rev-parse',ref),published);
-  const forged={...opts,chain:[f.base,candidate],publish:async()=>assert.fail('forged lineage must not push')};
+  const forged={...opts,chain:[f.base,candidate],publishExact:async()=>assert.fail('forged lineage must not push')};
   assert.equal((await advanceReviewedPullHead(forged)).status,'failed');
   const drift={...opts,read:async args=>args[0]==='ls-remote'?middle+'\t'+ref:read(args),
-    publish:async()=>assert.fail('a moved PR must not push')};
+    publishExact:async()=>assert.fail('a moved PR must not push')};
   assert.equal((await advanceReviewedPullHead(drift)).status,'failed');
   assert.equal(git(bare,'rev-parse',ref),published);
   assert.equal((await advanceReviewedPullHead(opts)).status,'submitted');

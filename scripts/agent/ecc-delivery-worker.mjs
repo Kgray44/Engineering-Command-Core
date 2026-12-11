@@ -69,7 +69,7 @@ async function storageReady() {
 }
 async function transferOne() {
   if (!root||!await storageReady()) return;
-  const {job}=await rpc('integration_claim',{worker_id});
+  const {job}=await rpc('integration_claim',{worker_id,supports_exact_cas:true});
   if (!job) return;
   if (!/^task_[a-f0-9-]{36}$/.test(job.task?.id??'')) throw Error('Transfer job lacks a retained Task identity');
   let version=job.version, existing=false;

@@ -476,3 +476,61 @@ test('a published full Verifier rejection continues the same Task only with the 
   assert.equal(state().verifier_repairs.length,2);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM integration_runs').get().n,1);
 });
+
+for(const scenario of ['repeat','duplicate','revoked','legacy'])test('completion continuation: '+scenario,async t=>{
+  const {run,sqlite,task,engine}=fixture(t);
+  task.prerequisites={task_ids:[],capabilities:[]};
+  engine.executor='codex';
+  const branch='codex/aads-task-'+task_id.slice(5);
+  Object.assign(engine.attempts[0],{branch,executor:'codex',finished_at:'2026-12-10T00:00:01Z'});
+  engine.event={operation_id:crypto.randomUUID()};
+  sqlite.prepare('UPDATE proposals SET record=?,engine=?,version=2').run(JSON.stringify(task),JSON.stringify(engine));
+  if(scenario!=='legacy')sqlite.prepare('INSERT INTO integration_delivery_settings(owner_id,repository,version,settings) VALUES(?,?,1,?)')
+    .run('owner',repository,JSON.stringify({pre_pr_completion_check:true}));
+  const transport=(body,access='owner')=>run(body,access,1000,{taskValidate:()=>true});
+  assert.equal((await transport({op:'policy',task_id,mode:'independent',max_repairs:2,expires_at:60_000})).status,200);
+  const load=()=>JSON.parse(sqlite.prepare('SELECT engine FROM proposals').get().engine);
+  const reject=async (revision,base)=>{
+    const receipt=crypto.randomUUID();
+    const {claim}= (await transport({op:'claim',receipt},'worker')).body;
+    assert.equal(claim.revision,revision);
+    const report={...successful(),revision,base,outcome:'repair-required',criteria:[{id:'proof-1',status:'failed',
+      finding:'Still incomplete',repair:'Finish the missing edge case.',
+      evidence:[{type:'source',path:'.',detail:'Inspected exact candidate'}]}]};
+    assert.equal((await transport({op:'report',id:claim.id,receipt,report},'worker')).status,200);
+    return claim.id;
+  };
+  const add=(candidate,base)=>{
+    const next=load();
+    Object.assign(next.attempts.at(-1),{state:'checkpointed'});
+    next.attempts.push({...next.attempts.at(-1),id:'attempt_'+crypto.randomUUID(),state:'verifying',
+      revision:base,candidate_revision:candidate});
+    Object.assign(next,{state:'verifying',event:{operation_id:crypto.randomUUID()}});
+    sqlite.prepare('UPDATE proposals SET engine=?,version=version+1').run(JSON.stringify(next));
+    return next.attempts.at(-1).id;
+  };
+  const previousReport=await reject(revision,base);
+  await transport({op:'claim',receipt:crypto.randomUUID()},'worker');
+  assert.equal(load().verifier_repairs.length,1);
+  const changed=scenario==='duplicate'?revision:'d'.repeat(40);
+  const id=add(changed,revision);
+  if(scenario==='revoked')sqlite.prepare('UPDATE verifier_reviews SET cancelled_at=990 WHERE id=?').run(previousReport);
+  if(scenario==='duplicate'){
+    await transport({op:'claim',receipt:crypto.randomUUID()},'worker');
+    assert.equal(load().verifier_repairs.length,1);
+    return;
+  }
+  await reject(changed,revision);
+  await transport({op:'claim',receipt:crypto.randomUUID()},'worker');
+  assert.equal(load().verifier_repairs.length,scenario==='repeat'?2:1);
+  if(scenario==='repeat'){
+    assert.equal(load().resume_attempt_id,id);
+    assert.equal(load().attempts[0].id,attempt_id);
+    const third='e'.repeat(40);
+    add(third,changed);
+    await reject(third,changed);
+    await transport({op:'claim',receipt:crypto.randomUUID()},'worker');
+    assert.equal(load().verifier_repairs.length,2);
+    assert.equal(load().state,'verifying');
+  }
+});
