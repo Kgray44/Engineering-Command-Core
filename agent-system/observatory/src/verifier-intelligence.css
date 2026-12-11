@@ -1,0 +1,42 @@
+.vi-panel { min-width: 0; display: grid; gap: .72rem; }
+.vi-heading, .vi-actions { display: flex; flex-wrap: wrap; gap: .5rem .7rem; align-items: center; }
+.vi-heading > svg { color: var(--accent); flex: none; }
+.vi-heading h3, .vi-panel h4 { margin: 0; font-size: 1rem; }
+.vi-panel h4 { font-size: .9rem; }
+.vi-panel .vi-muted, .vi-panel small { color: var(--vr-muted, var(--muted)); font-size: .84rem; }
+.vi-panel small { display: block; margin-top: .2rem; }
+.vi-panel p { margin: .2rem 0; }
+.vi-panel code, .vi-panel dd, .vi-panel small { overflow-wrap: anywhere; }
+.vi-panel :is(a, button, input, select, summary):focus-visible { outline: 2px solid var(--accent); outline-offset: 3px; }
+.vi-metrics, .vi-facts { display: grid; gap: .8rem; margin: 0; }
+.vi-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.vi-metrics > div, .vi-facts > div { min-width: 0; padding: .55rem 0; border-top: 1px solid var(--border); }
+.vi-metrics dt, .vi-facts dt { color: var(--vr-muted, var(--muted)); font-size: .84rem; }
+.vi-metrics dd { margin: .18rem 0 0; font-size: 1.35rem; font-weight: 650; font-variant-numeric: tabular-nums; }
+.vi-facts { grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem),1fr)); }
+.vi-facts dd { margin: .2rem 0 0; }
+.vi-group-list, .vi-advisory, .vi-result { display: grid; gap: .55rem; }
+.vi-result { border-inline-start: 2px solid var(--accent); padding-inline-start: .75rem; }
+.vi-items { margin: .35rem 0; padding-inline-start: 1.2rem; }
+.vi-items li { margin-block: .33rem; overflow-wrap: anywhere; }
+.vi-disclosure { margin: 0; border-top: 1px solid var(--border); }
+.vi-disclosure > summary { min-height: 2.65rem; padding-block: .6rem; cursor: pointer; }
+.vi-disclosure > summary svg { vertical-align: text-bottom; }
+.vi-selection, .vi-form { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,14rem),1fr)); gap: .65rem; }
+.vi-selection label, .vi-form label { min-width: 0; display: grid; gap: .3rem; }
+.vi-form :is(input,select), .vi-selection select { min-width: 0; max-width: 100%; }
+.vi-form .vi-check, .vi-check { display: flex; gap: .55rem; align-items: baseline; }
+.vi-check input { flex: none; inline-size: auto; }
+.vi-wide { grid-column: 1 / -1; }
+.vi-transmit { padding-block: .35rem; }
+.vi-images { display: grid; gap: .75rem; }
+.vi-pair { grid-template-columns: repeat(2,minmax(0,1fr)); }
+.vi-screenshot { min-width: 0; margin: 0; border: 1px solid var(--border); border-radius: .65rem; overflow: hidden; }
+.vi-screenshot figcaption, .vi-screenshot > p { padding: .65rem; }
+.vi-screenshot img { display: block; inline-size: 100%; max-block-size: 36rem; object-fit: contain; object-position: top; }
+.vi-finding { padding-block: .35rem; }
+.vi-task { margin-top: .9rem; padding-top: .9rem; border-top: 1px solid var(--border); }
+@media (max-width: 640px) {
+  .vi-comparison, .vi-pair { grid-template-columns: minmax(0,1fr); }
+  .vi-metrics { grid-template-columns: repeat(2,minmax(0,1fr)); }
+}

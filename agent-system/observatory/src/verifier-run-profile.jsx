@@ -9,6 +9,7 @@ import {taskAttemptHref, taskHref} from './task-workspace.mjs';
 import {
   activeRun, deriveRunEvidence, elapsedBetween, list, mergeRunEvents, runElapsed, stateKey, timestamp,
 } from './verifier-run-data.mjs';
+import {VerifierIntelligence} from './verifier-intelligence.jsx';
 import './verifier-run-profile.css';
 
 const sections = ['Overview', 'Objectives', 'Timeline', 'Findings', 'Tests', 'Logs', 'Evidence', 'Related runs'];
@@ -702,5 +703,9 @@ export function VerifierRunProfile({
       <EvidenceRows items={evidenceItems} defaultSource="Independent Verifier report"/>
     </Section>}
     {section === 'Related runs' && <RelatedRuns {...relatedProps}/>}
+    {['Overview','Findings','Evidence','Related runs'].includes(section) &&
+      <VerifierIntelligence key={run.id} run={run} related={related} headers={headers} section={section} runHref={runHref}
+        onInspect={() => openSection('Evidence')}
+        renderFindings={items => <Findings findings={objectiveFilter ? items.filter(item=>item.objective_id===objectiveFilter) : items} runHref={runHref}/>}/>}
   </article>;
 }
