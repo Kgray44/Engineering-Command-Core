@@ -1,6 +1,15 @@
 # Engineering Command Core
 
-Engineering Command Core is the canonical source for the shared engineering platform. Phase 1 extracts the Aetherwake Observatory, adds an application-scoped Projects workspace, and preserves the existing Task and Merge Workspaces. The owner-private Aetherwake Observatory serves production during this review.
+Engineering Command Core (ECC) is the shared engineering workspace and delivery engine for Aetherwake and Voyagewright. Use it to organize work, dispatch Codex, inspect independent verification, and track candidate revisions through protected GitHub delivery.
+
+- **Projects and Tasks:** Organize milestones, dependencies and acceptance history by application, repository and Project. Categories organize Projects; subprojects own their own work.
+- **Execution:** Select local Codex or an explicitly configured Codex Cloud target. Model and reasoning options depend on the executor. Cloud availability and qualification are application-specific; a visible selector does not establish that an executor is ready.
+- **Verification:** The independent Verifier evaluates an exact candidate revision and tree and records evidence separately from owner acceptance.
+- **Delivery:** Configured policy can request CI, open a PR and merge only after the exact candidate passes repository protection. Post-merge checks apply to the landed commit and are displayed separately from PR CI and from owner acceptance.
+
+### What live qualification demonstrates
+
+[Aetherwake PR #357](https://github.com/Kgray44/Aetherwake/pull/357) demonstrates a Verifier finding repaired before publication, fresh independent verification, automated PR publication and a protected merge. [GitHub's landed CI](https://github.com/Kgray44/Aetherwake/actions/runs/48644241885) passed on the merged commit. Infrastructure fixes were deployed during the trial, and the delivery worker went offline before recording a final ECC receipt. This run is not evidence of a fully uninterrupted lifecycle, repair after a required GitHub failure on the same PR, or independent Voyagewright qualification.
 
 ## Checkout and verify
 
@@ -20,11 +29,11 @@ Set `OBSERVATORY_ENGINE_E2E=1` for the full original browser execution fixture. 
 
 - The [Phase 1 evidence and cutover plan](PHASE1.md) records verification, parity and remaining gates.
 - The [Observatory guide](agent-system/observatory/README.md) documents inherited Task, Merge and telemetry contracts.
-- The shared HTTP and MCP composition root is [command-core.mjs](agent-system/observatory/sites/command-core.mjs). The local HTTP staging test exercises the same Worker with file-backed SQLite. The published Sites deployment remains outside the migration candidate.
+- The shared HTTP and MCP composition root is [command-core.mjs](agent-system/observatory/sites/command-core.mjs). The local HTTP staging test exercises the same Worker with file-backed SQLite. See the Sites runbook below for hosting and deployment.
 
 ## Build and configure the shared Worker
 
-Set `COMMAND_CORE_APPLICATIONS` to a JSON object with an optional `portfolio`, optional `legacyApplication` and an `applications` array. The published CI workflow contains a synthetic two-origin example. Each application declares `id`, display `name`, a pinned GitHub `repository`, browser `origin` and environment binding prefix. One canonical Worker build can serve several configured origins. An application frontend can use its origin and existing same-origin API routes. The Voyagewright UI in Phase 1 is a test surface.
+Set `COMMAND_CORE_APPLICATIONS` to a JSON object with an optional `portfolio`, optional `legacyApplication` and an `applications` array. The published CI workflow contains a synthetic two-origin example. Each application declares `id`, display `name`, a pinned GitHub `repository`, browser `origin` and environment binding prefix. One canonical Worker build can serve several configured origins. An application frontend can use its origin and existing same-origin API routes. Live acceptance is scoped to each configured application.
 
 On a qualified Worker host, give each prefix its own D1 binding, owner identity and worker key. For example, `AETHERWAKE_DB`, `AETHERWAKE_OBSERVATORY_TASK_ENGINE_OWNER_ID` and `AETHERWAKE_OBSERVATORY_TASK_WORKER_KEY` belong to one application. Add app-prefixed GitHub credentials only for the operations the host is authorized to perform. The sibling runtime rejects shared storage or reused credentials. Bootstrapping each new database requires applying the Drizzle journal and explicitly inserting the singleton `application_partition` record for that application, repository and portfolio. Imported snapshots include a receipt that prevents service activation.
 
@@ -36,7 +45,7 @@ A scoped native worker configuration uses `repository`, `application_id` and `co
 
 The owner-private [Phase 1B Sites runbook](PHASE1B-SITES.md) describes the two-Site deployment and its single shared engine.
 
-After an approved cutover, common fixes land in this repository. Keep Aetherwake's pinned original source as the recovery fallback until the owner authorizes retirement. Apply any essential pre-cutover production fixes in Aetherwake and port the exact reviewed source delta to Command Core.
+Shared ECC changes land in this repository. The original pinned Aetherwake source is a recovery fallback, not a second destination for new shared changes.
 
 ## Organize work with categories and subprojects
 
