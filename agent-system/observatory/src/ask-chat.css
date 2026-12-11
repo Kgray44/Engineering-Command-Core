@@ -12,6 +12,26 @@
   background: transparent;
 }
 .ecc-ask-dialog::backdrop { background: rgb(2 8 14 / .3); }
+.ecc-ask-dialog[data-phase="closing"] .ecc-chat-surface { pointer-events: none; }
+.ecc-chat-portal-flight {
+  --ecc-portal-size: 12rem;
+  position: absolute;
+  z-index: 2;
+  right: calc((var(--ecc-ask-size) - var(--ecc-portal-size)) / 2);
+  bottom: calc(-.55rem - (var(--ecc-portal-size) + var(--ecc-ask-size)) / 2);
+  width: var(--ecc-portal-size);
+  height: var(--ecc-portal-size);
+  pointer-events: none;
+}
+.ecc-chat-portal-flight:not(:has(canvas))::before {
+  content: "";
+  position: absolute;
+  inset: 21%;
+  border-radius: 50%;
+  background: radial-gradient(circle,#392659a8 20%,transparent 58%,#e4b9ff 65%,#ae7dff35 71%,transparent 77%);
+  filter: drop-shadow(0 0 .6rem #d494ff);
+}
+
 .ecc-chat-surface {
   --chat-ink: #e7f2f6;
   --chat-muted: #a4bbc6;
@@ -37,6 +57,8 @@
   pointer-events: none;
 }
 .ecc-chat-cloud-layer { z-index: -2; }
+.ecc-chat-cloud-layer, .ecc-chat-synaptic { animation: ecc-chat-scene-in .28s ease-out both; }
+@keyframes ecc-chat-scene-in { from {opacity:0;} to {opacity:1;} }
 .ecc-chat-synaptic, .ecc-chat-synaptic-canvas {
   position: absolute;
   inset: 0;

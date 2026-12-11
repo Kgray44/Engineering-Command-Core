@@ -149,12 +149,15 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
   const [turns,setTurns]=useState([]);
   const [busy,setBusy]=useState(false);
   const [shortcutStatus,setShortcutStatus]=useState('');
-  const [expanded,setExpanded]=useState(false);
+  const [phase,setPhase]=useState('closed');
+  const expanded=phase!=='closed';
   const dialog=useRef(null);
   const input=useRef(null);
   const trigger=useRef(null);
   const opener=useRef(null);
   const pending=useRef(null);
+  const transition=useRef(0);
+  const sourceDestination=useRef(null);
   const threadScope=useRef(null);
   const id=useId();
 
@@ -168,7 +171,11 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
     setShortcutStatus('');
     if(text) setQuestion(text);
     dialog.current?.showModal();
-    setExpanded(true);
+    if(window.matchMedia('(prefers-reduced-motion: reduce)').matches) setPhase('open');
+    else {
+      setPhase('opening');
+      transition.current=window.setTimeout(()=>setPhase('open'),430);
+    }
     input.current?.focus();
   }
   function reveal(action,origin) {
@@ -181,8 +188,37 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
     if (action.question) open(action.question,origin);
     else setShortcutStatus('This action is still loading or its source is unavailable.');
   }
+
+  function animateClose(){
+    if(!dialog.current?.open||phase==='closing') return;
+    window.clearTimeout(transition.current);
+    if(window.matchMedia('(prefers-reduced-motion: reduce)').matches) dialog.current.close();
+    else {
+      setPhase('closing');
+      transition.current=window.setTimeout(()=>dialog.current?.close(),360);
+    }
+  }
   function close(){
-    setExpanded(false);
+    window.clearTimeout(transition.current);
+
+    setPhase('closed');
+    const destination=sourceDestination.current;
+    sourceDestination.current=null;
+    if(destination) {
+      const focusDestination=()=>{
+        if(window.location.hash!==destination||exposeIntelligenceAction(destination.slice(1))) return;
+        const heading=document.querySelector('main h1')??document.querySelector('main h2')??document.querySelector('main');
+        if(!heading) return;
+        if(!heading.hasAttribute('tabindex')) heading.tabIndex=-1;
+        heading.focus({preventScroll:true});
+      };
+      if(window.location.hash===destination) focusDestination();
+      else {
+        window.addEventListener('hashchange',()=>requestAnimationFrame(focusDestination),{once:true});
+        window.location.hash=destination;
+      }
+      return;
+    }
     const target=opener.current?.isConnected?opener.current:trigger.current;
     target?.focus();
   }
@@ -195,7 +231,11 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
       }
     }
     window.addEventListener('keydown',key);
-    return ()=>{window.removeEventListener('keydown',key);pending.current?.abort();};
+    return ()=>{
+      window.removeEventListener('keydown',key);
+      window.clearTimeout(transition.current);
+      pending.current?.abort();
+    };
   },[]);
 
   function newChat() {
@@ -208,7 +248,7 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
     input.current?.focus();
   }
   async function send(text,retryId) {
-    if(demo||!text||pending.current) return;
+    if(demo||!text||pending.current||phase==='closing') return;
     if(!threadScope.current) threadScope.current={
       ...(currentTaskId&&taskId.test(currentTaskId)?{taskId:currentTaskId}:{}),
       ...(projectId&&uuid.test(projectId)?{projectId}:{}),
@@ -245,8 +285,14 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
       }
     }
   }
+  function followSource(event) {
+    if(event.button!==0||event.altKey||event.ctrlKey||event.metaKey||event.shiftKey) return;
+    event.preventDefault();
+    sourceDestination.current=event.currentTarget.hash;
+    animateClose();
+  }
   function renderSources(analysis,projection) {
-    return <SourceList result={projection??analysis} projection={projection} onNavigate={()=>dialog.current.close()}/>;
+    return <SourceList result={projection??analysis} projection={projection} onNavigate={followSource}/>;
   }
   async function helpful(resultId) {
     const reply=await fetch(intelligencePath,{method:'POST',headers:{...headers,'content-type':'application/json'},
@@ -265,8 +311,8 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
       </div>}
       {shortcutStatus&&<p role="status" className="ecc-intelligence-status">{shortcutStatus}</p>}
     </section>}
-    <AskChatPanel id={id} dialog={dialog} input={input} expanded={expanded} onClose={close}
-      close={()=>dialog.current.close()} demo={demo} question={question} onChange={setQuestion}
+    <AskChatPanel id={id} dialog={dialog} input={input} phase={phase} onClose={close}
+      close={animateClose} demo={demo} question={question} onChange={setQuestion}
       onSubmit={()=>send(question.trim())} onPreset={preset} onNew={newChat} onStop={()=>pending.current?.abort()}
       onRetry={turn=>send(turn.question,turn.id)} onHelpful={helpful} renderSources={renderSources}
       starters={recentQuestions} turns={turns} busy={busy}/>
