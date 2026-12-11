@@ -154,21 +154,24 @@ test('Command Center navigation and owner Memory controls work through a real de
 
   const dialog=page.getByRole('dialog',{name:'Ask ECC'});
   const dialogDOM=page.locator('.ecc-ask-dialog');
-  const observeClose=()=>dialogDOM.evaluate(element=>{
-    delete element.dataset.closeFlight;
-    const portal=element.querySelector('.ecc-chat-portal-flight');
-    const observer=new MutationObserver(()=>{
-      const flight=element.querySelector('.ecc-chat-portal-flight[data-direction="closing"]');
-      if(!flight)return;
-      element.dataset.closeFlight=JSON.stringify({
-        origin:element.style.getPropertyValue('--chat-origin-y').endsWith('px'),
-        reused:flight===portal,
-        inert:element.querySelector('.ecc-chat-surface')?.inert===true,
+  const observeClose=async()=>{
+    await dialogDOM.locator('.ecc-chat-portal-flight').waitFor({state:'attached'});
+    await dialogDOM.evaluate(element=>{
+      delete element.dataset.closeFlight;
+      const portal=element.querySelector('.ecc-chat-portal-flight');
+      const observer=new MutationObserver(()=>{
+        const flight=element.querySelector('.ecc-chat-portal-flight[data-direction="closing"]');
+        if(!flight)return;
+        element.dataset.closeFlight=JSON.stringify({
+          origin:element.style.getPropertyValue('--chat-origin-y').endsWith('px'),
+          reused:flight===portal,
+          inert:element.querySelector('.ecc-chat-surface')?.inert===true,
+        });
+        observer.disconnect();
       });
-      observer.disconnect();
+      observer.observe(element,{childList:true,attributes:true,subtree:true});
     });
-    observer.observe(element,{childList:true,attributes:true,subtree:true});
-  });
+  };
   const closeEvidence=async()=>{
     await page.waitForFunction(()=>document.querySelector('.ecc-ask-dialog')?.hasAttribute('data-close-flight'));
     return JSON.parse(await dialogDOM.getAttribute('data-close-flight'));
