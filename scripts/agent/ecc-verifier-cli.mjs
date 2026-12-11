@@ -55,21 +55,28 @@ export async function runOnce(env=process.env) {
       throw Error('Verifier worker identity is invalid');
     }
     const connector=openCommandCoreStageConnector({endpoint:url,application:app,workerKey:key,siteServiceToken:token});
-    const discoveryPath=join(directory,app+'-discovery-recovery.json');
-    let admission;
-    try {
-      admission=await verifierDiscoveryAdmission(()=>retryVerifierPoll('discover',()=>connector.ready()),{
-        load:async()=>{try{return JSON.parse(await readFile(discoveryPath,'utf8'));}catch(e){if(e.code==='ENOENT')return 0;throw e;}},
-        save:value=>atomicWriteFile(discoveryPath,JSON.stringify(value)+'\n'),
-      });
-    } catch(error){throw Object.assign(error,{verifierStage:'discovery'});}
-    if(!admission.ready) return {status:'discovery_deferred',...admission};
+    const store={
+      load:async()=>{try{return JSON.parse(await readFile(dataPath,'utf8'));}catch(e){if(e.code==='ENOENT')return null;throw e;}},
+      save:value=>atomicWriteFile(dataPath,JSON.stringify(value)),
+    };
+    const checkpoint=await store.load();
+    // An exact persisted receipt can be reconciled despite a lost handshake.
+    // This cycle cannot claim or launch a different review.
+    const receiptOnly=['report','interrupt'].includes(checkpoint?.phase);
+    if(!receiptOnly) {
+      const discoveryPath=join(directory,app+'-discovery-recovery.json');
+      let admission;
+      try {
+        admission=await verifierDiscoveryAdmission(()=>retryVerifierPoll('discover',()=>connector.ready()),{
+          load:async()=>{try{return JSON.parse(await readFile(discoveryPath,'utf8'));}catch(e){if(e.code==='ENOENT')return 0;throw e;}},
+          save:value=>atomicWriteFile(discoveryPath,JSON.stringify(value)+'\n'),
+        });
+      } catch(error){throw Object.assign(error,{verifierStage:'discovery'});}
+      if(!admission.ready) return {status:'discovery_deferred',...admission};
+    }
     const result=await runVerifierCycle({
       workerId,
-      store:{
-        load:async()=>{try{return JSON.parse(await readFile(dataPath,'utf8'));}catch(e){if(e.code==='ENOENT')return null;throw e;}},
-        save:value=>atomicWriteFile(dataPath,JSON.stringify(value)),
-      },
+      store,
       transport:request=>connector.call({request},'verifier_v1'),
       resolveWorkspace:async claim=>{
         if(claim.repository!==repos[app]||!taskPattern.test(claim.task_id??'')) throw Error('Verifier claim scope mismatch');
