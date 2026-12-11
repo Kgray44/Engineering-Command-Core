@@ -5,7 +5,7 @@ import { commandReads } from './command-projections.mjs';
 import { answerDepth, briefingWindow, isWorkspaceOverview, phaseNumber, wantsBriefAnswer } from './command-facts.mjs';
 import { compileSchema } from './intelligence/schema.mjs';
 import { redactText } from './intelligence/security.mjs';
-import { acceptChat, chatHistory, chatMetrics, chatOutput, chatPrompt, isPlanningFollowup, needsFailureContext, presentChat, presentChatSources, pullChatHeading, safeChatHistory, selectChatReads, summarizeRecentPulls, visibleChatText } from './ask-chat.mjs';
+import { acceptChat, chatHistory, chatMetrics, chatOutput, chatPrompt, isPlanningFollowup, needsFailureContext, presentChat, presentChatSources, pullChatHeading, safeChatHistory, selectChatReads, summarizeRecentPulls, uniqueChatSources, visibleChatText } from './ask-chat.mjs';
 import { askRetrievalPlanner, clarificationOptions, plannedChatReads } from './ask-planner.mjs';
 import { sha256 } from './task-telemetry.mjs';
 
@@ -18,7 +18,8 @@ const string=(maxLength,pattern)=>({type:'string',maxLength,...(pattern?{pattern
 const object=(properties,required=Object.keys(properties))=>({type:'object',additionalProperties:false,required,properties});
 const list=(length,size)=>({type:'array',maxItems:length,items:string(size)});
 const projectSubject=object({id:string(36,idPattern)});
-const askSubject=object({question:string(800),history:chatHistory,taskId:string(41,taskPattern),projectId:string(36,idPattern)},['question']);
+const askSubject=object({question:string(800),history:chatHistory,taskId:string(41,taskPattern),projectId:string(36,idPattern),
+  verifierRunId:string(36,idPattern),workspaceView:{type:'string',enum:['overview','projects','tasks','verifier','pulls','ci','memory','delivery']}},['question']);
 const validAsk=compileSchema(askSubject);
 const briefSubject=object({date:string(10,'^[0-9]{4}-[0-9]{2}-[0-9]{2}$'),start:string(5),end:string(5),timezone:string(80)});
 const pullSubject=object({number:string(15,numberPattern),head:string(40,revisionPattern),base:string(40,revisionPattern)});
@@ -118,12 +119,21 @@ const sourceItems=(kind,data,subject)=> {
   ];
   if (kind==='projects') return data.projects.map(project=>item('project',project.id,project.version,project));
   if (kind==='verification') return data.map(entry=>item('verifier',entry.id,entry.report_digest??entry.revision,entry));
+  if (kind==='verifier-run') return [item('verifier',data.id,data.revision,data)];
+  if (kind==='verifier-overview') return [item('verifier-overview','verifier','workspace-runs',data.summary),
+    ...data.runs.map(run=>item('verifier',run.id,run.revision,run))];
+  if (kind==='running-work') return [item('running-work','running-work','workspace-in-flight',data.summary),
+    ...data.tasks.map(task=>item('task',task.id,task.version,task)),
+    ...data.verifierRuns.map(run=>item('verifier',run.id,run.revision,run)),
+    ...data.delivery.map(run=>item('delivery',run.task_id,run.id+':'+run.version,run)),
+    ...data.ci.map(run=>item('ci-run',run.id,run.revision+':'+run.attempt,run))];
   if (kind==='verification-patterns') return data.flatMap(group=>group.reviews.map(review=>item('verifier',review.id,review.revision+':'+group.criterion,
     {...review,criterion:group.criterion,outcomes:group.outcomes,distinctTasks:group.distinctTasks,coverage:group.coverage})));
   if (kind==='delivery') return data.map(entry=>item('delivery',entry.task_id,entry.id+':'+entry.version,entry));
   if (kind==='task-search') return data.map(task=>item('task',task.id,task.version,task));
-  if (kind==='planning-docs') return data.map(({path,revision,title,heading,excerpt,commit,start,end,page,phase,authority})=>({
-    ...item('planning-document',path,revision,{title,heading,excerpt,path,...(page?{page,authority,...(phase?{phase}:{})}:{})}),
+  if (kind==='planning-docs') return data.map(({path,revision,title,heading,excerpt,commit,start,end,page,phase,authority,pullRequest})=>({
+    ...item('planning-document',path,pullRequest?revision+':'+commit:revision,{title,heading,excerpt,path,
+      ...(page?{page,authority,...(phase?{phase}:{})}:{}),...(pullRequest?{pullRequest}:{})}),
     location:page?{commit,page}:{commit,start,end},
   }));
   if (kind==='memory') return data.map(lesson=>item('memory',lesson.id,lesson.version,lesson));
@@ -270,13 +280,16 @@ export function registerCommandIntelligence(registry,{readOptions=()=>({})}={}) 
   const planningByRequest=new WeakMap();
   for(const [id,[label,tier,kind,subjectSchema,prompt]] of Object.entries(definitions)) {
     const chat=id==='INT-08';
-    registry.register({id,label,tier,group:'command',promptVersion:chat?14:id==='INT-09'?2:1,schemaVersion:chat?5:1,subjectSchema,
+    registry.register({id,label,tier,group:'command',promptVersion:chat?16:id==='INT-09'?2:1,schemaVersion:chat?5:1,subjectSchema,
       ...(chat?{inputTokens:40_000,planner:askRetrievalPlanner}:{}),
       prompt:factsPrompt+' '+prompt,outputSchema:chat?chatOutput:id==='INT-17'?changelog:advice,
       acceptOutput(value,prepared,refs) {
         return prepared.notice?refs.length===0:refs.length>0&&(!chat||acceptChat(value,prepared,refs));
       },
-      ...(chat?{present:presentChat,referenceIds:(_value,prepared)=>prepared.summary?.refs??[]}:{}),
+      ...(chat?{present:presentChat,presentSources:uniqueChatSources,referenceIds:(_value,prepared)=>[
+        ...(prepared.summary?.refs??[]),
+        ...prepared.input.evidence.filter(({type,record})=>type==='planning-document'&&record.pullRequest).map(({id})=>id),
+      ]}:{}),
       ...(id==='INT-09'?{present:presentAttention}:{}),
       async prepare(context) {
         const {db,scope,subject,signal}=context;
@@ -326,9 +339,9 @@ export async function commandReadRoute({request,url,db,scope,fetcher,readToken,m
     try {ask=JSON.parse(await readBounded(request.body,20000));} catch {return {status:400,body:{state:'INVALID_REQUEST'}};}
     if(!validAsk(ask)||!ask.question.trim()) return {status:400,body:{state:'INVALID_REQUEST'}};
     if(needsFailureContext(ask)) return {status:200,body:{state:'READY',sources:[],presentation:failureClarification}};
-    const reads=commandReads({db,scope,readToken,memorySearch,changes:createChangeReader({db,scope,fetcher,token:readToken})});
+    const reads=commandReads({db,scope,readToken,memorySearch,changes:createChangeReader({db,scope,fetcher,token:readToken,signal:request.signal})});
     const result=await prepareCommand({kind:'ask',reads,subject:ask});
-    return {status:200,body:result?{state:'READY',sources:result.sources,coverage:result.coverage,
+    return {status:200,body:result?{state:'READY',sources:uniqueChatSources(result.sources,result,true),coverage:result.coverage,
       ...(result.recordedReply||result.documentLocations?{presentation:{...result.recordedReply,sources:presentChatSources(result)}}:{}),
       input:{evidence:result.input.evidence,metrics:result.input.metrics}}:{state:'SOURCE_UNAVAILABLE'}};
   }
