@@ -331,6 +331,12 @@ export async function runVerifierCycle({store,transport,resolveWorkspace,execute
     return heartbeat;
   }
   if(record?.phase==='starting') {
+    const lease=Date.parse(record.claim.lease_until);
+    if(workerId && Number.isFinite(lease) && lease<=Date.now()) {
+      const claim_id=record.claim.id;
+      await save({phase:'complete',receipt:record.receipt,review_id:claim_id});
+      return {status:'claim_expired',claim_id};
+    }
     await flush();
     return {status:'reconciliation_required',claim_id:record.claim.id};
   }
@@ -381,16 +387,37 @@ export async function runVerifierCycle({store,transport,resolveWorkspace,execute
       if (pump) clearInterval(pump);
     }
   }
+  async function durableMutation(request) {
+    try { return await transport(request); } catch(error) {
+      const lease=Date.parse(record.claim.lease_until);
+      const reason=verifierFailureClass(error);
+      // This is an exact receipt replay, not a new invocation or mutation.
+      if (workerId && Number.isFinite(lease) && Date.now()<lease &&
+          (transientVerifierStatuses.has(error?.status)||reason.startsWith('transport_')||
+           reason==='gateway_envelope'||(reason==='unclassified'&&error instanceof TypeError))) return null;
+      if (workerId && Number.isFinite(lease) && Date.now()>=lease && error?.status===409)
+        return {expired:true};
+      throw error;
+    }
+  }
   if(record.phase==='interrupt') {
-    const interruption=await transport({op:'interrupt',...claimIdentity(),reason:'execution_stopped'});
-    if (!interruption.accepted) throw Error('Verifier interruption receipt not observed');
+    const interruption=await durableMutation({op:'interrupt',...claimIdentity(),reason:'execution_stopped'});
+    if(!interruption)return {status:'receipt_deferred',claim_id:record.claim.id};
+    if (!interruption.accepted && !interruption.expired) throw Error('Verifier interruption receipt not observed');
     const claim_id=record.claim.id;
     await save({phase:'complete',receipt:record.receipt,review_id:claim_id});
     return {status:'interrupted',claim_id};
   }
   if(record.phase==='report') {
     await flush();
-    const {review}=await transport({op:'report',id:record.claim.id,receipt:record.receipt,report:record.report});
+    const response=await durableMutation({op:'report',id:record.claim.id,receipt:record.receipt,report:record.report});
+    if(!response)return {status:'receipt_deferred',claim_id:record.claim.id};
+    if(response.expired){
+      const claim_id=record.claim.id;
+      await save({phase:'complete',receipt:record.receipt,review_id:claim_id});
+      return {status:'claim_expired',claim_id};
+    }
+    const {review}=response;
     if(!review) throw Error('Verifier report receipt not observed');
     await save({phase:'complete',receipt:record.receipt,review_id:record.claim.id});
     return {status:'reported',review};

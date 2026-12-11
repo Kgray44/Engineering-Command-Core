@@ -193,7 +193,7 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
         ...args,crypto.randomUUID(),body.task_id,taskRow.version,body.attempt_id,body.revision,policy?.id??null,snapshot,now,now,
         owner,namespace,body.task_id,taskRow.version).run();
       const enrolled=await q(`${select} WHERE ${whereScope} AND task_id=? AND task_version=? AND attempt_id=? AND revision=?
-        AND policy_id IS ? AND diagnostic_request_id IS NULL`,
+        AND policy_id IS ? AND diagnostic_request_id IS NULL AND json_extract(v.snapshot,'$.recovery_of') IS NULL`,
         ...args,body.task_id,taskRow.version,body.attempt_id,body.revision,policy?.id??null).first();
       return enrolled?.current ? ok({review:publicReview(enrolled,now)}) : fail(409,'Task advanced during enrollment');
     }
@@ -252,6 +252,33 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
         WHERE ${scope} AND id IN (SELECT id FROM verifier_reviews WHERE ${scope}
           AND state='active' AND lease_until<=? AND assigned_at IS NOT NULL AND interrupted_at IS NULL
           ORDER BY lease_until,id LIMIT 16)`,now,now,...args,...args,now).run();
+      // A stopped/expired native review gets at most one fresh, independently
+      // leased successor. Keep the original receipt and events as evidence.
+      const {results:recoverable}=await q(`${select} WHERE ${whereScope} AND v.state='active'
+        AND v.policy_id IS NOT NULL AND v.diagnostic_request_id IS NULL AND v.cancelled_at IS NULL
+        AND v.report_digest IS NULL AND v.lease_until<=? AND v.interrupted_at IS NOT NULL
+        AND v.interruption_reason IN ('execution_stopped','lease_expired')
+        AND json_extract(v.snapshot,'$.recovery_of') IS NULL AND ${sourceCurrent}
+        AND EXISTS (SELECT 1 FROM verifier_policies p WHERE p.owner_id=v.owner_id AND p.namespace=v.namespace
+          AND p.repository=v.repository AND p.task_id=v.task_id AND p.id=v.policy_id AND p.expires_at>?)
+        AND NOT EXISTS (SELECT 1 FROM verifier_reviews successor WHERE successor.owner_id=v.owner_id
+          AND successor.namespace=v.namespace AND successor.repository=v.repository
+          AND json_extract(successor.snapshot,'$.recovery_of')=v.id)
+        ORDER BY v.updated_at,v.id LIMIT 4`,...args,now,now).all();
+      for (const prior of recoverable) {
+        const snapshot=JSON.stringify({...JSON.parse(prior.snapshot),recovery_of:prior.id,
+          previous_review_id:prior.id,trigger:'reverification'});
+        await q(`INSERT INTO verifier_reviews (owner_id,namespace,repository,id,task_id,task_version,attempt_id,
+          revision,policy_id,state,snapshot,updated_at,requested_at)
+          SELECT v.owner_id,v.namespace,v.repository,?,v.task_id,v.task_version,v.attempt_id,v.revision,
+            v.policy_id,'queued',?,?,? FROM verifier_reviews v WHERE ${whereScope} AND v.id=?
+          AND v.state='active' AND v.lease_until<=? AND v.report_digest IS NULL AND ${sourceCurrent}
+          AND NOT EXISTS (SELECT 1 FROM verifier_reviews other WHERE other.owner_id=v.owner_id AND other.namespace=v.namespace
+            AND other.repository=v.repository AND other.task_id=v.task_id AND other.task_version=v.task_version
+            AND other.attempt_id=v.attempt_id AND other.revision=v.revision AND other.cancelled_at IS NULL
+            AND (other.state='queued' OR (other.state='active' AND other.lease_until>?)))
+          ON CONFLICT DO NOTHING`,crypto.randomUUID(),snapshot,now,now,...args,prior.id,now,now).run();
+      }
       if(taskValidate) {
         const {results:repairs}=await q(`${select} WHERE ${whereScope} AND state='repair-required'
           AND policy_id IS NOT NULL AND ${sourceCurrent}

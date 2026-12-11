@@ -258,3 +258,32 @@ test('Verifier does not treat a correctly correlated RPC rejection as a transien
     {code:'ecc_rpc_denied'});
   assert.equal(sends,1);
 });
+
+test('a durable interrupted review waits out a transport outage without rerunning the model',async()=>{
+  const {runVerifierCycle}=await import('./ecc-verifier-worker.mjs');
+  const check={phase:'interrupt',receipt:'same-receipt',claim:{id:'same-review',lease_until:'2099-01-01T00:00:00Z'}};
+  let record=check, calls=0;
+  const options={store:{load:async()=>record,save:async value=>{record=value;}},
+    workerId:'worker',resolveWorkspace:async()=>assert.fail('No checkout retry'),execute:async()=>assert.fail('No model retry'),
+    transport:async value=>{
+      assert.deepEqual(value,{op:'interrupt',id:'same-review',receipt:'same-receipt',worker_id:'worker',reason:'execution_stopped'});
+      if(calls++===0) throw new TypeError('fetch failed');
+      return {accepted:true};
+    }};
+  assert.equal((await runVerifierCycle(options)).status,'receipt_deferred');
+  assert.deepEqual(record,check);
+  assert.equal((await runVerifierCycle(options)).status,'interrupted');
+  assert.equal(record.phase,'complete');
+});
+
+
+test('expired ambiguous native start releases only the expired receipt without replaying a review',async()=>{
+  const {runVerifierCycle}=await import('./ecc-verifier-worker.mjs');
+  let record={phase:'starting',receipt:'prior',claim:{id:'review',lease_until:'2000-01-01T00:00:00Z'}};
+  const result=await runVerifierCycle({workerId:'worker',store:{load:async()=>record,save:async v=>{record=v;}},
+    transport:async()=>assert.fail('No new dispatch from an ambiguous receipt'),
+    resolveWorkspace:async()=>assert.fail('No checkout'),execute:async()=>assert.fail('No native re-execution')});
+  assert.equal(result.status,'claim_expired');
+  assert.equal(record.phase,'complete');
+  assert.equal(record.review_id,'review');
+});

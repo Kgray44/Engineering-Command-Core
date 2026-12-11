@@ -284,3 +284,27 @@ test('non-repair reviews cannot gain native CI evidence from caller input or unr
   const {body:{claim:active}}=await run({op:'claim',receipt:crypto.randomUUID()},'worker');
   assert.equal(active.ci_source_repair,undefined);
 });
+
+test('an interrupted automatic review receives one scoped successor and rejects stale verdicts',async t=>{
+  const {run,sqlite}=fixture(t);
+  const worker_id=crypto.randomUUID(), receipt=crypto.randomUUID();
+  assert.equal((await run({op:'policy',task_id,mode:'independent',model:'gpt-6.2-sol',thinking:'medium',expires_at:60_000})).status,200);
+  const {body:{claim:first}}=await run({op:'claim',receipt,worker_id},'worker',1100);
+  assert.ok(first);
+  assert.equal((await run({op:'claim',receipt:crypto.randomUUID(),worker_id},'worker',1150)).body.claim,null);
+  const original={op:'interrupt',id:first.id,receipt,worker_id,reason:'execution_stopped'};
+  assert.equal((await run(original,'worker',1200)).body.accepted,true);
+  const nextReceipt=crypto.randomUUID();
+  const request={op:'claim',receipt:nextReceipt,worker_id};
+  const {body:{claim:next}}=await run(request,'worker',1300);
+  assert.ok(next);
+  assert.notEqual(next.id,first.id);
+  for(const k of ['task_id','attempt_id','revision','base_revision','spec_version','implementation_session']) assert.equal(next[k],first[k]);
+  assert.equal(next.recovery_of,first.id);
+  assert.equal(next.previous_review_id,first.id);
+  assert.equal((await run(request,'worker',1400)).body.claim.id,next.id);
+  assert.equal((await run({op:'report',id:first.id,receipt,report:successful()},'worker',1450)).status,409);
+  assert.equal((await run({...original,id:next.id,receipt:nextReceipt},'worker',1500)).body.accepted,true);
+  assert.equal((await run({op:'claim',receipt:crypto.randomUUID(),worker_id},'worker',1600)).body.claim,null);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) as n FROM verifier_reviews').get().n,2);
+});
