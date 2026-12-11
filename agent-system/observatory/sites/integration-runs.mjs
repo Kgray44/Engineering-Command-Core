@@ -1115,6 +1115,8 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
           ? success({ access, run: next }) : conflict();
       }
       if(!initialApproved)return errors(409,'Trusted Git inventory is required before PR-first publication.');
+      // Keep immutable initial evidence after later transfers/advances replace their temporary receipts.
+      if(scopedInitial)next.initial_scope_receipt=current.transfer.initial_receipt;
       const source=lane ? await github.initialRepairPullSource?.(sourceFor(current),lane) : frozen;
       if (!source?.available) return errors(409, source?.reason ?? 'The configured repair lane is unavailable');
       if (sourceFor(current).tree_sha && source.tree_sha !== sourceFor(current).tree_sha) return errors(409, 'The published tree differs from the reviewed repair');

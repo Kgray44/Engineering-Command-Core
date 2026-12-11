@@ -1420,6 +1420,8 @@ test('PR-first never transfers or creates a protected candidate branch without t
   assert.equal(writes,0);
   branchExists=true;
   assert.equal((await worker('integration_report',31_007,{...input,expected_version:begun.version,status:'submitted'})).body.run.transfer.status,'verified');
-  assert.equal((await tick(62_010)).body.run.pr_number,17);
+  const published=(await tick(62_010)).body.run;
+  assert.equal(published.pr_number,17);
+  assert.deepEqual(published.initial_scope_receipt,begun.transfer.initial_receipt);
   assert.equal(writes,1);
 });
