@@ -117,6 +117,38 @@ test('structured advisory findings preserve exact scope and cannot replace a blo
   assert.doesNotMatch(sqlite.prepare('SELECT report FROM verifier_reviews WHERE id=?').get(key.id).report,/fixture-secret/);
 });
 
+test('a bounded real rejection with checkout-wide Git inventory is accepted, not mistaken for an invalid report', async t=>{
+  const {run,sqlite}=fixture(t);
+  const key=await claim(run);
+  const report=successful();
+  report.outcome='repair-required';
+  const failed=report.criteria[0];
+  Object.assign(failed,{status:'failed',finding:'A reverse sub-millisecond interval is treated as measured zero.',
+    repair:'Compare fractional endpoints exactly and add a reverse-interval fixture.'});
+  failed.evidence=[
+    {type:'artifact',path:'.',detail:'git diff --name-status confirmed only the scoped script and test changed.'},
+    {type:'test',path:'scripts/aerynth-ci.test.mjs:191',detail:'Reproduced the incorrect zero in the focused CLI fixture.'},
+  ];
+  const result=await run({op:'report',...key,report},'worker',1200);
+  assert.equal(result.status,200,JSON.stringify(result.body));
+  assert.equal(result.body.review.outcome,'repair-required');
+  for (const bad of [
+    {type:'artifact',path:'../outside'},
+    {type:'artifact',path:'/outside'},
+    {type:'artifact',path:'C:/outside'},
+    {type:'artifact',path:'fixtures/./wrong'},
+    {type:'test',path:'.'},
+    {type:'native',path:'.'},
+  ]) {
+    const invalid={...report,criteria:[{...failed,evidence:[{...bad,detail:'Invalid evidence reference'}]}]};
+    assert.equal((await run({op:'report',...key,report:invalid},'worker',1100)).status,400);
+  }
+  const row=sqlite.prepare('SELECT state,report FROM verifier_reviews WHERE id=?').get(key.id);
+  assert.equal(row.state,'repair-required');
+  assert.deepEqual(JSON.parse(row.report).criteria[0].evidence,failed.evidence);
+});
+
+
 test('a worker interruption releases its claim and cannot become application evidence',async t=>{
   const {run,sqlite}=fixture(t);
   const worker_id=crypto.randomUUID(), receipt=crypto.randomUUID();
@@ -228,7 +260,8 @@ test('bounded repairs reuse the same Task and prior conversation, with distinct 
   const receipt=crypto.randomUUID();
   const {claim}= (await transport({op:'claim',receipt},'worker')).body;
   const report={...successful(),outcome:'repair-required',criteria:[{id:'proof-1',status:'failed',
-    finding:'Missing edge case',repair:'Add tested behavior for a zero input.',evidence:[]}]};
+    finding:'Missing edge case',repair:'Add tested behavior for a zero input.',
+    evidence:[{type:'artifact',path:'.',detail:'Git inventory of the whole pinned checkout confirms the relevant change set.'}]}]};
   assert.equal((await transport({op:'report',id:claim.id,receipt,report},'worker')).status,200);
   assert.equal((await transport({op:'claim',receipt:crypto.randomUUID()},'worker')).status,200);
   const after=JSON.parse(sqlite.prepare('SELECT engine FROM proposals').get().engine);
