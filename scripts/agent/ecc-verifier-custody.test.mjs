@@ -114,6 +114,64 @@ test('linked source requires the exact active lifecycle marker, branch and trust
   assert.equal(git(result.cwd,'rev-parse','HEAD^{tree}'),f.tree);
   await assert.rejects(readFile(join(result.cwd,'.voyagewright-workspace.json')),{code:'ENOENT'});
 });
+for (const scenario of ['complete','missing','wrong-scope','linked-cache']) {
+  test('registered VoyageWright partial store requires full offline closure: '+scenario, async t=>{
+    const f=await fixture(t);
+    const voyage='Kgray44/treasurehuntSoT', scoped=scenario==='wrong-scope'?repository:voyage;
+    const common=join(f.workspace,'.git'), linkedTask='task_00000000-0000-4000-8000-000000000033';
+    const linked=join(f.sourceRoot,linkedTask), branch='codex/aads-task-'+linkedTask.slice(5);
+    const registryPath=join(f.sourceRoot,'registry.json');
+    git(f.workspace,'worktree','add','-b',branch,linked,f.revision);
+    const row={path:linked,task:linkedTask,id:'test-voyage-closure',token:'fixture-only-owner',kind:'worktree',state:'ACTIVE',branch};
+    await writeFile(registryPath,JSON.stringify({config:{repository:scoped,commonDir:common},records:[row]}));
+    await writeFile(join(linked,'.voyagewright-workspace.json'),JSON.stringify(row));
+    if(scenario==='missing') {
+      const blob=git(f.workspace,'rev-parse',f.revision+':item.txt');
+      await rm(join(common,'objects',blob.slice(0,2),blob.slice(2)));
+    }
+    const packDir=join(common,'objects','pack');
+    const pack=(await readdir(packDir)).find(name=>name.endsWith('.pack'));
+    assert.ok(pack);
+    const marker=join(packDir,pack.replace(/\.pack$/,'.promisor'));
+    await writeFile(marker,'', {flag:'wx'});
+    if(scenario==='complete') {
+      const graphs=join(common,'objects','info','commit-graphs');
+      await mkdir(graphs);
+      await writeFile(join(graphs,'commit-graph-chain'),'not trusted as Git object evidence');
+    }
+    if(scenario==='linked-cache') await symlink(f.upstream,join(common,'objects','info','commit-graphs'),'junction');
+    git(f.workspace,'config','remote.origin.promisor','true');
+    git(f.workspace,'remote','set-url','origin','https://must-not-contact.invalid/never');
+    const telemetry=[];
+    const run=async(bin,args,options)=>{
+      assert.equal(options.env.GIT_NO_LAZY_FETCH,'1');
+      assert.ok(args.includes('protocol.allow=never'));
+      const cwd=args[args.indexOf('-C')+1];
+      assert.ok(cwd.startsWith(f.targetRoot));
+      telemetry.push(args.slice(args.indexOf('-C')+2));
+      return promisify(execFile)(bin,args,options);
+    };
+    const options={...f.options,application:scoped===voyage?'voyagewright':'aetherwake',
+      repository:scoped,registryPath,claim:{...f.claim,repository:scoped,task_id:linkedTask},run};
+    if(scenario!=='complete') {
+      await assert.rejects(prepareVerifierCustody(options),scenario==='missing'?/Git|unsafe path/i:scenario==='linked-cache'?/linked Git object/i:/promisor/i);
+      assert.ok(!telemetry.some(args=>args[0]==='fetch'));
+      assert.deepEqual(await readdir(join(f.targetRoot,options.application)),[]);
+    } else {
+      const result=await prepareVerifierCustody(options);
+      assert.equal(git(result.cwd,'rev-parse','HEAD^{tree}'),f.tree);
+      assert.equal(git(result.cwd,'remote'),'');
+      assert.ok(!(await readdir(join(result.cwd,'.git','objects','pack'))).some(name=>name.endsWith('.promisor')));
+      await assert.rejects(readFile(join(result.cwd,'.git','objects','info','alternates')),{code:'ENOENT'});
+      assert.equal(await readFile(marker,'utf8'),'');
+      assert.equal(git(f.workspace,'config','remote.origin.promisor'),'true');
+      const sealedPacks=join(result.cwd,'.git','objects','pack');
+      await writeFile(join(sealedPacks,'unexpected.promisor'),'');
+      await assert.rejects(prepareVerifierCustody(options),/independent clean detached checkout/i);
+
+    }
+  });
+}
 test('rejects committed gitlinks, leaves no partial snapshot, and ignores ambient Git routing', async t=>{
   const f=await fixture(t);
   git(f.workspace,'update-index','--add','--cacheinfo','160000,'+f.base+',linked-component');
