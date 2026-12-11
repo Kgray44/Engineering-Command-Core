@@ -1063,7 +1063,8 @@ test('a retained same-PR lane cannot enroll a second run for a continued Task', 
   assert.equal((await call({op:'start',operation_id:uuid(),task_id:other.id})).status,201);
 });
 
-test('delivery polling keeps the original PR and requires the fresh exact repair receipt', async t => {
+for(const cause of ['native CI','Verifier'])test('delivery polling keeps the original PR after '+cause+' and requires the fresh exact repair receipt', async t => {
+  const byVerifier=cause==='Verifier', rejectedReview=uuid(), stagedPolicy=uuid(), reportDigest='f'.repeat(64);
   const repaired=sha('e'), tree=sha('f'), landed=sha('c'), now=Date.now();
   let submissions=0, landedReads=0, observedMerge=false, proofFrozen=false, repairPublished=false, allowed=true;
   const {call,db}=setup(t,{
@@ -1097,31 +1098,63 @@ test('delivery polling keeps the original PR and requires the fresh exact repair
   const state={state:'verifying',attempts:[
     {...attempt,state:'checkpointed',session_id:sessionId},
     {...attempt,id:nextId,state:'verifying',executor:'codex',session_id:sessionId,revision:head,candidate_revision:repaired,finished_at}
-  ],ci_source_repair:{integration_id:original.id,pr_number:5,revision:head,base_sha:base,paths:['src/fixture.mjs']},
+  ],...(byVerifier?{feedback_origin:'verifier',verifier_repairs:[{review_id:rejectedReview,report_digest:reportDigest,revision:head}]}:
+    {ci_source_repair:{integration_id:original.id,pr_number:5,revision:head,base_sha:base,paths:['src/fixture.mjs']}}),
     event:{operation_id:uuid()}};
   const record={id,repository:repo.full_name,owner_acceptance:'not_reviewed'};
   db.prepare('UPDATE proposals SET record=?,engine=?,version=2 WHERE task_id=?').run(JSON.stringify(record),JSON.stringify(state),id);
   const delivered={...original,version:2,head_sha:head,pr_number:5,state:'blocked',
     task:{...original.task,authorization:'scoped_independent_verifier',delivery_task_version:1,tree_sha:sha('9')},
-    policy:{...original.policy,approval:'verified_delivery_defaults'},published_branch:'aads/repair-pr/'+original.id,
-    same_pull_lane:{ruleset_id:77},evidence:{base_sha:base,reason:'ci_failure',observed_head:head}};
+    policy:{...original.policy,approval:'verified_delivery_defaults',...(byVerifier?{sequence:'pr_first',verifier_policy_id:stagedPolicy}:{})},
+    published_branch:'aads/repair-pr/'+original.id,same_pull_lane:{ruleset_id:77},
+    evidence:{base_sha:base,reason:byVerifier?'ci_pending':'ci_failure',observed_head:head},...(byVerifier?{publication:{tree_sha:sha('9')}}:{})};
   db.prepare('UPDATE integration_runs SET record=?,head_sha=?,pr_number=?,state=?,version=?,updated_at=?,event=? WHERE id=?')
     .run(JSON.stringify(delivered),head,5,'blocked',2,finished_at,JSON.stringify({operation_id:uuid()}),original.id);
   const access={automatic_delivery_enabled:true,automatic_delivery_tasks:[id],publish_enabled:true,merge_enabled:true,transfer_enabled:true,
     automatic_delivery_since:new Date(now-300_000).toISOString(),
-    automatic_delivery_verifier_grant:{task_id:id,repository:repo.full_name,spec_version:1,lane_ruleset_id:77,expires_at:now+240_000}};
+    automatic_delivery_verifier_grant:{task_id:id,repository:repo.full_name,spec_version:1,lane_ruleset_id:77,expires_at:now+240_000,
+      ...(byVerifier?{verifier_continuation_paths:['src/fixture.mjs']}:{})}};
+  const allowlist=access.automatic_delivery_verifier_grant.verifier_continuation_paths;
+  const bound={integration_id:original.id,pr_number:5,head_sha:head,base_sha:base,lane_ruleset_id:77};
+  const oldSnapshot={purpose:'full',base_revision:base,spec_version:1,revision:head,implementation_session:sessionId,published_binding:bound};
+  const putRejected=(snapshot=oldSnapshot,digest=reportDigest)=>{
+    db.prepare(`INSERT OR REPLACE INTO verifier_reviews(owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,policy_id,state,snapshot,report,report_digest,updated_at)
+      VALUES (?,?,?,?,?,?,?,?,?,'repair-required',?,?,?,?)`).run(owner,'live',repo.full_name,rejectedReview,id,1,attempt.id,head,stagedPolicy,
+      JSON.stringify(snapshot),JSON.stringify({outcome:'repair-required',session_id:uuid(),criteria:[{status:'failed',repair:'Complete the feature'}]}),digest,now);
+  };
+  if(byVerifier){
+    db.prepare('INSERT INTO verifier_policies (owner_id,namespace,repository,task_id,id,configuration,expires_at) VALUES(?,?,?,?,?,?,?)')
+      .run(owner,'live',repo.full_name,id,stagedPolicy,JSON.stringify({delivery_sequence:'pr_first',max_repairs:1}),now+240_000);
+    putRejected();
+  }
   const tick=(offset)=>call({op:'delivery_tick',operation_id:uuid()},owner,'live',true,{access,worker:true,deliveryWorker:true,now:now+offset});
-  const snapshot={base_revision:head,spec_version:1,revision:repaired,implementation_session:sessionId};
+  const snapshot={base_revision:head,spec_version:1,revision:repaired,implementation_session:sessionId,
+    ...(byVerifier?{purpose:'full',published_binding:bound}:{})};
   const report={outcome:'passed',session_id:uuid(),tree};
-  const put=(review)=>db.prepare('INSERT INTO verifier_reviews (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,state,snapshot,report,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
-    .run(owner,'live',repo.full_name,review,id,2,nextId,repaired,'passed',JSON.stringify(snapshot),JSON.stringify(report),now);
+  const put=(review)=>db.prepare('INSERT INTO verifier_reviews (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,policy_id,state,snapshot,report,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)')
+    .run(owner,'live',repo.full_name,review,id,2,nextId,repaired,byVerifier?stagedPolicy:null,'passed',JSON.stringify(snapshot),JSON.stringify(report),now);
   assert.equal((await tick(0)).body.step,null);
   put(uuid());
   db.prepare('UPDATE verifier_reviews SET task_version=1 WHERE task_id=?').run(id);
   assert.equal((await tick(0)).body.step,null);
-  db.prepare('DELETE FROM verifier_reviews WHERE task_id=?').run(id);
-  db.prepare('DELETE FROM verifier_reviews WHERE task_id=?').run(id);
+  db.prepare('DELETE FROM verifier_reviews WHERE task_id=? AND revision=?').run(id,repaired);
   put(reviewId);
+  if(byVerifier) {
+    delete access.automatic_delivery_verifier_grant.verifier_continuation_paths;
+    assert.equal((await tick(0)).body.step,null,'a Verifier verdict without owner-scoped changed paths cannot advance a PR');
+    access.automatic_delivery_verifier_grant.verifier_continuation_paths=allowlist;
+    putRejected({...oldSnapshot,published_binding:{...bound,pr_number:6}});
+    assert.equal((await tick(0)).body.step,null);
+    putRejected({...oldSnapshot,purpose:'completion'});
+    assert.equal((await tick(0)).body.step,null);
+    putRejected(oldSnapshot,'1'.repeat(64));
+    assert.equal((await tick(0)).body.step,null);
+    putRejected();
+    db.prepare('UPDATE verifier_reviews SET snapshot=? WHERE id=?')
+      .run(JSON.stringify({...snapshot,published_binding:{...bound,head_sha:repaired}}),reviewId);
+    assert.equal((await tick(0)).body.step,null,'fresh review must be for the same confirmed PR and previous head');
+    db.prepare('UPDATE verifier_reviews SET snapshot=? WHERE id=?').run(JSON.stringify(snapshot),reviewId);
+  }
   assert.equal((await tick(0)).body.step,'queue_repair_proof');
   const worker_id=uuid();
   const worker=(op,offset,fields={})=>call({op,operation_id:uuid(),worker_id,...fields},owner,'live',true,

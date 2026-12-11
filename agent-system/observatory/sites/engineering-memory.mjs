@@ -128,7 +128,8 @@ function lessonSource(review) {
   if (!review || !['repair-required','passed'].includes(review.state) || !isRevision(review.revision)) return null;
   const report = parse(review.report);
   if (!isRevision(report.tree) || !Array.isArray(report.criteria)) return null;
-  return {...review,report,snapshot:parse(review.snapshot)};
+  const snapshot=parse(review.snapshot);
+  return (snapshot.purpose??'full')==='full'?{...review,report,snapshot}:null;
 }
 
 function validRepairPair(failed, passed) {

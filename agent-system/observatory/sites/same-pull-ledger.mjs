@@ -14,8 +14,14 @@ function sameTaskBinding(run, binding) {
     binding.task_version>task.delivery_task_version && binding.retained_branch==='codex/aads-task-'+task.id.slice(5);
 }
 export function reserveSamePullAdvance({run,source,grant,observation,now,operation_id}) {
+  const verifier=source?.authority?.kind==='verifier_continuation';
   if (!run || !source || !grant || !observation || run.same_pull_advance || run.stopped ||
-      run.state!=='blocked' || run.evidence?.reason!=='ci_failure' ||
+      (verifier ? !['checking','merge_ready','blocked'].includes(run.state)||
+        !['pr_first','completion_first'].includes(run.policy?.sequence)||
+        source.authority.policy_id!==run.policy.verifier_policy_id||
+        !uuid.test(source.authority.rejected_review_id??'')||
+        !/^[a-f0-9]{64}$/u.test(source.authority.report_digest??'') :
+        run.state!=='blocked'||run.evidence?.reason!=='ci_failure') ||
       (run.merge_attempt && !settledMerge.has(run.merge_attempt.status)) ||
       !Number.isFinite(now) || !Number.isFinite(grant.expires_at) || now>=grant.expires_at ||
       typeof operation_id!=='string' || !operation_id ||
@@ -37,7 +43,8 @@ export function reserveSamePullAdvance({run,source,grant,observation,now,operati
   return {...run,same_pull_advance:{status:'reserved',operation_id, prior:run.head_sha, base:grant.base_sha,
     candidate:source.candidate_sha, tree:source.tree_sha, repair_id:source.id, review_id:source.review_id,
     task_id:source.task_id,task_version:source.task_version,attempt_id:source.attempt_id,
-    retained_branch:source.retained_branch,proof_branch:source.proof_branch, lane_ruleset_id:grant.lane_ruleset_id, pr_number:run.pr_number, branch:run.published_branch}};
+    retained_branch:source.retained_branch,proof_branch:source.proof_branch, lane_ruleset_id:grant.lane_ruleset_id, pr_number:run.pr_number,
+    branch:run.published_branch,...(verifier?{authority:{...source.authority}}:{})}};
 }
 
 // Readback can settle an already issued write, but never authorizes another.

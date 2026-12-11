@@ -657,7 +657,8 @@ export function VerifierRunProfile({
       </span><Status value={run.outcome ?? run.state}/></div>
       <Heading ref={title} tabIndex={primaryHeading ? -1 : undefined}>{run.title ?? run.task_id}</Heading>
       <div className="vr-run-subtitle">
-        <span>{run.diagnostic ? 'Diagnostic reverification' : 'Independent candidate verification'}</span>
+        <span>{run.purpose==='custody'?'Git custody only':run.purpose==='completion'?'Pre-PR completion check':
+          run.diagnostic?'Diagnostic reverification':'Independent candidate verification'}</span>
         <span>{run.trigger ? label(run.trigger) : 'Trigger unknown'}</span>
         {run.project_name && <span>{run.project_name}{run.subproject_name ? ' / ' + run.subproject_name : ''}</span>}
         <a className="text-button" href={taskHref(run.task_id)}>Open Task <ArrowRight size={14} aria-hidden="true"/></a>

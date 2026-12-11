@@ -55,7 +55,16 @@ test('authorized historical review retains its failure when worker is unavailabl
 });
 
 test('analytics count actual outcomes and leave missing timings unknown', async t => {
-  const {stage} = await fixture(t);
+  const {stage,sqlite} = await fixture(t);
+  for(const purpose of ['custody','completion']) {
+    const id=crypto.randomUUID();
+    const snapshot={purpose,criteria:[],revision:head,base_revision:base,title:'Pre-publication fixture'};
+    const report={outcome:purpose==='custody'?'custody-sealed':'passed',tree:head,criteria:[]};
+    sqlite.prepare(`INSERT INTO verifier_reviews (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,state,snapshot,report,updated_at)
+      VALUES ('synthetic-staging-owner','live',?,?,?,?,?,?,'passed',?,?,?)`).run(repository,id,taskId,2,attempt,head,JSON.stringify(snapshot),JSON.stringify(report),now);
+    const detail=await stage.run('/api/verifier/v1?run_id='+id);
+    assert.equal(detail.body.review.purpose,purpose);
+  }
   const {body} = await stage.run('/api/verifier/v1?view=dashboard');
   assert.equal(body.metrics.total,1);
   assert.equal(body.metrics.failed,1);

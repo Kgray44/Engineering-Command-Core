@@ -1,6 +1,6 @@
 import { taskOperation } from './task-engine.mjs';
 import { reserveSamePullAdvance, settleSamePullAdvance } from './same-pull-ledger.mjs';
-import { resolveReviewedTaskRepair } from './same-pull-verifier.mjs';
+import { allowedVerifierContinuationPaths, resolvePublishedVerifierRepair, resolveReviewedTaskRepair } from './same-pull-verifier.mjs';
 import { deliveryPolicy, nextDeliveryAction } from './delivery-policy.mjs';
 import { exactPRFirstGrant, reviewPurposeSQL } from './verifier-delivery-phase.mjs';
 import { isRevision, REPO } from './github.mjs';
@@ -70,9 +70,11 @@ function configuredVerifierGrant(value) {
     const grant=JSON.parse(value);
     if (!grant || !taskId(grant.task_id) || typeof grant.repository!=='string' ||
       !/^[\w.-]+\/[\w.-]+$/.test(grant.repository) || !positive(grant.spec_version) ||
-      !positive(grant.expires_at) || (grant.lane_ruleset_id!==undefined&&!positive(grant.lane_ruleset_id))) return null;
+      !positive(grant.expires_at) || (grant.lane_ruleset_id!==undefined&&!positive(grant.lane_ruleset_id))||
+        (grant.verifier_continuation_paths!==undefined&&!allowedVerifierContinuationPaths(grant.verifier_continuation_paths))) return null;
     return {task_id:grant.task_id,repository:grant.repository,spec_version:grant.spec_version,expires_at:grant.expires_at,
-      ...(grant.lane_ruleset_id===undefined ? {} : {lane_ruleset_id:grant.lane_ruleset_id})};
+      ...(grant.lane_ruleset_id===undefined ? {} : {lane_ruleset_id:grant.lane_ruleset_id}),
+      ...(grant.verifier_continuation_paths===undefined?{}:{verifier_continuation_paths:[...grant.verifier_continuation_paths]})};
   } catch { return null; }
 }
 
@@ -254,7 +256,7 @@ function matchesReviewedRepairBase(run,advance) {
     evidence.observed_head===advance.candidate && evidence.tree_sha===advance.tree && isRevision(evidence.merged_sha);
 }
 
-async function observedRepairReview({query,scope,run,row,grant}) {
+async function observedRepairReview({query,scope,run,row,grant,now}) {
   const recorded=run.reviewed_source, advance=run.same_pull_advance;
   if(!grant || grant.task_id!==run.task?.id || run.task.authorization!=='scoped_independent_verifier' ||
       !positive(grant.lane_ruleset_id) || grant.lane_ruleset_id!==run.same_pull_lane?.ruleset_id ||
@@ -262,19 +264,28 @@ async function observedRepairReview({query,scope,run,row,grant}) {
       !isRevision(advance.base) || !matchesReviewedRepairBase(run,advance) ||
       run.published_branch!=='aads/repair-pr/'+run.id ||
       recorded?.id!==run.task.id || recorded.task_version!==row?.version) return null;
-  const proof=await resolveReviewedTaskRepair({query,scope,row,run:{...run,head_sha:advance.prior},specVersion:grant.spec_version});
+  const original={...run,head_sha:advance.prior};
+  const proof=advance.authority?.kind==='verifier_continuation'?
+    await resolvePublishedVerifierRepair({query,scope,row,run:original,grant,now,base:advance.base}):
+    await resolveReviewedTaskRepair({query,scope,row,run:original,specVersion:grant.spec_version});
   return proof && proof.review_id===recorded.review_id && proof.id===recorded.repair_id &&
     proof.attempt_id===recorded.attempt_id && proof.candidate_sha===run.head_sha &&
-    proof.retained_branch===recorded.branch && proof.tree_sha===recorded.tree_sha && proof.tree_sha===advance.tree
+    proof.retained_branch===recorded.branch && proof.tree_sha===recorded.tree_sha && proof.tree_sha===advance.tree &&
+    JSON.stringify(proof.authority??null)===JSON.stringify(advance.authority??null)
     ? {revision:proof.candidate_sha,tree:proof.tree_sha} : null;
 }
 
-async function pendingRepairProof({query,scope,run,row,grant}) {
-  if (!grant || !row || run?.stopped || run?.state!=='blocked'||run.evidence?.reason!=='ci_failure'||
+async function pendingRepairProof({query,scope,run,row,grant,now}) {
+  if (!grant || !row || run?.stopped ||
       run.task?.authorization!=='scoped_independent_verifier'||grant.task_id!==run.task.id||
       !positive(grant.lane_ruleset_id)||grant.lane_ruleset_id!==run.same_pull_lane?.ruleset_id||
       run.published_branch!=='aads/repair-pr/'+run.id||!positive(run.pr_number)||run.merge_attempt) return null;
-  const cause=JSON.parse(row.engine).ci_source_repair;
+  const engine=JSON.parse(row.engine);
+  if(engine.feedback_origin==='verifier'&&isStaged(run.policy.sequence)&&
+    ['checking','merge_ready','blocked'].includes(run.state)&&run.evidence?.observed_head===run.head_sha)
+    return resolvePublishedVerifierRepair({query,scope,run,row,grant,now});
+  if(run.state!=='blocked'||run.evidence?.reason!=='ci_failure')return null;
+  const cause=engine.ci_source_repair;
   if(!cause||cause.integration_id!==run.id||cause.pr_number!==run.pr_number||cause.revision!==run.head_sha||
       cause.base_sha!==run.evidence.base_sha||!Array.isArray(cause.paths)||!cause.paths.length||
       cause.paths.length>12||!cause.paths.every(repairablePath))return null;
@@ -303,7 +314,11 @@ async function tickDelivery(context) {
           AND json_extract(i.record,'$.published_branch')='aads/repair-pr/' || i.id
           AND json_extract(i.record,'$.reviewed_source.attempt_id')=json_extract(p.engine,'$.attempts[#-1].id')) OR
         (json_type(i.record,'$.same_pull_lane.ruleset_id')='integer'
-          AND i.id=json_extract(p.engine,'$.ci_source_repair.integration_id')))
+          AND i.id=json_extract(p.engine,'$.ci_source_repair.integration_id'))
+        OR (json_extract(i.record,'$.policy.sequence') IN ('pr_first','completion_first') AND i.pr_number>0
+          AND json_extract(p.engine,'$.feedback_origin')='verifier'
+          AND i.task_attempt_id=json_extract(p.engine,'$.attempts[#-2].id')
+          AND i.head_sha=json_extract(p.engine,'$.attempts[#-1].revision')))
     WHERE p.owner_id=? AND p.namespace=? AND json_extract(p.record,'$.repository')=?
       AND ((json_extract(p.record,'$.owner_acceptance')='accepted' AND json_extract(p.engine,'$.state')='completed'
         AND json_extract(p.engine,'$.accepted_at')>=?) OR
@@ -327,7 +342,7 @@ async function tickDelivery(context) {
           'reconcile_repair_proof':null) :
         !run.transfer||run.transfer.kind===undefined?'queue_repair_proof':null;
       if(!stage||(!settings.auto_pr&&stage!=='refresh'))continue;
-      if(stage!=='refresh'&&!await pendingRepairProof({query,scope:args,run,row,grant}))continue;
+      if(stage!=='refresh'&&!await pendingRepairProof({query,scope:args,run,row,grant,now}))continue;
       const response=await integrationOperation({...context,worker:false,automation:{repairPhase:true},
         body:{op:stage,id:run.id,expected_version:run.version,operation_id:body.operation_id}});
       return response.status<300?success({step:stage,run:response.body.run}):response;
@@ -337,7 +352,7 @@ async function tickDelivery(context) {
       stagedPolicy?.sequence!==run.policy.sequence)) continue;
     if(stagedPolicy&&!activeSequence(stagedPolicy,access,task,repository,now)) continue;
     const review=(current,activeGrant,purpose='full')=>run?.same_pull_advance?.status==='observed' ?
-      observedRepairReview({query,scope:args,run,row:current,grant:activeGrant}) :
+      observedRepairReview({query,scope:args,run,row:current,grant:activeGrant,now:clock()}) :
       deliveryReview(query,args,current,task,{purpose,policyId:stagedPolicy?.id??null});
     const full=(!stagedPolicy||run?.pr_number)?await review(row,grant):null;
     // Collect post-PR CI observations without treating a completion pass as
@@ -602,7 +617,7 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
   if (merged(current)) return errors(409, 'The integration already has verified merge evidence');
   const repairWork=current.transfer?.kind==='repair_proof'||current.transfer?.kind==='repair_advance';
   const currentProof=async()=>pendingRepairProof({query,scope:[owner,namespace,repository],run:current,
-    row:await candidateRow(current.task?.id),grant:activeVerifierGrant(access,repository,clock())});
+    row:await candidateRow(current.task?.id),grant:activeVerifierGrant(access,repository,clock()),now:clock()});
   const sourceView=proof=>({id:proof.task_id,head_sha:proof.candidate_sha,parent_sha:proof.head_sha,
     branch:proof.retained_branch,tree_sha:proof.tree_sha});
   const exactProof=(a,b)=>!!a && !!b && JSON.stringify(a)===JSON.stringify(b);
@@ -689,7 +704,7 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
     const latest=await candidateRow(current.task.id);
     if(current.same_pull_advance?.status==='observed') return !!(automation &&
       await observedRepairReview({query,scope:[owner,namespace,repository],row:latest,run:current,
-        grant:activeVerifierGrant(access,repository,clock())}));
+        grant:activeVerifierGrant(access,repository,clock()),now:clock()}));
     if (current.task.authorization!=='scoped_independent_verifier')
       return acceptedCandidate(latest,repository)?.attempt_id===current.task.attempt_id;
     if (!automation && !deliveryWorker) return false;

@@ -344,6 +344,9 @@ test('completion-first policy pins purpose, then separately assesses the exact p
   assert.notEqual(second.body.claim.id,first.body.review.id);
   assert.equal(second.body.claim.revision,revision);
   assert.equal(second.body.claim.attempt_id,attempt_id);
+  assert.equal(second.body.claim.published_binding.integration_id,runId);
+  assert.equal(second.body.claim.published_binding.pr_number,7);
+  assert.equal(second.body.claim.published_binding.head_sha,revision);
 });
 test('PR-first custody cannot report a semantic pass or start a full review before publication',async t=>{
   const {run,sqlite}=fixture(t);
@@ -371,4 +374,46 @@ test('PR-first custody cannot report a semantic pass or start a full review befo
   assert.equal(reported.body.review.outcome,'custody-sealed');
   assert.notEqual(reported.body.review.outcome,'passed');
   assert.equal((await scoped({op:'claim',receipt:crypto.randomUUID(),worker_id,supports_custody:true},'worker',1205)).body.claim,null);
+});
+
+test('a published full Verifier rejection continues the same Task only with the current authorized lane and paths',async t=>{
+  const {run,sqlite,task,engine}=fixture(t);
+  engine.executor='codex'; engine.event={operation_id:crypto.randomUUID()}; task.prerequisites={task_ids:[],capabilities:[]};
+  Object.assign(engine.attempts[0],{branch:'codex/aads-task-'+task_id.slice(5),finished_at:'2026-12-10T00:00:01Z'});
+  sqlite.prepare('UPDATE proposals SET record=?,engine=?,version=2').run(JSON.stringify(task),JSON.stringify(engine));
+  const grant={task_id,repository,spec_version:2,lane_ruleset_id:73,expires_at:99_999};
+  const reviewDeliveryAccess={automatic_delivery_enabled:true,automatic_delivery_tasks:[task_id],publish_enabled:true,automatic_delivery_verifier_grant:grant};
+  const transport=(body,actor='owner',now=1000)=>run(body,actor,now,{taskValidate:()=>true,reviewDeliveryAccess});
+  assert.equal((await transport({op:'policy',task_id,mode:'independent',max_repairs:1,expires_at:60_000})).body.policy.delivery_sequence,'pr_first');
+  const policyId=sqlite.prepare('SELECT id FROM verifier_policies').get().id;
+  const integration_id=crypto.randomUUID(), pr_number=7;
+  const integration={id:integration_id,repository,head_sha:revision,pr_number,state:'checking',publication:{tree_sha:tree},
+    published_branch:'aads/repair-pr/'+integration_id,same_pull_lane:{ruleset_id:grant.lane_ruleset_id},
+    evidence:{base_sha:base,observed_head:revision},
+    policy:{approval:'verified_delivery_defaults',sequence:'pr_first',verifier_policy_id:policyId},
+    task:{id:task_id,attempt_id,delivery_task_version:2,tree_sha:tree}};
+  sqlite.prepare("INSERT INTO integration_runs(owner_id,namespace,id,task_id,task_attempt_id,head_sha,pr_number,state,version,updated_at,record,event) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
+    .run('owner','live',integration_id,task_id,attempt_id,revision,pr_number,'checking',1,new Date(1000).toISOString(),JSON.stringify(integration),JSON.stringify({operation_id:crypto.randomUUID()}));
+  const receipt=crypto.randomUUID();
+  const {body:{claim}}=await transport({op:'claim',receipt},'worker',1200);
+  assert.equal(claim.purpose,'full');
+  assert.deepEqual(claim.published_binding,{integration_id,pr_number,head_sha:revision,base_sha:base,lane_ruleset_id:73});
+  const report={...successful(),outcome:'repair-required',criteria:[{id:'proof-1',status:'failed',
+    finding:'Feature absent',repair:'Finish the existing assigned behavior.',evidence:[]}]};
+  assert.equal((await transport({op:'report',id:claim.id,receipt,report},'worker',1201)).status,200);
+  const recheck=now=>transport({op:'claim',receipt:crypto.randomUUID()},'worker',now);
+  const state=()=>JSON.parse(sqlite.prepare('SELECT engine FROM proposals').get().engine);
+  await recheck(1202);
+  assert.equal(state().state,'verifying','a full finding alone grants no published-lane continuation');
+  grant.verifier_continuation_paths=['src/example.mjs'];
+  await recheck(1203);
+  assert.equal(state().state,'queued');
+  assert.equal(state().resume_attempt_id,attempt_id);
+  assert.equal(state().attempts[0].session_id,session_id);
+  assert.equal(state().followup_revision,revision);
+  assert.equal(state().verifier_repairs[0].review_id,claim.id);
+  assert.equal(state().ci_source_repair,undefined);
+  await recheck(1204);
+  assert.equal(state().verifier_repairs.length,1,'the same finding cannot enqueue twice');
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM integration_runs').get().n,1);
 });
