@@ -1026,7 +1026,10 @@ test('refresh reconciles a reserved repair on the same PR without invoking a mer
   });
   const created=(await call(start())).body.run;
   const branch='aads/repair-pr/'+created.id, operation_id=uuid();
-  const seeded={...created,version:created.version+1,published_branch:branch,same_pull_advance:{status:'reserved',operation_id,pr_number:5,
+  const taskId='task_'+uuid();
+  const seeded={...created,task:{id:taskId,attempt_id:'attempt_'+uuid(),delivery_task_version:2},
+    version:created.version+1,published_branch:branch,same_pull_advance:{status:'reserved',operation_id,pr_number:5,
+    task_id:taskId,task_version:3,attempt_id:'attempt_'+repairId,retained_branch:'codex/aads-task-'+taskId.slice(5),
     prior:head,base,candidate,tree,repair_id:repairId,review_id:uuid(),branch,proof_branch:proof,lane_ruleset_id:77}};
   db.prepare('UPDATE integration_runs SET record=?,version=?,event=? WHERE id=?').run(JSON.stringify(seeded),seeded.version,JSON.stringify({operation_id}),created.id);
   assert.equal((await call(change(seeded,'stop'))).status,409);
