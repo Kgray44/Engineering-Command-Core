@@ -347,6 +347,7 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.setViewportSize({width:390,height:844});
   await askTrigger.click();
   await dialog.getByRole('heading',{name:'Start with Synthetic delivery',exact:true}).waitFor();
+  await page.waitForFunction(()=>document.querySelector('.ecc-ask-dialog')?.dataset.phase==='open');
   assert.equal(await dialog.evaluate(node=>{
     const rect=node.getBoundingClientRect();
     return rect.left>=0&&rect.right<=window.innerWidth&&rect.top>=0&&rect.bottom<=window.innerHeight;
@@ -449,11 +450,17 @@ test('Command Center navigation and owner Memory controls work through a real de
   await capture('attention-explanation');
 
   await askTrigger.click();
+  await dialog.getByRole('button',{name:'New chat',exact:true}).click();
   const openingCount=generated;
   await page.getByLabel('Engineering question').fill('Is that breakdown something we have seen before?');
   await page.getByLabel('Engineering question').press('Enter');
   const clarification=dialog.getByRole('article',{name:'Synthetic answer'}).last();
   await clarification.getByRole('heading',{name:'Which failure?',exact:true}).waitFor();
+  await page.waitForFunction(()=>{
+    const thread=document.querySelector('.ecc-chat-thread');
+    const reply=thread?.querySelector('.ecc-chat-response');
+    return reply&&reply.getBoundingClientRect().bottom<=thread.getBoundingClientRect().bottom;
+  });
   assert.equal(await clarification.locator('a').count(),0);
   assert.equal(generated,openingCount+1);
   await capture('ask-failure-clarification');
