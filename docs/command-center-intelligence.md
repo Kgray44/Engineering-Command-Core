@@ -1,6 +1,6 @@
 # Command Center Intelligence
 
-The existing ECC overview, Projects, pull requests, commit detail and Task views expose the Command Center. Ask ECC opens from the global header or with Alt+K. It works from the current application's records. Engineering Memory uses the application-scoped Memory service and its existing Verifier evidence.
+The existing ECC overview, Projects, pull requests, commit detail and Task views expose the Command Center. Ask ECC opens from the ECC Intelligence row below the page title or with Alt+K. The same row surfaces actions for the current workspace and opens the relevant controls without starting analysis. It works from the current application's records. Engineering Memory uses the application-scoped Memory service and its existing Verifier evidence.
 
 | Capability | Entry | Evidence |
 | --- | --- | --- |

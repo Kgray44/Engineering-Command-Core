@@ -157,16 +157,16 @@ export function VerifierIntelligence({run,related,headers,section,runHref,onInsp
     binding:[run.revision,run.report_digest,run.updated_at,run.current].join('/')});
   const {data}=query;
   if (!data || data.identity.run!==run.id || data.identity.revision!==run.revision || data.identity.report!==(run.report_digest??null)) {
-    return <p className="vi-muted" role="status">{query.loading?'Loading verification evidence…':
+    return <p id="intelligence-verifier-run" className="vi-muted" role="status">{query.loading?'Loading verification evidence…':
       query.error||'Verification intelligence is unavailable for this run.'}</p>;
   }
   const subject=analysisSubject(data.identity);
-  if (section==='Evidence') return <VerifierVisualReview data={data} related={earlier} compareTo={visualBaseline}
-    onCompare={setVisualBaseline} headers={headers} refresh={query.refresh}/>;
+  if (section==='Evidence') return <div id="intelligence-verifier-run"><VerifierVisualReview data={data} related={earlier} compareTo={visualBaseline}
+    onCompare={setVisualBaseline} headers={headers} refresh={query.refresh}/></div>;
   if (section==='Related runs') {
     const compareSubject=subject && data.comparisonIdentity?.report && data.comparisonIdentity.run===compareTo
       ? {...subject,compareTo,comparisonReport:data.comparisonIdentity.report} : null;
-    return <section className="panel vi-panel" aria-label="Compare attempts">
+    return <section id="intelligence-verifier-run" className="panel vi-panel" aria-label="Compare attempts">
       <Heading icon={GitCompare}>Compare attempts</Heading>
       {!earlier.length ? <p>No earlier run is recorded for this Task.</p> : <>
         <label className="vi-selection">Earlier verification run<select value={compareTo} onChange={event=>setCompareTo(event.target.value)}>
@@ -182,7 +182,7 @@ export function VerifierIntelligence({run,related,headers,section,runHref,onInsp
     </section>;
   }
   const findingView=section==='Findings';
-  return <section className="panel vi-panel" aria-label={findingView?'Finding interpretation':'Verification evidence summary'}>
+  return <section id="intelligence-verifier-run" className="panel vi-panel" aria-label={findingView?'Finding interpretation':'Verification evidence summary'}>
     <Heading icon={ListChecks}>{findingView?'Finding interpretation':'Verification evidence summary'}</Heading>
     {!findingView&&<Coverage data={data} run={run}/>}
     {!subject&&<p className="vi-muted">A finalized independent report is required for advisory analysis.</p>}

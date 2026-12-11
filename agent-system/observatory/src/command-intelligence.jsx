@@ -105,7 +105,7 @@ function AnalysisResult({result,projection,onNavigate,headers}) {
     </div>
   </div>;
 }
-export function AnalyzeButton({capability,subject,headers,label,disabled=false}) {
+export function AnalyzeButton({id,capability,subject,headers,label,disabled=false}) {
   const [state,setState]=useState(null);
   const pending=useRef(null);
   const identity=JSON.stringify(subject);
@@ -120,29 +120,60 @@ export function AnalyzeButton({capability,subject,headers,label,disabled=false})
     if(!controller.signal.aborted) setState({identity,data});
   }
   return <div className="ecc-command-control">
-    <button type="button" className="quiet-button" onClick={run} disabled={disabled||result?.busy}>{result?.busy?'Analyzing…':label}</button>
+    <button id={id} type="button" className="quiet-button" onClick={run} disabled={disabled||result?.busy}>{result?.busy?'Analyzing…':label}</button>
     <AnalysisResult key={result?.data?.id} result={result?.data} headers={headers}/>
   </div>;
 }
 
-export function AskECC({headers,demo,projectId,currentTaskId}) {
+function exposeIntelligenceAction(id,activate=false) {
+  const target=document.getElementById(id);
+  if (!target) return false;
+  if (activate) target.click();
+  if (target instanceof HTMLDetailsElement) target.open=true;
+  const focus=target.matches('button,input,select,textarea,a[href]')?target:
+    target.querySelector(target.matches('form')?'input,select,textarea':'summary,h2,h3,h4')??target;
+  if (focus.tabIndex<0&&!focus.hasAttribute('tabindex')) focus.tabIndex=-1;
+  focus.focus({preventScroll:true});
+  target.scrollIntoView({block:'start'});
+  return true;
+}
+
+export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
   const [question,setQuestion]=useState('');
   const [answer,setAnswer]=useState(null);
   const [busy,setBusy]=useState(false);
   const dialog=useRef(null);
   const input=useRef(null);
   const trigger=useRef(null);
+  const opener=useRef(null);
   const pending=useRef(null);
+  const [shortcutStatus,setShortcutStatus]=useState('');
   const id=useId();
-  function open(){
-    if(dialog.current?.open) return;
+  function open(preset,origin) {
+    if (dialog.current?.open) return;
+    opener.current=origin??trigger.current;
+    setShortcutStatus('');
+    if (preset) {
+      setQuestion(preset);
+      setAnswer(null);
+    }
     dialog.current?.showModal();
     input.current?.focus();
+  }
+  function reveal(action,origin) {
+    if ((action.target&&exposeIntelligenceAction(action.target))||
+        (action.fallbackTarget&&exposeIntelligenceAction(action.fallbackTarget))||
+        (action.activate&&exposeIntelligenceAction(action.activate,true))) {
+      setShortcutStatus('');
+      return;
+    }
+    if (action.question) open(action.question,origin);
+    else setShortcutStatus('This action is still loading or its source is unavailable.');
   }
   function close(){
     pending.current?.abort();
     setBusy(false);
-    trigger.current?.focus();
+    opener.current?.focus();
   }
   useEffect(()=>{
     function key(event) {
@@ -173,8 +204,20 @@ export function AskECC({headers,demo,projectId,currentTaskId}) {
     }
   }
   return <>
-    <button ref={trigger} type="button" className="quiet-button ecc-ask-trigger" onClick={open} aria-keyshortcuts="Alt+K">
-      <Search size={16} aria-hidden="true"/> Ask ECC <kbd>Alt K</kbd></button>
+    <section className="ecc-intelligence-strip" aria-label="ECC Intelligence">
+      <div className="ecc-intelligence-lead">
+        <span className="ecc-intelligence-label">ECC Intelligence</span>
+        <button ref={trigger} type="button" className="primary-button ecc-ask-trigger" onClick={()=>open()} aria-keyshortcuts="Alt+K">
+          <Search size={16} aria-hidden="true"/> Ask ECC <kbd>Alt K</kbd>
+        </button>
+      </div>
+      {actions.length>0&&<div className="ecc-intelligence-actions">
+        {actions.map(action=>action.href
+          ? <a key={action.label} className="quiet-button" href={action.href}>{action.label}</a>
+          : <button key={action.label} className="quiet-button" type="button" onClick={event=>reveal(action,event.currentTarget)}>{action.label}</button>)}
+      </div>}
+      {shortcutStatus&&<p role="status" className="ecc-intelligence-status">{shortcutStatus}</p>}
+    </section>
     <dialog className="ecc-ask-dialog" ref={dialog} aria-labelledby={id} onClose={close}>
       <header><div><h2 id={id}>Ask ECC</h2><p>Search engineering records for this application.</p></div>
         <button type="button" className="icon-button" aria-label="Close Ask ECC" onClick={()=>dialog.current.close()}><X size={18}/></button></header>
@@ -270,7 +313,7 @@ export function EngineeringBriefing({headers,Panel,refresh}) {
         <a href="#tasks">Open Task Control Center <ArrowUpRight size={13}/></a>
       </div></div>
     </>}
-    <details className="ecc-command-sources"><summary>Overnight recap</summary>
+    <details id="intelligence-overnight-recap" className="ecc-command-sources"><summary>Overnight recap</summary>
       <form onSubmit={submit} className="ecc-command-fields">
         <label>Start date<input type="date" name="date" required defaultValue={previous}/></label>
         <label>Start time<input type="time" name="start" required defaultValue="18:00"/></label>
@@ -302,8 +345,8 @@ export function ProjectInsight({detail,headers,Panel,refreshVersion}) {
       </li>)}</ul>:<p>No eligible next actions are recorded for this Project.</p>}
       {data.sharedDependencies.length>0&&<p>Shared dependencies {data.sharedDependencies.map(entry=>(entry.name??entry.id)+' ('+entry.count+' Tasks)').join(', ')}</p>}
       <div className="ecc-command-row ecc-command-wrap">
-        <AnalyzeButton key={'project:'+detail.version+':'+refreshVersion} capability="INT-05" subject={{id:detail.id}} headers={headers} label="Explain project state"/>
-        <AnalyzeButton key={'actions:'+detail.version+':'+refreshVersion} capability="INT-30" subject={{id:detail.id}} headers={headers} label="Suggest next actions"/>
+        <AnalyzeButton key={'project:'+detail.version+':'+refreshVersion} id="intelligence-project-explain" capability="INT-05" subject={{id:detail.id}} headers={headers} label="Explain project state"/>
+        <AnalyzeButton key={'actions:'+detail.version+':'+refreshVersion} id="intelligence-project-next" capability="INT-30" subject={{id:detail.id}} headers={headers} label="Suggest next actions"/>
       </div>
     </>:<p role="status">{projection?'Project intelligence is unavailable.':'Reading Project records…'}</p>}
   </Panel>;
@@ -311,7 +354,7 @@ export function ProjectInsight({detail,headers,Panel,refreshVersion}) {
 
 export function PullIntelligence({detail,headers,Panel,isCurrent}) {
   const subject={number:String(detail.number),head:detail.head.sha,base:detail.base.sha};
-  return <Panel title="Pull request summary">
+  return <Panel id="intelligence-pr-summary" title="Pull request summary">
     <p className="low">Head {short(subject.head)} · Base {short(subject.base)} · Changed files {detail.files?.length??0} of {detail.changed_files??'unknown'}</p>
     {isCurrent?<AnalyzeButton key={subject.head+subject.base} capability="INT-16" subject={subject} headers={headers} label="Summarize this revision"/>
       :<p>Refresh GitHub details before requesting a summary for the current head.</p>}
@@ -322,7 +365,7 @@ export function CommitIntelligence({sha,pr,headers,Panel}) {
   const subject={sha,...(pr?{pr}:{})};
   const projection=useCommand('commit',subject,headers,true);
   const commit=projection?.data;
-  return <Panel title="Commit summary"><p className="mono">{sha}</p>
+  return <Panel id="intelligence-commit-summary" title="Commit summary"><p className="mono">{sha}</p>
     {commit?<>
       <h3>{commit.title??'Commit'}</h3>
       <p className="low">{dateText(commit.at)} · {commit.partial?'Partial changed file coverage':'Changed files'}</p>
@@ -387,7 +430,7 @@ export function Changelog({headers,Panel,mainRevision}) {
   }
   return <Panel title="Changelog" className="ecc-changelog">
     <p>Choose the last released commit and the final included commit on main.</p>
-    <form className="ecc-command-fields" onSubmit={select}>
+    <form id="intelligence-changelog-range" className="ecc-command-fields" onSubmit={select}>
       <label>From (exclusive)<input name="start" required pattern="[a-f0-9]{40}" maxLength={40}/></label>
       <label>Through (inclusive)<input name="end" required pattern="[a-f0-9]{40}" maxLength={40} defaultValue={mainRevision??''}/></label>
       <button className="primary-button" type="submit" disabled={busy||working}>{busy?'Checking range…':'Verify merged range'}</button>

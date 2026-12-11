@@ -142,7 +142,7 @@ export function IntelligenceSettings({ headers, Panel }) {
       <div className="form-actions intelligence-save"><button className="primary-button" disabled={busy || (draft.enabled && !draft.consent)}>Save Intelligence settings</button>
         <button type="button" className="quiet-button" onClick={load} disabled={busy}>Reload</button><p role="status">{message}</p></div>
     </form>
-    <Panel title="Usage and expenditure" right={<span className="panel-meta">{status.usage.month} UTC</span>}>
+    <Panel id="intelligence-usage" title="Usage and expenditure" right={<span className="panel-meta">{status.usage.month} UTC</span>}>
       <dl className="intelligence-metrics">
         <div><dt>Analyses started</dt><dd>{count(total('requests'))}</dd></div>
         <div><dt>Cache hits</dt><dd>{count(total('cacheHits'))}</dd></div>

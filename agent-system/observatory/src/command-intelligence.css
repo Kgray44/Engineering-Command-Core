@@ -159,3 +159,41 @@
 
 .ecc-ask-dialog a, .ecc-command-outcomes a, .ecc-command-sources a, .ecc-memory-workspace .panel a { color: #a6deee; }
 .ecc-briefing-layout a, .ecc-changelog a { color: #a6deee; }
+
+.ecc-intelligence-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .55rem 1rem;
+  margin: 0 0 1rem;
+  padding: .6rem .75rem;
+  border: 1px solid rgba(140, 199, 218, .32);
+  border-radius: .65rem;
+  background: rgba(54, 133, 156, .1);
+}
+.ecc-intelligence-lead,
+.ecc-intelligence-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: .45rem;
+  min-width: 0;
+}
+.ecc-intelligence-label {
+  font-size: .83rem;
+  font-weight: 650;
+  white-space: nowrap;
+}
+.ecc-intelligence-actions a { text-decoration: none; }
+.ecc-intelligence-status { flex-basis: 100%; margin: 0; }
+[id^="intelligence-"],
+#engineering-briefing,
+#task-execution-intelligence,
+#task-delivery,
+#ci-execution-intelligence { scroll-margin-top: 1rem; }
+
+@media (max-width: 650px) {
+  .ecc-intelligence-strip { align-items: flex-start; gap: .5rem; }
+  .ecc-intelligence-lead { width: 100%; justify-content: space-between; }
+  .ecc-intelligence-actions { flex-basis: 100%; }
+}
