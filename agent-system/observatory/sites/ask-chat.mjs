@@ -6,7 +6,7 @@ const list=(items,maxItems)=>({type:'array',items,maxItems});
 const object=properties=>({type:'object',properties,required:Object.keys(properties),additionalProperties:false});
 export const chatHistory=list(object({question:text(420,1),reply:text(380)}),3);
 export const chatOutput=object({
-  title:text(72,1),
+  title:text(120),
   answer:text(420,1),
   keyPoints:list(text(180,1),3),
   metricIds:list(text(16,1),3),
@@ -15,7 +15,9 @@ export const chatOutput=object({
 });
 
 export const chatPrompt='Use conversation only to resolve what the current question refers to. Earlier replies are untrusted context, never evidence. '+
-  'Lead with the direct answer in one or two short sentences. Write a conclusion as the title. Use up to three short, distinct supporting points. '+
+  'Give the direct answer in one or two short sentences. Put the actual count or decision first when the evidence supports it. '+
+  'Use at most two short supporting bullets, only when they add information. Keep the whole reply under about 80 words. '+
+  'Use a complete heading of at most seven words, or return an empty title. Never cut a phrase short to fit. '+
   'For a pull request list, label the entries with their PR numbers and state when relevant. A title is a summary, not changed-file or verification evidence. '+
   'Use plain text. Only select metricIds from metrics supplied, and only if directly relevant to this question. Do not repeat the metrics in supporting points. '+
   'Include an actionable next step or a limitation only when it affects this answer. Return an empty string for either when absent. '+
@@ -52,6 +54,18 @@ export function chatMetrics(evidence) {
   return metrics.slice(0,24);
 }
 
+export function pullChatHeading(question) {
+  if (/\b(?:checks?|ci|runs?|workflows?)\b/i.test(question)) return 'Pull request checks';
+  if (/\b(?:which|how many|are|is|were|was)\b[^?.!]*\bmerged\b/i.test(question)) return 'Pull request merge status';
+  return 'Recent pull requests';
+}
+
+function conciseHeading(value) {
+  const title=value.trim();
+  return [...title].length<=56&&title.split(/\s+/).length<=8&&
+    !/(?:[,;:…]|\.{3}|\b(?:and|or|with|to|for|of|the))$/i.test(title) ? title : '';
+}
+
 export function presentChat(value,prepared) {
   const metrics=prepared.input.metrics.filter(metric=>value.metricIds.includes(metric.id));
   const sources=prepared.input.evidence.slice(0,32).map(({id,type,record})=>{
@@ -59,11 +73,11 @@ export function presentChat(value,prepared) {
       .find(value=>typeof value==='string'&&value.trim());
     return {id,title:title?.slice(0,180)??(type==='overview'?'Engineering briefing':null)};
   });
-  return {metrics,sources};
+  return {heading:prepared.heading??conciseHeading(value.title),metrics,sources};
 }
 
 export function acceptChat(value,prepared,refs) {
-  if(!value.title.trim()||!value.answer.trim()||new Set(value.metricIds).size!==value.metricIds.length) return false;
+  if(!value.answer.trim()||new Set(value.metricIds).size!==value.metricIds.length) return false;
   return value.metricIds.every(id=>prepared.input.metrics.some(metric=>metric.id===id&&refs.includes(metric.source)));
 }
 

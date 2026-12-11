@@ -195,8 +195,9 @@
   border-radius: .3rem 1rem 1rem 1rem;
   background: #181326dd;
 }
-.ecc-chat-answer-title,.ecc-chat-answer-title h3 { margin: 0; font-size: 1.08rem; color: #f5fbff; line-height: 1.35; }
-.ecc-chat-answer-copy,.ecc-chat-answer-copy p { margin: .4rem 0 0; line-height: 1.5; }
+.ecc-chat-answer-title { margin: 0; font-size: 1.08rem; color: #f5fbff; line-height: 1.35; text-wrap: balance; }
+.ecc-chat-answer-copy { margin: 0; line-height: 1.5; }
+.ecc-chat-answer-title + .ecc-chat-answer-copy { margin-top: .4rem; }
 .ecc-chat-metrics {
   display: grid;
   grid-template-columns: repeat(auto-fit,minmax(min(100%,8rem),1fr));

@@ -52,10 +52,11 @@ function Answer({turn,renderSources,onRetry,onHelpful}) {
     {projection?.state==='READY'&&renderSources(analysis,projection)}
     {onRetry&&<button type="button" className="ecc-chat-action" onClick={()=>onRetry(turn)}>Try again</button>}
   </div>;
-  const {title,answer,keyPoints=[],nextStep,limitation}=analysis.value;
+  const {answer,keyPoints=[],nextStep,limitation}=analysis.value;
+  const title=analysis.presentation?.heading??analysis.value.title;
   const metrics=analysis.presentation?.metrics??[];
   return <article className="ecc-chat-reply" aria-label={analysis.synthetic?'Synthetic answer':'OpenAI answer'}>
-    <h3 className="ecc-chat-answer-title">{title}</h3>
+    {title&&<h3 className="ecc-chat-answer-title">{title}</h3>}
     <p className="ecc-chat-answer-copy">{answer}</p>
     {metrics.length>0&&<dl className="ecc-chat-metrics">
       {metrics.map(({id,label,value,unit})=><div key={id}><dt>{label}</dt>
