@@ -193,6 +193,9 @@ export async function prepareCommand({kind,reads,subject,fitsTextInput,retrieval
   }
   const operations=retrievalPlan?await plannedChatReads(retrievalPlan,{...subject,...conversation},reads)
     :chat?selectChatReads({...scopedSubject,...conversation}):[{kind,...subject}];
+  if(chat&&planningUnavailable&&operations.some(({kind,detail})=>kind==='verifier-overview'||kind==='overview'&&!detail)) {
+    operations.push({kind:'running-work'});
+  }
   const packets=await Promise.all(operations.map(async operation=>{
     const {kind,searchQuestion,unresolved,...selection}=operation;
     const args=chat?{...(!retrievalPlan&&{taskId:scopedSubject.taskId,projectId:scopedSubject.projectId}),...selection,
@@ -280,7 +283,7 @@ export function registerCommandIntelligence(registry,{readOptions=()=>({})}={}) 
   const planningByRequest=new WeakMap();
   for(const [id,[label,tier,kind,subjectSchema,prompt]] of Object.entries(definitions)) {
     const chat=id==='INT-08';
-    registry.register({id,label,tier,group:'command',promptVersion:chat?16:id==='INT-09'?2:1,schemaVersion:chat?5:1,subjectSchema,
+    registry.register({id,label,tier,group:'command',promptVersion:chat?17:id==='INT-09'?2:1,schemaVersion:chat?5:1,subjectSchema,
       ...(chat?{inputTokens:40_000,planner:askRetrievalPlanner}:{}),
       prompt:factsPrompt+' '+prompt,outputSchema:chat?chatOutput:id==='INT-17'?changelog:advice,
       acceptOutput(value,prepared,refs) {
@@ -305,7 +308,7 @@ export function registerCommandIntelligence(registry,{readOptions=()=>({})}={}) 
         }
 
         return prepareCommand({kind,subject,fitsTextInput:context.fitsTextInput,retrievalPlan:context.retrievalPlan,
-          planningUnavailable:context.planningUnavailable,reads:commandReads({db,scope,...options,
+          planningUnavailable:context.planningUnavailable,reads:commandReads({db,scope,...options,signal,
           // Read the same interval twice, while still fetching fresh records for revalidation.
           ...((chat||kind==='attention')?{now:context.requestedAt}:{}),
           changes:options.fetcher?createChangeReader({db,scope,signal,...options}):null})});
