@@ -4,7 +4,7 @@ import {join,isAbsolute,relative,sep,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {openCommandCoreStageConnector} from './command-core-stage-connector.mjs';
 import {atomicWriteFile} from './ecc-cloud-worker-fs.mjs';
-import {runVerifierCycle} from './ecc-verifier-worker.mjs';
+import {runVerifierCycle,retryVerifierPoll,verifierFailureClass} from './ecc-verifier-worker.mjs';
 import {prepareVerifierCustody,verifierCustodyBudget} from './ecc-verifier-custody.mjs';
 import {isolatedVerifierScratch} from './ecc-verifier-scratch.mjs';
 
@@ -55,7 +55,7 @@ export async function runOnce(env=process.env) {
       throw Error('Verifier worker identity is invalid');
     }
     const connector=openCommandCoreStageConnector({endpoint:url,application:app,workerKey:key,siteServiceToken:token});
-    await connector.ready();
+    await retryVerifierPoll('discover',()=>connector.ready());
     const result=await runVerifierCycle({
       workerId,
       store:{
@@ -100,7 +100,7 @@ if(process.argv[1]&&fileURLToPath(import.meta.url)===process.argv[1]){
       console.error('Verifier custody interrupted during '+stage+'. Partial custody was not reused or removed.');
     } else if(error?.code==='custody_reconciliation_required') {
       console.error('Verifier custody has an unsealed prior attempt. Reconcile it before another transfer.');
-    } else console.error('Verifier invocation did not complete. Reconcile the private supervisor state before retrying.');
+    } else console.error('Verifier invocation did not complete ('+verifierFailureClass(error)+'). Reconcile the private supervisor state before retrying.');
     process.exitCode=1;
   });
 }

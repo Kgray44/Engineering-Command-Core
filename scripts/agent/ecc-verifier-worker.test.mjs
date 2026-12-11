@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {inspectVerifierTrace, verifierCommand} from './ecc-verifier-worker.mjs';
+import {inspectVerifierTrace, verifierCommand, retryVerifierPoll, verifierFailureClass} from './ecc-verifier-worker.mjs';
 
 const start={type:'thread.started',thread_id:'22222222-2222-4222-8222-222222222222'};
 const done={type:'item.completed',item:{type:'agent_message',text:JSON.stringify({outcome:'passed',criteria:[]})}};
@@ -192,4 +192,36 @@ test('installed reserve decision is denied on malformed receipt, omitted or insu
     assert.equal(verifierScratchAdmission(JSON.stringify({...ok,...change})),false);
   }
   assert.equal(verifierScratchAdmission('allowed'),false);
+});
+
+test('Verifier polling absorbs bounded transient transport errors with the same receipt',async()=>{
+  const seen=[], waits=[], receipt='a1ff2e67-070d-4fa7-8595-319b72a05a70';
+  const result=await retryVerifierPoll('claim',async()=>{
+    seen.push(receipt);
+    if(seen.length===1)throw Object.assign(Error('do not disclose'),{status:503});
+    if(seen.length===2)throw new DOMException('do not disclose','TimeoutError');
+    return {claim:null};
+  },{pause:async ms=>waits.push(ms)});
+  assert.deepEqual(result,{claim:null});
+  assert.deepEqual(seen,[receipt,receipt,receipt]);
+  assert.deepEqual(waits,[1_000,4_000]);
+  let sends=0;
+  await assert.rejects(()=>retryVerifierPoll('discover',async()=>{
+    sends++;
+    throw Object.assign(Error('not for logs'),{status:503});
+  },{pause:async()=>{}}));
+  assert.equal(sends,4);
+});
+
+test('Verifier never retries auth, policy, cancellation or an uncertain mutation',async()=>{
+  for(const [op,error] of [['claim',{status:401}],['claim',{status:409}],['claim',{name:'AbortError'}],
+    ['report',{status:503}],['interrupt',{status:503}],['discover',{code:'EPERM'}]]) {
+    let sends=0;
+    await assert.rejects(()=>retryVerifierPoll(op,async()=>{sends++;throw Object.assign(Error('secret'),error)},
+      {pause:async()=>assert.fail('No backoff for unsafe or terminal errors')}));
+    assert.equal(sends,1);
+  }
+  assert.equal(verifierFailureClass(Object.assign(Error('secret'),{status:403})),'http_403');
+  assert.equal(verifierFailureClass(Object.assign(Error('secret'),{cause:{code:'ECONNRESET'}})),'transport_reset');
+  assert.equal(verifierFailureClass(Error('secret')),'unclassified');
 });
