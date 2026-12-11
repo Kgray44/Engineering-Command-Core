@@ -1,3 +1,4 @@
+import {initialPublicationInventory} from '../../agent-system/observatory/sites/initial-publication-scope.mjs';
 import { repairablePath, repairDiffPaths } from '../../agent-system/observatory/sites/source-repair.mjs';
 import { execFile } from 'node:child_process';
 import { lstat, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
@@ -144,7 +145,13 @@ export async function transferReviewedCandidate({ job, workspace, scratchRoot, t
         publish:args=>git(scratch,['push','--porcelain','--no-verify',...args.slice(1)],{env:networkEnv,timeout:60_000}),
       });
     }
-    if (!await authorize(tree, shallowBase) || signal?.aborted) return { status: 'failed' };
+    let initialPaths;
+    if(job.initial_scope!==undefined) {
+      const raw=await git(scratch,['diff-tree','-r','--raw','--abbrev=40','--no-commit-id','--no-renames','-z',parent,head],{env:objectEnv});
+      initialPaths=initialPublicationInventory(raw,job.initial_scope);
+      if(!initialPaths)return {status:'failed'};
+    }
+    if (!await authorize(tree, shallowBase,initialPaths) || signal?.aborted) return { status: 'failed' };
 
     const ref = 'refs/heads/' + job.branch;
     const pushEnv = { ...env, GIT_ALTERNATE_OBJECT_DIRECTORIES: objectDir };

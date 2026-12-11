@@ -69,7 +69,7 @@ async function storageReady() {
 }
 async function transferOne() {
   if (!root||!await storageReady()) return;
-  const {job}=await rpc('integration_claim',{worker_id,supports_exact_cas:true});
+  const {job}=await rpc('integration_claim',{worker_id,supports_exact_cas:true,supports_initial_scope:true});
   if (!job) return;
   if (!/^task_[a-f0-9-]{36}$/.test(job.task?.id??'')) throw Error('Transfer job lacks a retained Task identity');
   let version=job.version, existing=false;
@@ -80,9 +80,9 @@ async function transferOne() {
       const {run,replayed}=await transferRpc('integration_begin',{tree_sha,...(shallow_base?{shallow_base}:{})});
       version=run.version;
       return !replayed&&run.transfer?.status==='sending'&&run.same_pull_advance?.status==='reserved';
-    },authorize:async(tree_sha,shallow_base)=>{
+    },authorize:async(tree_sha,shallow_base,initial_paths)=>{
       if (!await storageReady()) return false;
-      const {run,replayed}=await transferRpc('integration_begin',{tree_sha,...(shallow_base?{shallow_base}:{})});
+      const {run,replayed}=await transferRpc('integration_begin',{tree_sha,...(shallow_base?{shallow_base}:{}),...(initial_paths?{initial_paths}:{})});
       version=run.version;
       existing=run.transfer.status==='verified';
       return !replayed&&run.transfer.status==='sending';

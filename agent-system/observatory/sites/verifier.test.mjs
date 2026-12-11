@@ -9,6 +9,8 @@ const attempt_id = 'attempt_10000000-0000-4000-8000-000000000002';
 const session_id = '10000000-0000-4000-8000-000000000003';
 const revision = 'a'.repeat(40), base = 'b'.repeat(40), tree = 'c'.repeat(40);
 const repository = 'Kgray44/treasurehuntSoT';
+const stagedAccess={automatic_delivery_enabled:true,publish_enabled:true,automatic_delivery_tasks:[task_id],
+  automatic_delivery_verifier_grant:{task_id,repository,spec_version:2,lane_ruleset_id:73,expires_at:99_999}};
 function fixture(t) {
   const {sqlite, DB:db}=openPartition(':memory:');
   t.after(()=>sqlite.close());
@@ -257,7 +259,7 @@ for(const purpose of ['full','completion'])test('bounded '+purpose+' continuatio
   sqlite.prepare('UPDATE proposals SET record=?,engine=?,version=2').run(JSON.stringify(task),JSON.stringify(engine));
   if(purpose==='completion')sqlite.prepare("INSERT INTO integration_delivery_settings(owner_id,repository,version,settings) VALUES(?,?,1,?)")
     .run('owner',repository,JSON.stringify({pre_pr_completion_check:true}));
-  const transport=(body,access='owner')=>run(body,access,1000,{taskValidate:()=>true});
+  const transport=(body,access='owner')=>run(body,access,1000,{taskValidate:()=>true,reviewDeliveryAccess:purpose==='completion'?stagedAccess:undefined});
   assert.equal((await transport({op:'policy',task_id,mode:'independent',max_repairs:1,expires_at:60_000})).status,200);
   const receipt=crypto.randomUUID();
   const {claim}= (await transport({op:'claim',receipt},'worker')).body;
@@ -346,7 +348,8 @@ test('an interrupted automatic review receives one scoped successor and rejects 
 });
 
 test('completion-first policy pins purpose, then separately assesses the exact published candidate', async t=>{
-  const {run,sqlite,task,engine}=fixture(t);
+  const {run:fixtureRun,sqlite,task,engine}=fixture(t);
+  const run=(body,actor,time)=>fixtureRun(body,actor,time,{reviewDeliveryAccess:stagedAccess});
   const now=1200;
   sqlite.prepare("INSERT INTO integration_delivery_settings(owner_id,repository,version,settings) VALUES(?,?,1,?)")
     .run('owner',repository,JSON.stringify({auto_ci:true,auto_pr:true,auto_merge:true,pre_pr_completion_check:true}));
@@ -487,7 +490,7 @@ for(const scenario of ['repeat','duplicate','revoked','legacy'])test('completion
   sqlite.prepare('UPDATE proposals SET record=?,engine=?,version=2').run(JSON.stringify(task),JSON.stringify(engine));
   if(scenario!=='legacy')sqlite.prepare('INSERT INTO integration_delivery_settings(owner_id,repository,version,settings) VALUES(?,?,1,?)')
     .run('owner',repository,JSON.stringify({pre_pr_completion_check:true}));
-  const transport=(body,access='owner')=>run(body,access,1000,{taskValidate:()=>true});
+  const transport=(body,access='owner')=>run(body,access,1000,{taskValidate:()=>true,reviewDeliveryAccess:scenario==='legacy'?undefined:stagedAccess});
   assert.equal((await transport({op:'policy',task_id,mode:'independent',max_repairs:2,expires_at:60_000})).status,200);
   const load=()=>JSON.parse(sqlite.prepare('SELECT engine FROM proposals').get().engine);
   const reject=async (revision,base)=>{
@@ -533,4 +536,27 @@ for(const scenario of ['repeat','duplicate','revoked','legacy'])test('completion
     assert.equal(load().verifier_repairs.length,2);
     assert.equal(load().state,'verifying');
   }
+});
+
+for(const kind of ['no grant','other specification','auto PR off','revoked after pin'])test('completion setting stays independent when '+kind,async t=>{
+  const {sqlite,run}=fixture(t);
+  const now=1200;
+  const settings={pre_pr_completion_check:true,auto_pr:kind!=='auto PR off'};
+  sqlite.prepare('INSERT INTO integration_delivery_settings(owner_id,repository,version,settings) VALUES(?,?,1,?)')
+    .run('owner',repository,JSON.stringify(settings));
+  const reviewDeliveryAccess=kind==='no grant'?undefined:kind==='other specification'?
+    {...stagedAccess,automatic_delivery_verifier_grant:{...stagedAccess.automatic_delivery_verifier_grant,spec_version:9}}:stagedAccess;
+  const response=await run({op:'policy',task_id,mode:'independent',expires_at:60_000},'owner',now,{reviewDeliveryAccess});
+  if(kind==='revoked after pin'){
+    assert.equal(response.body.policy.delivery_sequence,'completion_first');
+    sqlite.prepare('UPDATE integration_delivery_settings SET settings=?').run(JSON.stringify({...settings,auto_pr:false}));
+    const revoked=await run({op:'enroll',task_id,attempt_id,revision},'scheduler',now+1);
+    assert.equal(revoked.status,409);
+    assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM verifier_reviews').get().n,0);
+    return;
+  }
+  assert.equal(response.body.policy.delivery_sequence,undefined);
+  assert.equal(response.body.sequence_status,kind==='auto PR off'?'automatic_pr_off':'no_matching_delivery_grant');
+  const {body:{claim}}=await run({op:'claim',receipt:crypto.randomUUID()},'worker',now+1,{reviewDeliveryAccess});
+  assert.equal(claim.purpose??'full','full');
 });

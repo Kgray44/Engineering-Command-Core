@@ -233,7 +233,13 @@ for (const scenario of ['complete','large','large-short-lease','missing','wrong-
       });
       assert.deepEqual(await deliver({authorize:async()=>false}),{status:'failed'});
       assert.equal(writes,0);
-      assert.deepEqual(await deliver(),{status:'submitted',tree_sha:f.tree});
+      assert.deepEqual(await deliver({job:{...job,initial_scope:['src/other.txt']},
+        authorize:async()=>assert.fail('out-of-scope inventory cannot request delivery authorization')}),{status:'failed'});
+      assert.equal(writes,0);
+      assert.deepEqual(await deliver({job:{...job,initial_scope:['src/item.txt']},authorize:async (tree,boundary,paths)=>{
+        assert.deepEqual(paths,['src/item.txt']);
+        return tree===f.tree&&boundary===f.base;
+      }}),{status:'submitted',tree_sha:f.tree});
       assert.equal(git(bare,'rev-parse','refs/heads/'+job.branch),f.revision);
       const repairID='00000000-0000-4000-8000-000000000060';
       const proof={task_id:linkedTask,candidate_sha:f.revision,head_sha:f.base,tree_sha:f.tree,

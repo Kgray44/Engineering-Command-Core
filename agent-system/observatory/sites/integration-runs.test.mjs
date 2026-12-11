@@ -966,7 +966,7 @@ test('candidate publication creates an exact protected ref before opening a pull
   assert.deepEqual(await github.openCandidatePull(task, branch, source), { status: 'opened', pr_number: 27 });
   assert.deepEqual(writes.map(write => write.payload), [
     { ref: 'refs/heads/' + branch, sha: head },
-    { title: 'Integrate reviewed candidate ' + head.slice(0, 12), base: 'main', head: branch, maintainer_can_modify: false },
+    { title: 'Integrate candidate ' + head.slice(0, 12), base: 'main', head: branch, maintainer_can_modify: false },
   ]);
   writes = [];
   ref.object.sha = base;
@@ -1360,4 +1360,66 @@ test('multi-hop GitHub comparison demands exact parents and in-scope changes on 
   assert.equal(await git.repairDiffAllowed(base,final,paths,[middle,final]),false);
   intermediatePath=paths[0]; nextParent=base;
   assert.equal(await git.repairDiffAllowed(base,final,paths,[middle,final]),false);
+});
+
+test('PR-first never transfers or creates a protected candidate branch without the exact trusted inventory',async t=>{
+  const now=Date.now(), tree=sha('e'), session=uuid();
+  let branchExists=false,writes=0;
+  const {db,call}=setup(t,{
+    publicationSource:async()=>branchExists?{available:true,branch_exists:true,tree_sha:tree}:{transfer_required:true},
+    initialRepairPullSource:async()=>({available:true,tree_sha:tree}),
+    openInitialRepairPull:async(_task,_lane,auth)=>{assert.equal(await auth(),true);writes++;return {status:'submitted',pr_number:17};},
+    inspect:async()=>({state:'checking',tree_sha:tree,observed_head:head}),
+  });
+  for(const migration of ['0022_verifier','0023_delivery_policy','0024_verifier_operations'])
+    db.exec(readFileSync(new URL('./drizzle/'+migration+'.sql',import.meta.url),'utf8'));
+  const {id,attempt}=acceptedRow(db), policyId=uuid();
+  const engine={state:'verifying',attempts:[{...attempt,state:'verifying',session_id:session,executor:'codex',
+    finished_at:new Date(now-100_000).toISOString()}],event:{operation_id:uuid()}};
+  db.prepare('UPDATE proposals SET record=?,engine=?,version=2 WHERE task_id=?')
+    .run(JSON.stringify({id,repository:repo.full_name,owner_acceptance:'not_reviewed'}),JSON.stringify(engine),id);
+  const access={automatic_delivery_enabled:true,automatic_delivery_tasks:[id],publish_enabled:true,merge_enabled:true,transfer_enabled:true,
+    automatic_delivery_since:new Date(now-300_000).toISOString(),
+    automatic_delivery_verifier_grant:{task_id:id,repository:repo.full_name,spec_version:1,lane_ruleset_id:77,expires_at:now+240_000}};
+  db.prepare('INSERT INTO verifier_policies (owner_id,namespace,repository,task_id,id,configuration,expires_at) VALUES(?,?,?,?,?,?,?)')
+    .run(owner,'live',repo.full_name,id,policyId,JSON.stringify({delivery_sequence:'pr_first'}),now+240_000);
+  db.prepare(`INSERT INTO verifier_reviews (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,policy_id,state,snapshot,report,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,?,'passed',?,?,?)`).run(owner,'live',repo.full_name,uuid(),id,2,attempt.id,head,policyId,
+      JSON.stringify({purpose:'custody',revision:head,base_revision:base,branch:attempt.branch,spec_version:1,implementation_session:session}),
+      JSON.stringify({outcome:'custody-sealed',kind:'custody_sealed',base,revision:head,tree}),now);
+  const tick=offset=>call({op:'delivery_tick',operation_id:uuid()},owner,'live',true,{access,worker:true,deliveryWorker:true,now:now+offset});
+  const noScope=await tick(0);
+  assert.equal(noScope.status,409);
+  assert.match(noScope.body.error,/initial file allowlist/u);
+  const grant=access.automatic_delivery_verifier_grant;
+  grant.initial_publication_paths=['src/fixture.mjs'];
+  assert.equal((await tick(1)).body.step,'start');
+  branchExists=true;
+  const queued=await tick(31_002);
+  assert.equal(queued.body.run.transfer.status,'queued','an already-visible Git object cannot evade trusted local scope verification');
+  branchExists=false;
+  assert.equal(writes,0);
+  const worker_id=uuid();
+  const worker=(op,offset,fields={})=>call({op,operation_id:uuid(),worker_id,...fields},owner,'live',true,
+    {access,worker:true,deliveryWorker:true,now:now+offset});
+  assert.equal((await worker('integration_claim',31_003)).body.job,null);
+  const {job}= (await worker('integration_claim',31_004,{supports_initial_scope:true})).body;
+  assert.deepEqual(job.initial_scope,['src/fixture.mjs']);
+  const input={id:job.integration_id,claim_id:job.claim_id,expected_version:job.version,tree_sha:tree};
+  for(const initial_paths of [undefined,['src/other.mjs'],['.github/workflows/ci.yml'],['src/fixture.mjs','src/fixture.mjs']]) {
+    assert.equal((await worker('integration_begin',31_005,{...input,initial_paths})).status,409);
+    assert.equal(writes,0);
+  }
+  grant.initial_publication_paths=['src/fixture.mjs','src/extra.mjs'];
+  assert.equal((await worker('integration_begin',31_005,{...input,initial_paths:['src/fixture.mjs']})).status,409);
+  grant.initial_publication_paths=['src/fixture.mjs'];
+  const begun=(await worker('integration_begin',31_006,{...input,initial_paths:['src/fixture.mjs']})).body.run;
+  assert.equal(begun.transfer.status,'sending');
+  assert.match(begun.transfer.initial_receipt.digest,/^[0-9a-f]{64}$/u);
+  assert.equal(begun.transfer.initial_receipt.attempt_id,attempt.id);
+  assert.equal(writes,0);
+  branchExists=true;
+  assert.equal((await worker('integration_report',31_007,{...input,expected_version:begun.version,status:'submitted'})).body.run.transfer.status,'verified');
+  assert.equal((await tick(62_010)).body.run.pr_number,17);
+  assert.equal(writes,1);
 });

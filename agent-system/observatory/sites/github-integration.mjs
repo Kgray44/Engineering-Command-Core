@@ -492,7 +492,7 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
       if (verified.pr_number) return { status: 'opened', pr_number: verified.pr_number };
       if (authorize && !await authorize()) return {status:'rejected',reason:'authorization_expired'};
       // Task titles, owner feedback, and private Task identities stay in Observatory.
-      const response = await post('/pulls', { title: 'Integrate reviewed candidate ' + task.head_sha.slice(0, 12),
+      const response = await post('/pulls', { title: 'Integrate candidate ' + task.head_sha.slice(0, 12),
         base: 'main', head: branch, maintainer_can_modify: false });
       const result = JSON.parse(await readBounded(response.body, 512 * 1024));
       if (response.status === 201 && positive(result?.number)) return { status: 'opened', pr_number: result.number };
