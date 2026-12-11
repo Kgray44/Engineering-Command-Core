@@ -68,8 +68,8 @@ function configuredVerifierGrant(value) {
     const grant=JSON.parse(value);
     if (!grant || !taskId(grant.task_id) || typeof grant.repository!=='string' ||
       !/^[\w.-]+\/[\w.-]+$/.test(grant.repository) || !positive(grant.spec_version) ||
-      !positive(grant.expires_at)) return null;
-    return {task_id:grant.task_id,repository:grant.repository,spec_version:grant.spec_version,expires_at:grant.expires_at};
+      !positive(grant.expires_at) || (grant.lane_ruleset_id!==undefined&&!positive(grant.lane_ruleset_id))) return null;
+    return {task_id:grant.task_id,repository:grant.repository,spec_version:grant.spec_version,expires_at:grant.expires_at,lane_ruleset_id:grant.lane_ruleset_id};
   } catch { return null; }
 }
 
@@ -224,7 +224,8 @@ const retainedLane = `EXISTS (SELECT 1 FROM integration_runs prior
 async function observedRepairReview({query,scope,run,row,grant}) {
   const recorded=run.reviewed_source, advance=run.same_pull_advance;
   if(!grant || grant.task_id!==run.task?.id || run.task.authorization!=='scoped_independent_verifier' ||
-      advance?.status!=='observed' || advance.pr_number!==run.pr_number || advance.candidate!==run.head_sha ||
+      !positive(grant.lane_ruleset_id) || grant.lane_ruleset_id!==run.same_pull_lane?.ruleset_id ||
+      advance?.lane_ruleset_id!==grant.lane_ruleset_id || advance?.status!=='observed' || advance.pr_number!==run.pr_number || advance.candidate!==run.head_sha ||
       !isRevision(advance.base) || (run.evidence?.base_sha && run.evidence.base_sha!==advance.base) ||
       run.published_branch!=='aads/repair-pr/'+run.id ||
       recorded?.id!==run.task.id || recorded.task_version!==row?.version) return null;
@@ -459,7 +460,10 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
     }
     if (automation && (!await automation.guard() || source?.version!==automation.task_version))
       return errors(409,'The delivery candidate changed during enrollment');
+    const laneGrant=automation?.authorization==='scoped_independent_verifier' && activeVerifierGrant(access,repository,clock());
     const run = {
+      ...(laneGrant?.task_id===task?.id && positive(laneGrant?.lane_ruleset_id) ?
+        {same_pull_lane:{ruleset_id:laneGrant.lane_ruleset_id}} : {}),
       id: action.operation_id, version: 1, repository, target: 'main', created_at: at,
       task:automation ? {...task,tree_sha:automation.tree,delivery_task_version:automation.task_version} : task, head_sha: task?.head_sha ?? action.head_sha, pr_number: action.pr_number ?? null,
       state: 'awaiting_pr', policy: { approval: automation ? 'verified_delivery_defaults' : 'explicit_owner_confirmation', repair_limit: action.repair_limit },
@@ -508,6 +512,8 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
       return acceptedCandidate(latest,repository)?.attempt_id===current.task.attempt_id;
     if (!automation && !deliveryWorker) return false;
     const candidate=eligibleDeliveryCandidate(latest,repository,activeVerifierGrant(access,repository,clock()));
+    const activeGrant=activeVerifierGrant(access,repository,clock());
+    if(current.same_pull_lane && activeGrant?.lane_ruleset_id!==current.same_pull_lane.ruleset_id)return false;
     return candidate?.attempt_id===current.task.attempt_id && candidate.authorization===current.task.authorization &&
       latest.version===current.task.delivery_task_version &&
       await deliveryReview(query,[owner,namespace,repository],latest,candidate).then(proof=>proof?.tree===current.task.tree_sha) &&
@@ -815,7 +821,7 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
         if (transfer.status !== 'claimed') return conflict();
         const source = await github.publicationSource(sourceFor(current), transfer.branch);
         if (sourceFor(current).tree_sha && sourceFor(current).tree_sha !== action.tree_sha) return errors(409, 'Reviewed tree changed');
-        if (!source.transfer_required && !(source.available && source.branch_exists && source.tree_sha === action.tree_sha)) {
+        if (!source.transfer_required && !(source.available && (source.branch_exists||current.same_pull_lane) && source.tree_sha === action.tree_sha)) {
           return errors(409, 'Protected candidate destination could not be reconfirmed');
         }
         if (source.branch_exists) {
@@ -845,9 +851,11 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
       if (current.publication?.status === 'reserved' && now - Date.parse(current.publication.at) < 45_000) {
         return errors(409, 'Pull request publication is still in progress');
       }
-      const branch = branchFor(current);
-      const source = await github.publicationSource(sourceFor(current), branch);
-      if (source.transfer_required && access.transfer_enabled) {
+      const lane=current.same_pull_lane ? {integration_id:current.id,lane_ruleset_id:current.same_pull_lane.ruleset_id} : null;
+      const frozenBranch=branchFor(current);
+      const branch=lane?'aads/repair-pr/'+current.id:frozenBranch;
+      const frozen=await github.publicationSource(sourceFor(current),frozenBranch);
+      if ((frozen.transfer_required||(lane&&frozen.available&&!frozen.branch_exists)) && access.transfer_enabled) {
         const transfer = current.transfer;
         if (transfer && !['failed', 'queued', 'claimed'].includes(transfer.status)) {
           return errors(409, 'Prior transfer is unresolved. Confirm the exact remote ref before retrying.');
@@ -856,15 +864,16 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
           return errors(409, 'The exact candidate transfer is already awaiting the worker');
         }
         if (!await sameCandidate() || !await deliveryTransferAllowed()) return errors(409, 'Task or delivery authorization changed before transfer');
-        next.transfer = { id: action.operation_id, branch, status: 'queued', at };
+        next.transfer = { id: action.operation_id, branch:frozenBranch, status: 'queued', at };
         return await update(next, current.version, action.operation_id, 'transfer_queued')
           ? success({ access, run: next }) : conflict();
       }
-      if (!source.available) return errors(409, source.reason);
+      const source=lane ? await github.initialRepairPullSource?.(sourceFor(current),lane) : frozen;
+      if (!source?.available) return errors(409, source?.reason ?? 'The configured repair lane is unavailable');
       if (sourceFor(current).tree_sha && source.tree_sha !== sourceFor(current).tree_sha) return errors(409, 'The published tree differs from the reviewed repair');
       if (!await sameCandidate()) return errors(409, 'Task acceptance changed during publication confirmation');
       if (current.transfer && current.transfer.status !== 'failed') {
-        if (!source.branch_exists || (current.transfer.tree_sha && current.transfer.tree_sha !== source.tree_sha)) {
+        if (!(lane?frozen.branch_exists:source.branch_exists) || (current.transfer.tree_sha && current.transfer.tree_sha !== source.tree_sha)) {
           return errors(409, 'The protected branch does not match the verified transfer');
         }
         next.transfer = { ...current.transfer, status: 'verified', tree_sha: source.tree_sha, verified_at: at };
@@ -882,8 +891,10 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
       }
       next.publication = { id: action.operation_id, at, status: 'reserved', tree_sha: source.tree_sha, branch };
       if (!await update(next, current.version, action.operation_id, 'publication_reserved')) return conflict();
-      const response = await sameCandidate() ? await github.openCandidatePull(sourceFor(next), branch, source,
-        current.task?.authorization==='scoped_independent_verifier'?sameCandidate:undefined) : { status: 'rejected' };
+      const response=await sameCandidate() ? (lane ?
+        await github.openInitialRepairPull(sourceFor(next),lane,sameCandidate) :
+        await github.openCandidatePull(sourceFor(next),branch,source,
+          current.task?.authorization==='scoped_independent_verifier'?sameCandidate:undefined)) : {status:'rejected'};
       next.publication = { ...next.publication, status: response.status };
       if (response.pr_number) {
         const inspected = { ...next, pr_number: response.pr_number, published_branch: branch };

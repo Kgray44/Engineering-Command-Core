@@ -320,16 +320,19 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
     } catch { return null; }
   }
 
-  async function publicationSource(task, branch) {
+  async function publicationSource(task, branch, repairRulesetId) {
     if (!token) return { reason: 'Authenticated GitHub reads are required.' };
-    const reader = githubReader(read, AbortSignal.timeout(8000), token, Date.now, null, 0, repository);
+    const reader = githubReader((url,init)=>read(url,{...init,cache:'no-store'}), AbortSignal.timeout(8000), token, Date.now, null, 0, repository);
     try {
       const branchRules = await reader.get('/rules/branches/' + encodeURIComponent(branch) + '?per_page=100');
       const rules = Array.isArray(branchRules.data) && !branchRules.hasNext ? branchRules.data : [];
-      const frozen = rules.find(rule => rule.type === 'update' && rule.ruleset_source_type === 'Repository' &&
+      const frozen = rules.find(rule => rule.type === (repairRulesetId ? 'non_fast_forward' : 'update') &&
+        (!repairRulesetId || rule.ruleset_id === repairRulesetId) && rule.ruleset_source_type === 'Repository' &&
         rule.ruleset_source === repository && positive(rule.ruleset_id) &&
         rules.some(item => item.ruleset_id === rule.ruleset_id && item.type === 'deletion'));
-      if (!frozen) return { reason: 'The integration branch needs an active ruleset restricting updates and deletion.' };
+      if (!frozen || (repairRulesetId && rules.some(rule=>rule.type==='update')))
+        return {reason:repairRulesetId ? 'The repair pull request needs its configured fast-forward-only ruleset without deletion.' :
+          'The integration branch needs an active ruleset restricting updates and deletion.'};
       const rulesetPath = '/rulesets/' + frozen.ruleset_id;
       let ruleset = (await reader.get(rulesetPath)).data;
       // GitHub omits bypass_actors for callers without write access to rulesets.
@@ -339,7 +342,7 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
         ruleset = (await policyReader.get(rulesetPath)).data;
         if (ruleset?.id !== frozen.ruleset_id) return { reason: 'GitHub did not confirm the immutable ruleset identity.' };
       }
-      if (ruleset?.enforcement !== 'active' || !Array.isArray(ruleset.bypass_actors) || ruleset.bypass_actors.length) {
+      if ((repairRulesetId && ruleset?.id!==repairRulesetId) || ruleset?.enforcement !== 'active' || !Array.isArray(ruleset.bypass_actors) || ruleset.bypass_actors.length) {
         return { reason: 'GitHub did not confirm that the integration branch ruleset disallows bypass.' };
       }
       const ref = await reader.get('/git/ref/heads/' + branch.split('/').map(encodeURIComponent).join('/')).catch(error => {
@@ -421,7 +424,25 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
     } catch { return null; }
   }
 
-  async function openCandidatePull(task, branch, source, authorize) {
+  async function initialRepairPullSource(task, scope) {
+    const {integration_id,lane_ruleset_id}=scope??{};
+    if(!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(integration_id) ||
+        !positive(lane_ruleset_id) || !isRevision(task?.tree_sha)) return {reason:'Invalid protected repair-lane scope.'};
+    const proof=await publicationSource(task,'aads/integration/'+integration_id);
+    if(!proof.available || !proof.branch_exists || proof.pr_number || proof.tree_sha!==task.tree_sha)
+      return {reason:'The original candidate must be frozen before opening the repair pull request.'};
+    return publicationSource(task,'aads/repair-pr/'+integration_id,lane_ruleset_id);
+  }
+  async function openInitialRepairPull(task,scope,authorize) {
+    if(typeof authorize!=='function')return {status:'rejected'};
+    const source=await initialRepairPullSource(task,scope);
+    if(!source.available || source.tree_sha!==task.tree_sha || !await authorize())return {status:'rejected'};
+    return writeCandidatePull(task,'aads/repair-pr/'+scope.integration_id,source,authorize,()=>initialRepairPullSource(task,scope));
+  }
+  function openCandidatePull(task,branch,source,authorize) {
+    return writeCandidatePull(task,branch,source,authorize,()=>publicationSource(task,branch));
+  }
+  async function writeCandidatePull(task, branch, source, authorize, observe) {
     if (!publishToken) return { status: 'rejected' };
     try {
       const post = (path, body) => fetcher('https://api.github.com/repos/' + repository + path, {
@@ -436,7 +457,7 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
         await created.body?.cancel();
         if (created.status !== 201) return { status: [400, 401, 403, 404].includes(created.status) ? 'rejected' : 'unknown' };
       }
-      const verified = await publicationSource(task, branch);
+      const verified = await observe();
       if (!verified.available || !verified.branch_exists || verified.tree_sha !== source.tree_sha) return { status: 'unknown' };
       if (verified.pr_number) return { status: 'opened', pr_number: verified.pr_number };
       if (authorize && !await authorize()) return {status:'rejected',reason:'authorization_expired'};
@@ -540,5 +561,5 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
     }
   }
   return { inspect, inspectLanded, preview: candidate => inspect(candidate, true), requestMerge, rerunTarget,
-    mergeStatus, publicationSource, samePullSource, openCandidatePull, repairSource, transferAnchor };
+    mergeStatus, publicationSource, samePullSource, initialRepairPullSource, openInitialRepairPull, openCandidatePull, repairSource, transferAnchor };
 }

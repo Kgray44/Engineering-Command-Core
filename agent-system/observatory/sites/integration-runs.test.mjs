@@ -1097,14 +1097,15 @@ test('delivery polling keeps the original PR and requires the fresh exact repair
   const delivered={...original,version:2,head_sha:repaired,pr_number:5,state:'checking',
     task:{...original.task,authorization:'scoped_independent_verifier',delivery_task_version:1,tree_sha:sha('9')},
     policy:{...original.policy,approval:'verified_delivery_defaults'},published_branch:'aads/repair-pr/'+original.id,
-    same_pull_advance:{status:'observed',prior:head,candidate:repaired,tree,base,pr_number:5},
+    same_pull_lane:{ruleset_id:77},
+    same_pull_advance:{status:'observed',prior:head,candidate:repaired,tree,base,pr_number:5,lane_ruleset_id:77},
     reviewed_source:{id,head_sha:repaired,parent_sha:head,tree_sha:tree,attempt_id:nextId,task_version:2,
       repair_id:repairId,review_id:reviewId,branch:attempt.branch}};
   db.prepare('UPDATE integration_runs SET record=?,head_sha=?,pr_number=?,state=?,version=?,updated_at=?,event=? WHERE id=?')
     .run(JSON.stringify(delivered),repaired,5,'checking',2,finished_at,JSON.stringify({operation_id:uuid()}),original.id);
   const access={automatic_delivery_enabled:true,automatic_delivery_tasks:[id],publish_enabled:true,merge_enabled:true,
     automatic_delivery_since:new Date(now-300_000).toISOString(),
-    automatic_delivery_verifier_grant:{task_id:id,repository:repo.full_name,spec_version:1,expires_at:now+240_000}};
+    automatic_delivery_verifier_grant:{task_id:id,repository:repo.full_name,spec_version:1,lane_ruleset_id:77,expires_at:now+240_000}};
   const tick=(offset)=>call({op:'delivery_tick',operation_id:uuid()},owner,'live',true,{access,worker:true,deliveryWorker:true,now:now+offset});
   const snapshot={base_revision:head,spec_version:1,revision:repaired,implementation_session:sessionId};
   const report={outcome:'passed',session_id:uuid(),tree};
@@ -1124,4 +1125,47 @@ test('delivery polling keeps the original PR and requires the fresh exact repair
   assert.equal(result.run.landed_ci.state,'passed');
   assert.equal(submissions,1);
   assert.equal(db.prepare('SELECT count(*) AS count FROM integration_runs WHERE task_id=?').get(id).count,1);
+});
+
+test('initial same-PR publication requires an immutable source and its configured fast-forward-only lane', async () => {
+  const id=uuid(), lane='aads/repair-pr/'+id, frozen='aads/integration/'+id;
+  const task={head_sha:head,parent_sha:base,tree_sha:merged};
+  const writes=[], refs=new Map();
+  let laneRulesId=3, bypass=[], authorization=true;
+  const github=githubIntegration(async (input,options)=>{
+    const route=decodeURIComponent(new URL(input).pathname.split('/').slice(4).join('/'));
+    if(options.method==='POST') {
+      const payload=JSON.parse(options.body);writes.push(payload);
+      if(route==='git/refs') {
+        const branch=payload.ref.slice(11);
+        refs.set(branch,{ref:payload.ref,object:{sha:payload.sha,type:'commit'}});
+        return Response.json({}, {status:201});
+      }
+      assert.equal(route,'pulls');return Response.json({number:12},{status:201});
+    }
+    const rule=(type,ruleset_id)=>({type,ruleset_id,ruleset_source_type:'Repository',ruleset_source:repo.full_name});
+    if(route==='rules/branches/'+lane)return Response.json(['non_fast_forward','deletion'].map(type=>rule(type,laneRulesId)));
+    if(route==='rules/branches/'+frozen)return Response.json(['update','deletion'].map(type=>rule(type,1)));
+    if(route==='rulesets/1')return Response.json({id:1,enforcement:'active',bypass_actors:[]});
+    if(route==='rulesets/3')return Response.json({id:3,enforcement:'active',bypass_actors:bypass});
+    if(route.startsWith('git/ref/heads/'))return refs.has(route.slice(14))?Response.json(refs.get(route.slice(14))):new Response(null,{status:404});
+    if(route==='git/commits/'+head)return Response.json({sha:head,parents:[{sha:base}],tree:{sha:merged}});
+    if(route==='pulls')return Response.json([]);
+    assert.fail(route);
+  },'read-token',null,'publish-token');
+  const scope={integration_id:id,lane_ruleset_id:3};
+  const query=()=>github.initialRepairPullSource(task,scope);
+  assert.equal((await query()).available,undefined);
+  refs.set(frozen,{ref:'refs/heads/'+frozen,object:{sha:head,type:'commit'}});
+  laneRulesId=4;assert.equal((await query()).available,undefined);
+  laneRulesId=3;
+  bypass=[{actor_id:9}];assert.equal((await query()).available,undefined);
+  bypass=[];authorization=false;
+  assert.equal((await github.openInitialRepairPull(task,scope,()=>authorization)).status,'rejected');
+  assert.equal(writes.length,0);
+  authorization=true;
+  assert.deepEqual(await github.openInitialRepairPull(task,scope,()=>authorization),{status:'opened',pr_number:12});
+  assert.equal(writes[0].ref,'refs/heads/'+lane);
+  assert.equal(writes[1].head,lane);
+  assert.equal(refs.get(frozen).object.sha,head);
 });
