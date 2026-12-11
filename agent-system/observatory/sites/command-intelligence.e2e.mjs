@@ -343,6 +343,7 @@ test('Command Center navigation and owner Memory controls work through a real de
 
   await capture('ask-ecc-thread');
   await page.keyboard.press('Escape');
+  await dialogDOM.and(page.locator('[data-phase="closed"]')).waitFor({state:'attached'});
 
   await page.setViewportSize({width:390,height:844});
   await askTrigger.click();
