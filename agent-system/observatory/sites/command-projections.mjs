@@ -150,14 +150,16 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
     if(dashboard.status!==200||operations.status!==200||history.status!==200) return null;
     const {metrics,definitions}=dashboard.body;
     const {active,queue,workers}=operations.body;
-    const recent=new Map([...active,...queue.slice(0,3),...history.body.reviews.slice(0,5)].map(run=>[run.id,run]));
+    const liveRuns=[...active,...queue.slice(0,3)];
+    const liveIds=new Set(liveRuns.map(run=>run.id));
+    const recent=history.body.reviews.slice(0,5).filter(run=>!liveIds.has(run.id));
     return {summary:{title:'Verifier dashboard',total:metrics.total,running:metrics.running,queued:metrics.queued,
       passed:metrics.passed,failed:metrics.failed,blocked:metrics.blocked,interrupted:metrics.interrupted,
       pass_rate:metrics.pass_rate,pass_sample:metrics.pass_sample,pass_rate_definition:definitions.pass_rate,
       average_duration_ms:metrics.average_duration_ms,duration_sample:metrics.duration_sample,
       verifier_workers_with_recent_heartbeat:workers.filter(worker=>now-worker.last_seen_at<=120000).length,
       coverage:'All retained Verifier runs in this repository. Active, queued, and recent rows are a bounded sample.'},
-    runs:[...recent.values()].slice(0,8).map(run=>({id:run.id,task_id:run.task_id,revision:run.revision,
+    runs:[...liveRuns,...recent].slice(0,8).map(run=>({id:run.id,task_id:run.task_id,revision:run.revision,
       title:bounded(run.title),state:run.state,outcome:run.outcome,objectives:run.objectives}))};
   });
   const runningWork=()=>readOnce('running-work',async()=>{
