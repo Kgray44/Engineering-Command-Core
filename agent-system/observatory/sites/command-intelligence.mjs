@@ -2,10 +2,10 @@ import { uuid } from './application-config.mjs';
 import { isRevision, readBounded } from './github.mjs';
 import { createChangeReader, pullNumber } from './command-changes.mjs';
 import { commandReads } from './command-projections.mjs';
-import { briefingWindow } from './command-facts.mjs';
+import { briefingWindow, isWorkspaceOverview } from './command-facts.mjs';
 import { compileSchema } from './intelligence/schema.mjs';
 import { redactText } from './intelligence/security.mjs';
-import { acceptChat, chatHistory, chatMetrics, chatOutput, chatPrompt, presentChat, pullChatHeading, safeChatHistory, selectChatReads, summarizeRecentPulls } from './ask-chat.mjs';
+import { acceptChat, chatHistory, chatMetrics, chatOutput, chatPrompt, needsFailureContext, presentChat, pullChatHeading, safeChatHistory, selectChatReads, summarizeRecentPulls, visibleChatText } from './ask-chat.mjs';
 import { sha256 } from './task-telemetry.mjs';
 
 export const commandPath='/api/command-intelligence/v1';
@@ -30,7 +30,8 @@ const factsPrompt='Use only the scoped engineering observations in the untrusted
 const definitions={
   'INT-05':['Project insight','analytical','project',projectSubject,'Explain current progress, blockers, shared dependencies and missing coverage.'],
   'INT-08':['Ask ECC','analytical','ask',askSubject,chatPrompt],
-  'INT-09':['Attention explanation','routine','overview',object({}),'Summarize the highest impact open items. Do not discard mandatory notices.'],
+  'INT-09':['Attention explanation','routine','attention',object({}),
+    'Explain the current Needs attention items. Lead with specific blockers or failures and group related owner reviews. Preserve mandatory notices. Use up to three short observations and two next steps. Put citations only in refs.'],
   'INT-15':['Commit summary','routine','commit',commitSubject,'Summarize changed areas and implications from file change evidence. A commit title does not establish intent.'],
   'INT-16':['Pull request summary','analytical','pull',pullSubject,'Explain the exact head and base, changes, verified checks, open risks and recorded integration.'],
   'INT-17':['Changelog draft','routine','range',rangeSubject,'Draft release notes from the provided landed range. Include only evidenced changes. Empty groups are allowed. Identify unclear details in limitations.'],
@@ -38,8 +39,65 @@ const definitions={
   'INT-30':['Next actions','routine','project',projectSubject,'Identify ready work, unmet prerequisites, existing plans, missing evidence and owner decisions. Do not invent new phases.'],
 };
 const item=(type,canonicalId,revision,data)=>({type,canonicalId:String(canonicalId),revision:String(revision),data});
+function attentionSource(entry) {
+  const [path,search]=entry.href.split('?');
+  const target=path==='#merge'?new URLSearchParams(search).get('task'):entry.subject;
+  const type=path.startsWith('#tasks/')?'task':path.startsWith('#verifier/run/')?'verifier'
+    :path==='#merge'&&target?'delivery':'overview';
+  // Current items can be refreshed without changing what needs attention.
+  const record={title:entry.title,kind:entry.kind,mandatory:entry.mandatory,count:entry.count,
+    ...(entry.id.startsWith('current:')||entry.id.startsWith('current-delivery:')?{}:{at:entry.at})};
+  return item(type,type==='overview'?'overview':target,entry.groupId,record);
+}
+
+function workspaceSummary(evidence) {
+  const overview=evidence.find(source=>source.type==='overview');
+  if(!overview) return null;
+  const {active,blocked,counts}=overview.record;
+  const outcome=counts.completed>0||!counts.merged?['completed','Completed in 24h',counts.completed]:['merged','Merged in 24h',counts.merged];
+  const metrics=[['active','Active Tasks',active],['blocked','Blocked Tasks',blocked],outcome]
+    .filter(([, ,value])=>Number.isSafeInteger(value)).map(([id,label,value])=>({id,label,value,unit:'count'}));
+  return {metrics,refs:[overview.id]};
+}
+
+function blockerReply({project,total,tasks}) {
+  const location=project?'this project’s direct Tasks':'the workspace';
+  const scope=project?'':'No project is selected. ';
+  const answer=scope+(total===0?'No blocked Tasks are recorded in '+location+'.':
+    String(total)+(total===1?' blocked Task is':' blocked Tasks are')+' recorded in '+location+'.');
+  const keyPoints=tasks.slice(0,2).map(task=>{
+    const name=redactText(task.title??'Blocked Task');
+    const blocker=task.blockers[0];
+    if(!blocker) return name+' is marked blocked.';
+    if(blocker.name) return name+' is waiting on '+redactText(blocker.name)+'.';
+    const label={task:'a prerequisite Task',milestone:'a project milestone',project:'the project state',capability:'a required capability'};
+    return name+' is blocked by '+(label[blocker.type]??'a recorded prerequisite')+'.';
+  });
+  return {heading:project?'Project blockers':'Workspace blockers',reply:{answer,keyPoints}};
+}
+
+const failureClarification={heading:'Which failure?',reply:{
+  answer:'I don’t see a specific failure attached to this question. Open the affected task or tell me its name, error, or failed run so I can check for a match.',
+}};
+
+function presentAttention(value,prepared) {
+  const advice=Object.fromEntries(Object.entries(value).map(([key,content])=>[key,
+    Array.isArray(content)?content.map(visibleChatText).filter(Boolean):visibleChatText(content)]));
+  return {advice,sources:prepared.input.evidence.map(({id,record})=>({id,title:record.title}))};
+}
+
 const sourceItems=(kind,data,subject)=> {
   if (kind==='task') return [item('task',data.id,data.version,data)];
+  if (kind==='attention') return [
+    item('overview','overview','attention',{title:data.problemsOnly?'Recorded workspace problems':'Current attention items',total:data.items.length,
+      mandatory:data.items.filter(entry=>entry.mandatory).length,truncated:data.truncated||data.items.length>30}),
+    ...data.items.slice(0,30).map(attentionSource).sort((a,b)=>a.revision.localeCompare(b.revision)),
+  ];
+  if (kind==='blockers') return [
+    item(data.project?'project':'overview',data.project?.id??'overview',data.project?.version??'blockers',
+      {title:data.project?.name??'Workspace blockers',scope:data.project?'Selected project’s direct Tasks':'Workspace Tasks',blockedTaskCount:data.total}),
+    ...data.tasks.map(task=>item('task',task.id,task.version,task)),
+  ];
   if (kind==='project') return [
     item('project',data.project.id,data.project.version,{...data,tasks:undefined}),
     ...data.tasks.map(task=>item('task',task.id,task.version,task)),
@@ -74,8 +132,9 @@ const sourceItems=(kind,data,subject)=> {
     const wantsUsage=!chat||/\b(tokens?|usage|spend|cost)\b/i.test(subject.question);
     const workers=chat?data.workers.map(({id,state,fresh})=>({id,state,fresh})).sort((a,b)=>a.id.localeCompare(b.id)):data.workers;
     const coverage=chat?{...data.coverage,githubAt:undefined}:data.coverage;
+    const counts=chat?Object.fromEntries(Object.entries(data.counts).filter(([key])=>['completed','verified','merged','failed','interrupted','repairing','recovered'].includes(key))):data.counts;
     return [
-      item('overview','overview',data.interval.start+'/'+data.interval.end,{counts:data.counts,active:data.active,blocked:data.blocked,
+      item('overview','overview',data.interval.start+'/'+data.interval.end,{counts,active:data.active,blocked:data.blocked,
         ...(wantsWorkers?{workers:workers.slice(0,6),freshWorkers:workers.filter(worker=>worker.fresh).length}:{}),
         coverage,interval:data.interval,...(wantsUsage?{usage:data.usage}:{})}),
       ...data.events.slice(0,5).map(entry=>item('event',entry.id,entry.at,entry)),
@@ -120,10 +179,19 @@ export async function prepareCommand({kind,reads,subject}) {
   if (!sources.length) return null;
   const recentPulls=packets.some(packet=>packet.kind==='recent-pulls'&&packet.sources.length>0);
   const pullSummary=recentPulls?summarizeRecentPulls(conversation.question,evidence):null;
+  const workspaceOverview=chat&&isWorkspaceOverview(conversation.question);
+  const summary=pullSummary??(workspaceOverview?workspaceSummary(evidence):null);
+  const blockers=packets.find(packet=>packet.kind==='blockers')?.data;
+  const recordedReply=blockers?blockerReply(blockers):null;
   return {input:{ ...(chat?{...conversation,metrics:chatMetrics(evidence)}:{}), evidence, missing,
+      ...(blockers?{blockerScope:blockers.project?'selected project, direct Tasks':'workspace, no project selected'}:{}),
       ...(pullSummary?{pullRequestCounts:pullSummary.counts}:{}) },
-    ...(recentPulls?{heading:pullChatHeading(conversation.question),pullSummary}:{}),
-    coverage:missing.length?'Partial application coverage. Missing '+missing.join(', ')+'.'
+    ...(recordedReply?{heading:recordedReply.heading,recordedReply}:{}),
+    ...(workspaceOverview?{heading:'Workspace overview'}:{}),
+    ...(recentPulls?{heading:pullChatHeading(conversation.question)}:{}),
+    ...(summary?{summary}:{}),
+    coverage:kind==='attention'?'Current Needs attention records in this workspace.'
+      :missing.length?'Partial application coverage. Missing '+missing.join(', ')+'.'
       :recentPulls?'Up to five pull requests from the scoped GitHub list. Changes are represented by PR titles. Requested checks cover only linked runs in the snapshot.'
       :'Scoped application records. Coverage and limits are in the observations.',
     sources};
@@ -132,13 +200,14 @@ export async function prepareCommand({kind,reads,subject}) {
 export function registerCommandIntelligence(registry,{readOptions=()=>({})}={}) {
   for(const [id,[label,tier,kind,subjectSchema,prompt]] of Object.entries(definitions)) {
     const chat=id==='INT-08';
-    registry.register({id,label,tier,group:'command',promptVersion:chat?5:1,schemaVersion:chat?3:1,subjectSchema,
+    registry.register({id,label,tier,group:'command',promptVersion:chat?6:id==='INT-09'?2:1,schemaVersion:chat?3:1,subjectSchema,
       prompt:factsPrompt+' '+prompt,outputSchema:chat?chatOutput:id==='INT-17'?changelog:advice,
       acceptOutput(value,prepared,refs) {return Array.isArray(refs)&&refs.length>0&&(!chat||acceptChat(value,prepared,refs));},
-      ...(chat?{present:presentChat,referenceIds:(_value,prepared)=>prepared.pullSummary?.refs??[]}:{}),
+      ...(chat?{present:presentChat,referenceIds:(_value,prepared)=>prepared.summary?.refs??[]}:{}),
+      ...(id==='INT-09'?{present:presentAttention}:{}),
       async prepare(context) {
         const {db,scope,subject,signal}=context;
-        if (kind==='ask'&&!subject.question.trim()) return null;
+        if (chat&&(!subject.question.trim()||needsFailureContext(subject))) return null;
         if (kind==='briefing') {
           try {briefingWindow(subject);} catch {return null;}
         }
@@ -147,7 +216,7 @@ export function registerCommandIntelligence(registry,{readOptions=()=>({})}={}) 
 
         return prepareCommand({kind,subject,reads:commandReads({db,scope,...options,
           // Read the same interval twice, while still fetching fresh records for revalidation.
-          ...(chat?{now:context.requestedAt}:{}),
+          ...((chat||kind==='attention')?{now:context.requestedAt}:{}),
           changes:options.fetcher?createChangeReader({db,scope,signal,...options}):null})});
       },
     });
@@ -178,9 +247,11 @@ export async function commandReadRoute({request,url,db,scope,fetcher,readToken,m
     let ask;
     try {ask=JSON.parse(await readBounded(request.body,20000));} catch {return {status:400,body:{state:'INVALID_REQUEST'}};}
     if(!validAsk(ask)||!ask.question.trim()) return {status:400,body:{state:'INVALID_REQUEST'}};
+    if(needsFailureContext(ask)) return {status:200,body:{state:'READY',sources:[],presentation:failureClarification}};
     const reads=commandReads({db,scope,readToken,memorySearch,changes:createChangeReader({db,scope,fetcher,token:readToken})});
     const result=await prepareCommand({kind:'ask',reads,subject:ask});
     return {status:200,body:result?{state:'READY',sources:result.sources,coverage:result.coverage,
+      ...(result.recordedReply?{presentation:result.recordedReply}:{}),
       input:{evidence:result.input.evidence,metrics:result.input.metrics}}:{state:'SOURCE_UNAVAILABLE'}};
   }
   if(request.method!=='GET') return {status:405,body:{state:'INVALID_REQUEST'}};

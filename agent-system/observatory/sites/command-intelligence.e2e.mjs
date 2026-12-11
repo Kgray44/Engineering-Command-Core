@@ -26,6 +26,12 @@ test('Command Center navigation and owner Memory controls work through a real de
   let generated=0;
   const provider=createMockProvider(async ({sources,input})=>{
     generated++;
+    if(!input.question) {
+      const authorization=input.evidence.find(({record})=>record.kind==='authorization');
+      assert.ok(authorization);
+      return {output:{data:{observations:['Synthetic protected rollout requires authorization ['+authorization.id+'].'],
+        interpretation:[],suggestedActions:[],missingEvidence:[],uncertainty:''},refs:[authorization.id]}};
+    }
     const memory=input.question==='Find memory about the replacement runner receipt';
     if(memory) {
       const ref=input.evidence.find(source=>source.type==='memory');
@@ -260,7 +266,7 @@ test('Command Center navigation and owner Memory controls work through a real de
   assert.equal(inference,1);
   assert.equal(generated,0);
   const policy=await stage.run('/api/intelligence',{op:'update_settings',revision:0,settings:{...DEFAULT_SETTINGS,
-    enabled:true,consent:true,enabledGroups:{command:true},enabledCapabilities:{'INT-08':true}}});
+    enabled:true,consent:true,enabledGroups:{command:true},enabledCapabilities:{'INT-08':true,'INT-09':true}}});
   assert.equal(policy.status,200,JSON.stringify(policy.body));
   await page.keyboard.press('Alt+k');
   await page.getByLabel('Engineering question').fill('Show projects');
@@ -378,4 +384,23 @@ test('Command Center navigation and owner Memory controls work through a real de
   assert.equal(await draft.inputValue(),'Owner-edited release notes');
   await strip.getByRole('button',{name:'Select a merged range',exact:true}).click();
   assert.equal(await page.getByLabel('From (exclusive)').evaluate(input=>document.activeElement===input),true);
+
+  await page.goto(stage.origin+'/#overview');
+  await page.getByRole('button',{name:'Engineering briefing',exact:true}).click();
+  await page.getByRole('button',{name:'Explain attention items',exact:true}).click();
+  const attention=page.locator('.ecc-command-analysis');
+  await attention.getByText('Synthetic protected rollout requires authorization.',{exact:true}).waitFor();
+  await attention.getByText('Sources (1)',{exact:true}).click();
+  assert.equal(await attention.getByRole('link',{name:'Synthetic protected rollout',exact:true}).getAttribute('href'),'#merge?task='+taskId);
+  await capture('attention-explanation');
+
+  await askTrigger.click();
+  const openingCount=generated;
+  await page.getByLabel('Engineering question').fill('Have we encountered this failure before?');
+  await page.getByLabel('Engineering question').press('Enter');
+  const clarification=dialog.getByRole('article',{name:'Recorded answer'});
+  await clarification.getByRole('heading',{name:'Which failure?',exact:true}).waitFor();
+  assert.equal(await clarification.locator('a').count(),0);
+  assert.equal(generated,openingCount);
+  await capture('ask-failure-clarification');
 });
