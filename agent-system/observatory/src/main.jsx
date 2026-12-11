@@ -33,6 +33,7 @@ import './styles.css';
 const IntelligenceSettings=lazy(()=>import('./intelligence-settings.jsx').then(module=>({default:module.IntelligenceSettings})));
 const loadTaskControls=()=>import('./task-engine-controls.jsx');
 const TaskEngineControls=lazy(()=>loadTaskControls().then(module=>({default:module.TaskEngineControls})));
+const TaskCompletionRecap=lazy(()=>import('./verifier-intelligence.jsx').then(module=>({default:module.TaskCompletionRecap})));
 const TaskDeliveryEvidence=lazy(()=>import('./task-engine-controls.jsx').then(module=>({default:module.TaskDeliveryEvidence})));
 const loadTaskTelemetry=()=>import('./task-telemetry.jsx');
 const TaskTelemetry=lazy(()=>loadTaskTelemetry().then(module=>({default:module.TaskTelemetry})));
@@ -489,6 +490,7 @@ return <div className="app-shell"><Ambient/><aside className="sidebar"><div clas
   {(proposalControls||canonical&&hasLiveFeed&&!publishedIntake)&&<button className="quiet-button" onClick={()=>jumpToSection('task-editor')}>Task editor</button>}
   <button className="quiet-button" onClick={()=>jumpToSection('task-attempts')}>Attempts</button>
   <button className="quiet-button" onClick={()=>jumpToSection('task-evidence')}>Evidence</button>
+  {!demo&&canonical&&<button className="quiet-button" onClick={()=>jumpToSection('task-delivery')}>Completion recap</button>}
   <button className="quiet-button" onClick={()=>jumpToSection('task-telemetry')}>Telemetry</button>
 </nav>
 {detailState==='completed'&&<div className="task-completion" role="status"><CheckCircle2 size={24} aria-hidden="true"/><div><strong>Implementation complete</strong><small>Owner accepted the verified result.</small></div></div>}
@@ -546,8 +548,10 @@ return <div className="app-shell"><Ambient/><aside className="sidebar"><div clas
 {page==='detail'&&!demo&&current&&hasLiveFeed&&
   <Suspense fallback={<p role="status">Loading failure investigation…</p>}><TaskFailureInvestigation key={current.id} task={current} records={records}
     events={execution?.events ?? []} github={github} ui={githubUi}/></Suspense>}
-{page==='detail'&&canonical&&<Rise><Panel title="Execution and delivery"><Suspense fallback={<p role="status">Loading delivery records…</p>}>
+{page==='detail'&&canonical&&<Rise><Panel id="task-delivery" title="Execution and delivery"><Suspense fallback={<p role="status">Loading delivery records…</p>}>
   <TaskDeliveryEvidence task={canonical.task} lifecycle={canonical.lifecycle} landedCI={canonical.landed_ci}/>
+  {!demo && <TaskCompletionRecap key={canonical.task.id} taskId={canonical.task.id} headers={verificationHeaders} runHref={verifierRunHref}
+    binding={JSON.stringify([canonical.version,canonical.landed_ci,integrationRuns.runs.map(run=>run.version),refreshId.current])}/>}
 </Suspense></Panel></Rise>}
 {page==='detail'&&current&&<Rise delay={.17}><Panel title="Full engineering record"><RawTaskRecord key={current.id} records={{task:current,attempts:related(current.id,'attempt'),evidence:related(current.id,'evidence'),telemetry:related(current.id,'telemetry'),context_snapshots:related(current.id,'context_snapshot'),verification_profiles:profiles.filter(p=>p.profile_id===current.acceptance?.profile_id)}}/></Panel></Rise>}
 {page==='intelligence'&&<Suspense fallback={<p>Loading Intelligence settings…</p>}><IntelligenceSettings headers={verificationHeaders} Panel={Panel}/></Suspense>}

@@ -1,6 +1,7 @@
 import { isTaskWorkerKey, readTaskRows, taskAttemptRecord, taskEnginePath, taskOperation } from './task-engine.mjs';
 import { verifierOperation, verifierPath } from './verifier.mjs';
 import { verifierQuery } from './verifier-queries.mjs';
+import { verifierIntelligenceHttp, verifierIntelligencePath } from './verifier-intelligence-http.mjs';
 import { mcp } from './mcp.mjs';
 import { MAX_SYNC_BYTES, validateProjection, storeProjection } from './sync.mjs';
 import { proposedTask, TASK_REQUEST_MAX_BYTES } from '../intake.mjs';
@@ -49,6 +50,11 @@ export function createWorker({ assets, validate, sourceRevision, validateEvent, 
       return json({pricing: await lookupOpenAIPrice(priceRoute[1])});
     }
     const namespace = verification === null ? 'live' : 'verification:' + verification;
+    if (url.pathname === verifierIntelligencePath) {
+      if (!application || owner !== env.OBSERVATORY_TASK_ENGINE_OWNER_ID) return error('Verifier owner access required',403);
+      if (!env.DB) return error('Verification evidence storage unavailable',503);
+      return verifierIntelligenceHttp({db:env.DB,scope:{applicationId:application.id,owner,namespace,repository},request,url});
+    }
     const overview = url.pathname === '/api/overview';
     const intake = url.pathname === '/api/tasks';
     const taskEngine = url.pathname === taskEnginePath;

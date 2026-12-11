@@ -4,6 +4,7 @@ import { createOpenAIProvider } from './intelligence/provider.mjs';
 import { intelligenceRoute } from './intelligence/routes.mjs';
 import { createIntelligenceService } from './intelligence/service.mjs';
 import { registerTaskIntelligence } from './task-intelligence.mjs';
+import { registerVerifierIntelligence } from './verifier-intelligence-capabilities.mjs';
 import { applicationId, repositoryName, uuid } from './application-config.mjs';
 import { readBounded } from './github.mjs';
 import { projectOperation } from './projects.mjs';
@@ -59,6 +60,7 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
   if (!Array.isArray(applications) || !applications.length || !applicationId.test(portfolio.id)) throw Error('Invalid portfolio');
   const registry = createCapabilityRegistry();
   registerTaskIntelligence(registry);
+  registerVerifierIntelligence(registry);
   for (const register of intelligenceRegistrars) register(registry);
   const intelligence = createIntelligenceService({ registry, priceCard: resolvePriceCard(intelligencePriceCard) });
   const byId = new Map();

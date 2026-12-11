@@ -16,6 +16,26 @@ Open a run from active operations, the queue, history, or the Task's verificatio
 
 **Related runs** links implementation attempts, recorded repair dispositions, independent reviews and revision-matched delivery records. Read the current-source and original-outcome indicators together. CI, owner acceptance and protected integration retain their own evidence and permissions.
 
+## Verification intelligence
+
+The run **Overview** shows objective coverage. Open **Findings** to expand the original findings inside a group, **Related runs** to compare an earlier attempt, and **Evidence** to inspect screenshots. A linked, finalized independent review must pass the unchanged objective before the comparison shows a finding as resolved. Missing findings and changed scope remain visible.
+
+Open **Completion recap** from the Task shortcuts to check implementation, independently recorded tests, repair history, GitHub CI, publication, merge, deployment evidence, and owner acceptance.
+
+When Intelligence is enabled for the application, the owner can request an evidence summary (INT-23), visual review (INT-10), or completion recap (INT-25). Results record the source revision and generation time and are labeled advisory. ECC revalidates cached results against the exact sources. The independent Verifier and delivery records remain available during a provider outage.
+
+### Private screenshots
+
+Use an existing screenshot cited as a PNG artifact in the finalized Verifier report. In **Evidence**, attach the PNG and confirm its capture details. The private copy records the run, report digest, revision, capture metadata and a digest of the stored PNG. ECC removes ancillary PNG metadata. Each run can hold up to three copies of up to 512 KiB each. Removing a copy leaves the original artifact citation in place.
+
+Approve a comparable screenshot from an earlier passing standard run as a baseline. A design reference cited by the selected report can also be attached. ECC checks the route, viewport, scale, device profile, theme and recorded application state before sending multiple images. The owner inspects the selected images and grants transmission permission for the analysis. Shared Intelligence settings must permit visual transmission. Synthetic captures use the mock provider and remain labeled.
+
+A review can flag possible clipping, overlap, legibility, missing controls and other visible differences. Browser tests and owner inspection establish interaction, keyboard and focus behavior, animation, performance, semantic accessibility, authorization, backend behavior, and broader responsive coverage.
+
+### Repair consumer
+
+The INT-23 result provides `value.groups` and `value.recommendations`. A consumer revalidates the result through the shared service for the scoped run ID, revision, report digest and optional comparison identity. Call `groupFindings(originalFindings, result.value.groups)` with the canonical run findings. Each group retains the original finding IDs, severity, status, evidence and repair text. Unmatched findings remain visible. When the advisory result is unavailable, the canonical findings remain the repair source. This contract carries no dispatch or delivery authority.
+
 ## Analytics and worker health
 
 Date filters apply to runs by request time. Older runs use their last recorded activity where request time is unavailable. Pass rate includes passed, repair-required and rejected outcomes. Timing samples include measured values, with queue and execution duration kept distinct. First and eventual pass rates use decided lineages anchored to their first decided run in the selected scope. Repair success requires an independent pass on a linked repair candidate.

@@ -6,11 +6,11 @@
     "dev": "vite --host 127.0.0.1",
     "build": "vite build",
     "preview": "vite preview --host 127.0.0.1",
-    "test:workspace:e2e": "npm run build && node --test task-workspace.e2e.mjs sites/staging-browser.e2e.mjs sites/intelligence-browser.e2e.mjs category-icon-picker.e2e.mjs workspace-icons.e2e.mjs",
+    "test:workspace:e2e": "npm run build && node --test task-workspace.e2e.mjs sites/staging-browser.e2e.mjs sites/intelligence-browser.e2e.mjs sites/verifier-intelligence.e2e.mjs category-icon-picker.e2e.mjs workspace-icons.e2e.mjs",
     "start": "node server.mjs",
     "test": "node --test test.mjs acceptance.test.mjs engineering-analytics.test.mjs failure-investigation.test.mjs task-workspace.test.mjs verifier-run-data.test.mjs",
     "build:sites": "npm run build && node sites/build.mjs",
-    "test:sites": "node --test sites/intelligence/contract.test.mjs sites/intelligence/service.test.mjs sites/github-app-reader.test.mjs sites/delivery-policy.test.mjs sites/verifier.test.mjs sites/verifier-queries.test.mjs sites/worker.test.mjs sites/sync.test.mjs sites/github-detail.test.mjs sites/public-check-evidence.test.mjs sites/ci-controls.test.mjs sites/task-engine.test.mjs sites/landed-ci-receipts.test.mjs sites/integration-runs.test.mjs sites/command-core.test.mjs sites/staging.test.mjs sites/sites-stage.test.mjs"
+    "test:sites": "node --test sites/intelligence/contract.test.mjs sites/intelligence/service.test.mjs sites/github-app-reader.test.mjs sites/delivery-policy.test.mjs sites/verifier.test.mjs sites/verifier-queries.test.mjs sites/verifier-intelligence.test.mjs sites/verifier-intelligence-integration.test.mjs sites/worker.test.mjs sites/sync.test.mjs sites/github-detail.test.mjs sites/public-check-evidence.test.mjs sites/ci-controls.test.mjs sites/task-engine.test.mjs sites/landed-ci-receipts.test.mjs sites/integration-runs.test.mjs sites/command-core.test.mjs sites/staging.test.mjs sites/sites-stage.test.mjs"
   },
   "dependencies": {
     "lucide-react": "^0.468.0",
