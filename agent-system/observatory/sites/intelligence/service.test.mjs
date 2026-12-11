@@ -6,6 +6,7 @@ import { createIntelligenceService } from './service.mjs';
 import { createIntelligenceStore, DEFAULT_SETTINGS } from './store.mjs';
 import { createOpenAIProvider } from './provider.mjs';
 import { createCommandCore } from '../command-core.mjs';
+import { registerTaskIntelligence } from '../task-intelligence.mjs';
 
 function fixture(t) {
   const part = openPartition(':memory:');
@@ -126,6 +127,14 @@ test('provider tolerates rate limits, refusal, malformed output, network failure
       signal.addEventListener('abort', () => { clearTimeout(keepAlive); reject(signal.reason); }, { once: true });
     }) });
   assert.equal((await timed.generate(request)).state, 'TIMEOUT');
+});
+
+test('a successful Smart title result contains a usable title', () => {
+  const registry = createCapabilityRegistry();
+  registerTaskIntelligence(registry);
+  const definition = registry.get('INT-11');
+  assert.equal(definition.validateOutput({ data: { title: null }, refs: [] }), false);
+  assert.equal(definition.validateOutput({ data: { title: 'Show each build event once' }, refs: [] }), true);
 });
 
 test('provider rejects redirects without following them or retrying', async () => {
