@@ -1,6 +1,8 @@
 import { readBounded } from '../github.mjs';
 
 const base = 'https://api.openai.com/v1/';
+// Workers with older compatibility dates reject redirect: 'error' before sending.
+// Manual mode returns the original response; these callers reject every non-2xx.
 export const PROVIDER_ATTEMPTS = 2;
 const bearer = value => ({ authorization: 'Bearer ' + value, 'content-type': 'application/json' });
 const count = n => Number.isSafeInteger(n) && n >= 0 ? n : null;
@@ -41,7 +43,7 @@ export function createOpenAIProvider({ apiKey, fetcher = fetch, timeoutMs = 1450
     try {
       const timeout = AbortSignal.timeout(Math.min(timeoutMs, 4500));
       const response = await fetcher(base + 'models/' + encodeURIComponent(model.id), {
-        headers: bearer(apiKey), redirect: 'error', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+        headers: bearer(apiKey), redirect: 'manual', signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
       });
       await response.body?.cancel();
       return { state: response.ok ? 'READY' : response.status === 429 ? 'RATE_LIMITED' : 'UNAVAILABLE' };
@@ -69,7 +71,7 @@ export function createOpenAIProvider({ apiKey, fetcher = fetch, timeoutMs = 1450
       let response;
       try {
         response = await fetcher(base + 'responses', {
-          method: 'POST', headers: bearer(apiKey), redirect: 'error', body, signal: transportSignal,
+          method: 'POST', headers: bearer(apiKey), redirect: 'manual', body, signal: transportSignal,
         });
         if (!response.ok) {
           const rateLimited = response.status === 429;
