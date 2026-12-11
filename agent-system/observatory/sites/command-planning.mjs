@@ -1,20 +1,28 @@
-import { documentSegment, planningDocumentPath, planningRepository } from '../src/planning-source.mjs';
+import { documentSegment, planningDocumentPath, planningPdfPath, planningRepository } from '../src/planning-source.mjs';
 import { isRevision } from './github.mjs';
 import { redactText } from './intelligence/security.mjs';
 
 const root='Development_Docs';
 const collections=['Projects','Programs'];
-const maxFileBytes=192*1024;
+const maxMarkdownBytes=192*1024;
+const maxPdfBytes=768*1024;
 const ignoreWords=new Set(['project','projects','program','phase','planning','plan','roadmap','documents','document','give','all','details',
   'about','what','next','whats','should','current','the','this','with','for','from','that','show','tell','task','work','voyagewright','repo']);
 const words=value=>(String(value??'').toLowerCase().match(/[a-z0-9]+/g)??[]).filter(word=>word.length>=3&&!ignoreWords.has(word));
-const namedPhases=['zero','one','two','three','four','five','six','seven','eight','nine','ten'];
+const phaseNames=[
+  ['zero'],['one','first','i'],['two','second','ii'],['three','third','iii'],['four','fourth','iv'],
+  ['five','fifth','v'],['six','sixth','vi'],['seven','seventh','vii'],['eight','eighth','viii'],
+  ['nine','ninth','ix'],['ten','tenth','x'],
+];
+const phaseAliases=new Map(phaseNames.flatMap((names,index)=>names.map(name=>[name,String(index)])));
+const phaseLabel=new RegExp('(?:^|[^a-z0-9])phase[\\s_-]+([0-9]{1,3}|'+[...phaseAliases.keys()].join('|')+')(?=$|[^a-z0-9])','i');
+const phaseOrdinal=/\b(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s+phase\b/i;
 function phaseNumber(value) {
-  const phase=/(?:^|[^a-z0-9])phase[\s_-]+([0-9]{1,3}|zero|one|two|three|four|five|six|seven|eight|nine|ten)(?=$|[^a-z0-9])/i.exec(value)?.[1];
-  return phase?(Number.isNaN(Number(phase))?String(namedPhases.indexOf(phase.toLowerCase())):String(Number(phase))):null;
+  const phase=phaseLabel.exec(value)?.[1]??phaseOrdinal.exec(value)?.[1];
+  return phase?(phaseAliases.get(phase.toLowerCase())??String(Number(phase))):null;
 }
 const byScore=(a,b)=>b.score-a.score||a.path.localeCompare(b.path);
-const safeBytes=size=>Number.isSafeInteger(size)&&size>0&&size<=maxFileBytes;
+const safeBytes=(size,max)=>Number.isSafeInteger(size)&&size>0&&size<=max;
 const route=path=>path.split('/').map(encodeURIComponent).join('/');
 
 function matchingFolders(entries,query) {
@@ -31,7 +39,9 @@ function matchingFolders(entries,query) {
 function candidates(entries,query,phase) {
   const queryWords=new Set(words(query));
   return entries.flatMap(entry=>{
-    if(!planningDocumentPath(entry.path)||!isRevision(entry.sha)||!safeBytes(entry.size)) return [];
+    if(!planningDocumentPath(entry.path)||!isRevision(entry.sha)) return [];
+    const pdf=planningPdfPath(entry.path);
+    if(!safeBytes(entry.size,pdf?maxPdfBytes:maxMarkdownBytes)) return [];
     const file=entry.path.split('/').at(-1);
     if (/\b(?:credentials?|secrets?|private[_ -]keys?|api[_ -]keys?|local[_ -]openai[_ -]configuration|openai[_ -]request[_ -]response[_ -]examples)\b/i.test(file.replaceAll('_',' '))) return [];
     const filePhase=phaseNumber(entry.path);
@@ -39,13 +49,15 @@ function candidates(entries,query,phase) {
     const planning=/\b(?:scope|plan(?:ning)?|roadmap|governing|design|requirements|sequence|acceptance|phase|readme|index|current[\s_]state|status)\b/i
       .test(file.replaceAll('_',' '));
     const explicit=query.toLowerCase().includes(file.toLowerCase());
-    if(!planning&&!explicit) return [];
+    const phaseReference=/\b(?:govern(?:ing|ance)|roadmap|readme|index|(?:program|project) (?:plan|scope)|implementation phases)\b/i
+      .test(file.replace(/[_-]+/g,' '));
+    if((!planning&&!explicit)||(phase&&!filePhase&&!phaseReference&&!explicit)) return [];
     const filenameWords=new Set(words(file));
     const overlap=[...filenameWords].filter(word=>queryWords.has(word)).length;
     const authority=/(?:phase[_ -]+\d+[_ -]+plan|roadmap|governing|current[_ -]state)/i.test(file)||/\b(?:plan|roadmap|governing)\b/i.test(file.replaceAll('_',' '));
-    const score=(explicit?100:0)+(phase&&phase===filePhase?40:0)+(authority?14:0)+overlap*3;
-    return [{...entry,score}];
-  }).sort(byScore).slice(0,3);
+    const score=(explicit?100:0)+(phase&&phase===filePhase?45:0)+(authority?14:0)+(phase&&pdf?18:0)+overlap*3;
+    return [{...entry,pdf,score}];
+  }).sort(byScore);
 }
 
 function excerpt(markdown,path,query,phase) {
@@ -94,17 +106,20 @@ function excerpt(markdown,path,query,phase) {
     excerpt:redactText(take.join('\n').trim()),start:start+1,end:start+take.length};
 }
 
-async function readTextDocument(reader,entry,query,phase,commit) {
-  const {data}=await reader.get('/git/blobs/'+entry.sha,288*1024);
+async function readDocument(reader,entry,query,phase,commit,signal) {
+  const responseLimit=entry.pdf?1100*1024:288*1024;
+  const {data}=await reader.get('/git/blobs/'+entry.sha,responseLimit);
   if(data?.sha!==entry.sha||data.encoding!=='base64'||data.size!==entry.size||typeof data.content!=='string') return null;
   const bytes=atob(data.content.replace(/\s/g,''));
   if(bytes.length!==entry.size) return null;
-  const markdown=new TextDecoder('utf-8',{fatal:true}).decode(Uint8Array.from(bytes,char=>char.charCodeAt(0)));
-  const projection=excerpt(markdown,entry.path,query,phase);
+  const buffer=Uint8Array.from(bytes,char=>char.charCodeAt(0));
+  const projection=entry.pdf
+    ?await (await import('./planning-pdf.mjs')).readPlanningPdf(buffer,{path:entry.path,phase,phaseNumber,signal})
+    :excerpt(new TextDecoder('utf-8',{fatal:true}).decode(buffer),entry.path,query,phase);
   return projection&&{...projection,commit,path:entry.path,revision:entry.sha};
 }
 
-async function selectDocuments(reader,question,priorPlanningQuestion,labels,commit) {
+async function selectDocuments(reader,question,priorPlanningQuestion,labels,commit,signal) {
   const roots=await Promise.all(collections.map(async name=>{
     const base=root+'/'+name;
     const {data}=await reader.get('/contents/'+route(base)+'?ref='+commit,160*1024).catch(()=>({data:null}));
@@ -141,18 +156,22 @@ async function selectDocuments(reader,question,priorPlanningQuestion,labels,comm
     const readme=Array.isArray(data)&&data.find(entry=>entry.type==='file'&&entry.path===root+'/README.md');
     if(readme) entries.push(readme);
   }
-  const matched=candidates(entries,query,phase);
-  const outcomes=await Promise.allSettled(matched.map(entry=>readTextDocument(reader,entry,query,phase,commit)));
-  return outcomes.flatMap(outcome=>outcome.status==='fulfilled'&&outcome.value?[outcome.value]:[]);
+  const matches=candidates(entries,query,phase);
+  // Read one governing PDF at most. If it misses, the three Markdown candidates remain available.
+  const governing=matches.find(entry=>entry.pdf);
+  const markdown=matches.filter(entry=>!entry.pdf).slice(0,3);
+  const selected=[governing,...markdown].filter(Boolean);
+  const outcomes=await Promise.allSettled(selected.map(entry=>readDocument(reader,entry,query,phase,commit,signal)));
+  return outcomes.flatMap(outcome=>outcome.status==='fulfilled'&&outcome.value?[outcome.value]:[]).slice(0,3);
 }
 
-export async function readPlanningDocuments({reader,scope,token,question,priorPlanningQuestion,labels=[],memo}) {
+export async function readPlanningDocuments({reader,scope,token,question,priorPlanningQuestion,labels=[],memo,signal}) {
   if(scope.namespace!=='live'||scope.repository.toLowerCase()!==planningRepository.toLowerCase()||!token) return null;
   const {data:main}=await reader.get('/git/ref/heads/main',64*1024);
   const commit=main?.object?.sha;
   if(main?.ref!=='refs/heads/main'||main.object?.type!=='commit'||!isRevision(commit)) return null;
   const key=JSON.stringify([commit,question,priorPlanningQuestion,labels]);
-  if(!memo) return selectDocuments(reader,question,priorPlanningQuestion,labels,commit);
-  if(!memo.has(key)) memo.set(key,selectDocuments(reader,question,priorPlanningQuestion,labels,commit));
+  if(!memo) return selectDocuments(reader,question,priorPlanningQuestion,labels,commit,signal);
+  if(!memo.has(key)) memo.set(key,selectDocuments(reader,question,priorPlanningQuestion,labels,commit,signal));
   return memo.get(key);
 }

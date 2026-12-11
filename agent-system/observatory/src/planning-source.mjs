@@ -8,8 +8,15 @@ export function documentSegment(name) {
   return typeof name==='string'&&safeSegment.test(name)&&name!=='.'&&name!=='..';
 }
 
+// Limit PDF parsing to governing documents and named planning artifacts.
+export function planningPdfPath(path) {
+  const file=typeof path==='string'?path.split('/').at(-1):'';
+  return /[.]pdf$/i.test(file)&&/\b(?:governing(?: document)?|roadmap|phase\s+\d+\s+plan|implementation plan)\b/i
+    .test(file.replace(/[_-]+/g,' '));
+}
+
 export function planningDocumentPath(path) {
-  if(typeof path!=='string'||path.length>230||!/[.]md$/i.test(path)) return false;
+  if(typeof path!=='string'||path.length>230||(!/[.]md$/i.test(path)&&!planningPdfPath(path))) return false;
   const parts=path.split('/');
   if(parts[0]!=='Development_Docs'||!parts.every(documentSegment)) return false;
   if(parts.length===2) return /^(README|INDEX)[.]md$/i.test(parts[1]);
@@ -17,9 +24,10 @@ export function planningDocumentPath(path) {
 }
 
 export function planningDocumentHref(path,location) {
-  const {commit,start,end}=location??{};
-  if(!refPattern.test(commit??'')||!planningDocumentPath(path)||
-      !Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<1||end<start) return null;
-  return 'https://github.com/'+planningRepository+'/blob/'+commit+'/'+path.split('/').map(encodeURIComponent).join('/')+
-    '#L'+start+(end>start?'-L'+end:'');
+  const {commit,start,end,page}=location??{};
+  if(!refPattern.test(commit??'')||!planningDocumentPath(path)) return null;
+  const url='https://github.com/'+planningRepository+'/blob/'+commit+'/'+path.split('/').map(encodeURIComponent).join('/');
+  if(planningPdfPath(path)) return Number.isSafeInteger(page)&&page>=1&&page<=96?url+'#page='+page:null;
+  if(!Number.isSafeInteger(start)||!Number.isSafeInteger(end)||start<1||end<start) return null;
+  return url+'#L'+start+(end>start?'-L'+end:'');
 }
