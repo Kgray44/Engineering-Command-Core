@@ -56,17 +56,21 @@ function excerpt(markdown,path,query,phase) {
   const sections=[];
   let first=0;
   let sectionPhase=phaseNumber(title);
+  const otherPhaseStarts=[];
   for (let index=1;index<=lines.length;index++) {
     if(index!==lines.length&&!heading.test(lines[index])) continue;
     const name=lines[first].match(heading)?.[1]??title;
     const headingPhase=phaseNumber(name);
-    if(headingPhase) sectionPhase=headingPhase;
+    if(headingPhase) {
+      sectionPhase=headingPhase;
+      if(phase&&headingPhase!==phase) otherPhaseStarts.push(first);
+    }
     const section=lines.slice(first,index).join('\n').trim();
     if(section.length>=55&&(!phase||!sectionPhase||phase===sectionPhase)) {
       const textWords=new Set(words(section.slice(0,3500)));
       const overlap=[...queryWords].filter(word=>textWords.has(word)).length;
       const goal=/scope|next|order|requirements|acceptance|dependency|milestone|gate|intended/i.test(name);
-      sections.push({name,first,last:index,score:overlap+Number(goal)*5+Number(Boolean(phase&&sectionPhase===phase))*8});
+      sections.push({name,first,score:overlap+Number(goal)*5+Number(Boolean(phase&&sectionPhase===phase))*8});
     }
     first=index;
   }
@@ -74,14 +78,20 @@ function excerpt(markdown,path,query,phase) {
   if(!best) return null;
   const take=[];
   let length=0;
-  for(const line of lines.slice(best.first,best.last)) {
+  const previousBoundary=otherPhaseStarts.findLast(index=>index<best.first)??-1;
+  const previous=sections.reduce((nearest,section)=>{
+    return section.first>nearest&&section.first<best.first?section.first:nearest;
+  },previousBoundary);
+  const start=previous>previousBoundary&&lines.slice(previous,best.first).join('\n').length<700?previous:best.first;
+  const end=otherPhaseStarts.find(index=>index>best.first)??lines.length;
+  for(const line of lines.slice(start,end)) {
     if(length+line.length+1>3000) break;
     take.push(line);
     length+=line.length+1;
   }
   if(!take.length) return null;
   return {title:redactText(title).slice(0,130),heading:redactText(best.name).slice(0,100),
-    excerpt:redactText(take.join('\n').trim()),start:best.first+1,end:best.first+take.length};
+    excerpt:redactText(take.join('\n').trim()),start:start+1,end:start+take.length};
 }
 
 async function readTextDocument(reader,entry,query,phase,commit) {

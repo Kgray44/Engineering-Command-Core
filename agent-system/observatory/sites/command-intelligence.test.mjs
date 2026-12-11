@@ -436,7 +436,8 @@ test('Ask varies depth and cites bounded, exact VoyageWright planning excerpts',
   const filename='Phase_2_Plan.md';
   const text='# Watchglass Phase 2 plan\n\n## Prerequisites\n\n' +
     'Review the retained Phase 1 receipt and confirm the test configuration before starting the phase.\n\n'+
-    '## Acceptance gate\n\nRecord a scoped browser run that exercises the expected viewport and attach the resulting evidence.\n';
+    '## Acceptance gate\n\nRecord a scoped browser run that exercises the expected viewport and attach the resulting evidence.\n\n'+
+    '## Phase 3\n\nLater phase contains details that should not enter the Phase 2 evidence packet.\n';
   const file=Buffer.from(text);
   const hits=[];
   const fetcher=async(url,init)=>{
@@ -467,7 +468,9 @@ test('Ask varies depth and cites bounded, exact VoyageWright planning excerpts',
     const doc=input.evidence.find(item=>item.type==='planning-document');
     if(input.responseDepth!=='brief') {
       assert.ok(doc);
-      assert.match(doc.record.excerpt,/scope|receipt|browser run/i);
+      assert.match(doc.record.excerpt,/Review the retained Phase 1 receipt/);
+      assert.match(doc.record.excerpt,/Record a scoped browser run/);
+      assert.doesNotMatch(doc.record.excerpt,/Later phase contains/);
       assert.ok(input.evidence.some(item=>item.type==='project'));
     } else {
       assert.equal(doc,undefined);
