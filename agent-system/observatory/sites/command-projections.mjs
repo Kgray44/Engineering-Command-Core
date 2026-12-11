@@ -4,6 +4,9 @@ import { readObservedTurnUsage } from '../src/engineering-token-accounting.mjs';
 import { peekGitHub } from './github-cache.mjs';
 import { activityHref } from '../src/github-activity.mjs';
 import { planningRepository } from '../src/planning-source.mjs';
+import { isRevision } from './github.mjs';
+import { verifierQuery } from './verifier-queries.mjs';
+import { activeRepair } from './source-repair.mjs';
 import { taskHref } from '../src/task-workspace.mjs';
 import { verifierRunHref } from '../src/verifier-routes.mjs';
 import { briefingWindow,groupAttention,phaseNumber,projectRecommendations,singlePhaseMention,summarizeEvents } from './command-facts.mjs';
@@ -46,6 +49,38 @@ function namedPhase(milestones,question) {
   return matches.size===1?[...matches][0]:null;
 }
 
+function planningPullReferences(rows,projectId,taskId,repository,phase) {
+  if(!phase||(!projectId&&!taskId)) return [];
+  const found=new Map();
+  for(const row of rows) {
+    if(projectId?row.project_id!==projectId:row.task_id!==taskId) continue;
+    const task=safeJson(row.record);
+    if(phaseNumber(task.title)!==String(phase)) continue;
+    for(const ref of task.requirements??[]) {
+      if(ref.kind!=='pull_request'||!isRevision(ref.revision)) continue;
+      const prefix='https://github.com/'+repository.toLowerCase()+'/pull/';
+      const uri=typeof ref.uri==='string'?ref.uri.toLowerCase():'';
+      const number=uri.startsWith(prefix)?uri.slice(prefix.length):'';
+      if(/^[1-9]\d{0,14}$/.test(number)) found.set(number+':'+ref.revision,{number:Number(number),revision:ref.revision});
+    }
+  }
+  return [...found.values()].slice(0,2);
+}
+
+function activeDeliverySteps(run,now) {
+  if(run.stopped||['merged','deployed'].includes(run.state)) return [];
+  const reserved=(operation,at)=>operation?.status==='reserved'&&Date.parse(at)>now-45000;
+  const steps=[];
+  if(reserved(run.publication,run.publication?.at)) steps.push('Opening a pull request');
+  if(reserved(run.merge_attempt,run.merge_attempt?.requested_at)) steps.push('Submitting a merge');
+  if(run.transfer?.status==='sending'&&Date.parse(run.transfer.expires_at)>now) steps.push('Publishing candidate changes');
+  const repair=activeRepair(run);
+  if(repair?.status==='running'&&Date.parse(repair.expires_at)>now) steps.push('Repairing candidate changes');
+  const rerun=run.repair_attempts?.at(-1);
+  if(reserved(rerun,rerun?.at)) steps.push('Requesting a CI rerun');
+  return steps;
+}
+
 function scopedProjectTasks(groups) {
   const labels=new Map(groups.flatMap(group=>group.tasks.map(task=>[task.id,task.title])));
   return groups.flatMap(group=>{
@@ -67,8 +102,9 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
   const readOnce=(key,fn)=>queries[key]??=fn();
   const timestamp=new Date(Math.floor(now/60_000)*60_000).toISOString();
 
+  const taskRows=()=>readOnce('task-rows',()=>readTaskRows({db,owner,namespace,now,reconcileExpired:false}));
   const listTasks=()=>readOnce('tasks',async()=>{
-    const rows=await readTaskRows({db,owner,namespace,now,reconcileExpired:false});
+    const rows=await taskRows();
     const rowMap=new Map(rows.map(row=>[row.task_id,row]));
     return rows.map(row=>{
       const task=safeJson(row.record), lifecycle=safeJson(row.engine);
@@ -107,6 +143,61 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
   }
   const verification=async task=>all(
     'SELECT id,task_id,attempt_id,revision,state,updated_at,report_digest FROM verifier_reviews WHERE owner_id=? AND namespace=? AND repository=? AND task_id=? ORDER BY updated_at DESC LIMIT 12',repository,task);
+  const verifierRead=params=>verifierQuery({db,owner,namespace,repository,params:new URLSearchParams(params),dispatch:false,now});
+  const verifierOperations=()=>readOnce('verifier-operations',()=>verifierRead({view:'operations'}));
+  const verifierSummary=()=>readOnce('verifier-overview',async()=>{
+    const [dashboard,operations,history]=await Promise.all([verifierRead({view:'dashboard'}),verifierOperations(),verifierRead({view:'history'})]);
+    if(dashboard.status!==200||operations.status!==200||history.status!==200) return null;
+    const {metrics,definitions}=dashboard.body;
+    const {active,queue,workers}=operations.body;
+    const liveRuns=[...active,...queue.slice(0,3)];
+    const liveIds=new Set(liveRuns.map(run=>run.id));
+    const recent=history.body.reviews.slice(0,5).filter(run=>!liveIds.has(run.id));
+    return {summary:{title:'Verifier dashboard',total:metrics.total,running:metrics.running,queued:metrics.queued,
+      passed:metrics.passed,failed:metrics.failed,blocked:metrics.blocked,interrupted:metrics.interrupted,
+      pass_rate:metrics.pass_rate,pass_sample:metrics.pass_sample,pass_rate_definition:definitions.pass_rate,
+      average_duration_ms:metrics.average_duration_ms,duration_sample:metrics.duration_sample,
+      verifier_workers_with_recent_heartbeat:workers.filter(worker=>now-worker.last_seen_at<=120000).length,
+      coverage:'All retained Verifier runs in this repository. Active, queued, and recent rows are a bounded sample.'},
+    runs:[...liveRuns,...recent].slice(0,8).map(run=>({id:run.id,task_id:run.task_id,revision:run.revision,
+      title:bounded(run.title),state:run.state,outcome:run.outcome,objectives:run.objectives}))};
+  });
+  const runningWork=()=>readOnce('running-work',async()=>{
+    const [tasks,rows,verifier,deliveries,github]=await Promise.all([
+      listTasks(),taskRows(),verifierOperations(),
+      all(`SELECT id,task_id,pr_number,version,record FROM integration_runs WHERE owner_id=? AND namespace=?
+        AND json_extract(record,'$.repository')=? AND state NOT IN ('merged','deployed')
+        AND (json_extract(record,'$.publication.status')='reserved' OR json_extract(record,'$.merge_attempt.status')='reserved'
+          OR json_extract(record,'$.transfer.status')='sending' OR json_extract(record,'$.source_repairs[#-1].status')='running'
+          OR json_extract(record,'$.repair_attempts[#-1].status')='reserved') ORDER BY updated_at DESC,id LIMIT 81`,repository),
+      readGitHub(),
+    ]);
+    const titles=new Map(tasks.map(task=>[task.id,task.title]));
+    const leases=new Map(rows.map(row=>[row.task_id,safeJson(row.engine)?.attempts?.at(-1)?.lease_until]));
+    const reported=tasks.filter(task=>['running','pausing','cancelling'].includes(task.state));
+    const active=reported.filter(task=>!Number.isFinite(leases.get(task.id))||leases.get(task.id)>now);
+    const reviews=verifier.status===200?verifier.body.active:null;
+    const observed=github?.ci;
+    const ci=visibleGitHub(observed).filter(run=>(run.status??run.state)==='in_progress');
+    const queued=visibleGitHub(observed).filter(run=>['queued','requested','waiting','pending'].includes(run.status??run.state)).length;
+    const operations=deliveries.slice(0,80).flatMap(row=>{
+      const steps=activeDeliverySteps(safeJson(row.record),now);
+      return steps.length?[{id:row.id,task_id:row.task_id,version:row.version,title:titles.get(row.task_id)??'Delivery operation',
+        pr_number:row.pr_number,steps}]:[];
+    });
+    return {summary:{title:'Current workspace activity',tasks:active.length,expired_task_executions:reported.length-active.length,
+      verifier_runs:verifier.status===200?verifier.body.active_count:null,
+      verifier_queued:verifier.status===200?verifier.body.queue_count:null,
+      delivery_operations:operations.reduce((sum,row)=>sum+row.steps.length,0),delivery_truncated:deliveries.length>80,
+      github_ci:observed?.status==='available'?ci.length:null,
+      github_ci_queued:observed?.status==='available'?queued:null,
+      github_ci_last_observed:observed?.observed_at??null,github_ci_coverage:observed?.status??'unavailable',
+      coverage:'Current application and repository only. GitHub CI is a bounded snapshot. Delivery counts reflect recorded active operations; queued and waiting items are separate. Categories can overlap.'},
+    tasks:active.slice(0,6),verifierRuns:(reviews??[]).slice(0,6).map(run=>({id:run.id,task_id:run.task_id,revision:run.revision,
+      title:bounded(run.title),state:run.state,objectives:run.objectives})),delivery:operations.slice(0,6),
+    ci:ci.slice(0,6).map(run=>({id:run.id,title:bounded(run.workflow??run.label),revision:run.revision,attempt:run.attempt,
+      pull_requests:run.pull_requests??[],state:'in_progress',coverage:observed.status}))};
+  });
   const delivery=async task=>(await all(
     'SELECT id,task_id,head_sha,pr_number,state,version,updated_at,record FROM integration_runs WHERE owner_id=? AND namespace=? AND task_id=? ORDER BY updated_at DESC LIMIT 12',task))
     .map(({record,...row})=>{
@@ -308,6 +399,18 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
           distinctTasks:group.tasks.size,coverage:'Shared failed criterion among up to 40 recent exact reviews.'}));
     },
     verification:async({id})=>(await verification(id)).map(row=>({...row,href:verifierRunHref(row.id,row.task_id)})),
+    'verifier-overview':verifierSummary,
+    'running-work':runningWork,
+    'verifier-run':async({id})=>{
+      const result=await verifierRead({view:'run',run_id:id});
+      if(result.status!==200) return null;
+      const review=result.body.review;
+      return {id:review.id,task_id:review.task_id,revision:review.revision,title:bounded(review.title),state:review.state,
+        outcome:review.outcome,current:review.current,authority:review.authority,objectives:review.objectives,
+        interruption:bounded(review.interruption_reason),
+        findings:review.findings.slice(0,8).map(item=>({title:bounded(item.title),status:item.status,summary:bounded(item.summary,520)})),
+        href:verifierRunHref(review.id,review.task_id)};
+    },
     delivery:({id})=>delivery(id),
     repository:()=>repositoryOverview(),
     'planning-docs':async({question,priorPlanningQuestion,projectId,taskId,phase,phaseQuestion,planned})=>{
@@ -322,9 +425,11 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
       const latestNumber=singlePhaseMention(phaseQuestion);
       const queryName=namedPhase(milestones,question);
       const conflictingCues=latestName&&latestNumber&&latestName!==latestNumber;
-      const phaseTarget=conflictingCues?phase??queryName:latestName??latestNumber??queryName??phase;
+      const phaseTarget=conflictingCues?phase??queryName:latestName??latestNumber??queryName??phase??phaseNumber(question);
       if(conflictingCues&&!phaseTarget) return null;
-      return changes.read('planning-docs',{question,priorPlanningQuestion,phase:phaseTarget,planned,labels:[project?.name,task?.title]});
+      const linkedPulls=phaseTarget&&(project||task)
+        ?planningPullReferences(await taskRows(),project?.id,task?.id,repository,phaseTarget):[];
+      return changes.read('planning-docs',{question,priorPlanningQuestion,phase:phaseTarget,planned,labels:[project?.name,task?.title],linkedPulls});
     },
     'recent-pulls':async({question,withChecks,planned,mergedOnly=undefined})=>{
       const github=await readGitHub();
