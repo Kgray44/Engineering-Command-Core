@@ -4,6 +4,7 @@ import test from 'node:test';
 import { chromium } from 'playwright';
 import { applyMigrations, openPartition } from './sqlite-runtime.mjs';
 import { startStage } from './staging-fixture.mjs';
+import './execution-intelligence.e2e.mjs';
 
 test('Projects workspace performs live project and Task mutations through the shared worker', async t => {
   const part = openPartition(':memory:');
