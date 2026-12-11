@@ -48,7 +48,7 @@ function Conditions({lesson}) {
 }
 function EvidenceList({items}) {
   return items?.length?<ul className="ecc-memory-evidence">{items.map(item=><li key={item.id+':'+item.kind}>
-    <span>{item.kind==='success'?'Verified repair':item.kind==='failure'?'Failure evidence':item.kind}</span>
+    <span>{['verification','success'].includes(item.kind)?'Verified repair':item.kind==='failure'?'Failure evidence':item.kind}</span>
     {safeVerifierLink.test(item.href??'')?<a href={item.href}>Open Verifier receipt <ArrowUpRight size={13}/></a>:
       verificationKey.test(item.id??'')?<a href={'#verifier/run/'+item.id}>Open Verifier receipt <ArrowUpRight size={13}/></a>:<span>Source link unavailable</span>}
     <small>{item.revision?.slice(0,12)} {shortDate(item.observed_at)}</small>

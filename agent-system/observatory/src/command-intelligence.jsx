@@ -316,8 +316,9 @@ export function PullIntelligence({detail,headers,Panel,isCurrent}) {
     <a href="#changelog">Draft a changelog from merged changes <ArrowUpRight size={13}/></a>
   </Panel>;
 }
-export function CommitIntelligence({sha,headers,Panel}) {
-  const projection=useCommand('commit',{sha},headers,true);
+export function CommitIntelligence({sha,pr,headers,Panel}) {
+  const subject={sha,...(pr?{pr}:{})};
+  const projection=useCommand('commit',subject,headers,true);
   const commit=projection?.data;
   return <Panel title="Commit summary"><p className="mono">{sha}</p>
     {commit?<>
@@ -325,7 +326,7 @@ export function CommitIntelligence({sha,headers,Panel}) {
       <p className="low">{dateText(commit.at)} · {commit.partial?'Partial changed file coverage':'Changed files'}</p>
       {commit.files.length>0&&<ul className="ecc-command-sources">{commit.files.map(file=><li key={file.path}><strong>{file.path}</strong>
         <small>{file.status} · +{file.added??'?'}/−{file.removed??'?'}</small></li>)}</ul>}
-      <AnalyzeButton capability="INT-15" subject={{sha}} headers={headers} label="Summarize this commit"/>
+      <AnalyzeButton capability="INT-15" subject={subject} headers={headers} label="Summarize this commit"/>
       <a href={commit.href} target="_blank" rel="noreferrer">Open this commit on GitHub <ArrowUpRight size={13}/></a>
     </>:<p role="status">{projection?'Exact commit evidence unavailable.':'Reading commit evidence…'}</p>}
   </Panel>;

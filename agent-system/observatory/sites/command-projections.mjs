@@ -220,9 +220,14 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
     commit:subject=>changes?.read('commit',subject)??null,
     range:subject=>changes?.read('range',subject)??null,
     memory:async({question})=>{
-      const result=await memorySearch?.({db,scope:{...scope,application_id:applicationId},query:question,limit:6,now});
-      return result?.lessons?.map(item=>({id:item.id,version:item.version,signature:item.signature,
-        symptoms:bounded(item.symptoms),confidence:item.confidence,href:'#memory/'+encodeURIComponent(item.id)}))??null;
+      if (!memorySearch) return null;
+      const args={db,scope:{...scope,application_id:applicationId},query:question,limit:6,now};
+      const result=await memorySearch(args);
+      const historical=!result.lessons.length&&await memorySearch({...args,browse:true,status:'corroborated'});
+      return (historical?historical.lessons:result.lessons).map(item=>({id:item.id,version:item.version,signature:bounded(item.signature),
+        symptoms:(item.symptoms??[]).slice(0,3).map(symptom=>bounded(symptom,150)),resolution:bounded(item.resolution,240),
+        applicability:historical?'Historical evidence. Confirm applicability against the current environment.':item.applicability_note,
+        confidence:item.confidence,href:'#memory/'+encodeURIComponent(item.id)}));
     },
   };
   return {read:(kind,subject={})=>Object.hasOwn(lookup,kind)?lookup[kind](subject):null};

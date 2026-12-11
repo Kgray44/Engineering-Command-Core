@@ -136,3 +136,38 @@ test('PR read rejects a changed head and never accesses GitHub for verification 
   await createChangeReader({scope:{...scope,namespace:'verification:'+verification},fetcher:()=>assert.fail()}).read('pull',{number:'45',head,base});
 });
 
+
+test('commit evidence requires a repository boundary',async()=>{
+  const main='d'.repeat(40),accepted='e'.repeat(40),unbound='f'.repeat(40);
+  const paths=[];
+  const read=createChangeReader({
+    scope:{applicationId:'first',repository:'fixtures/first',owner,namespace:'live'},
+    fetcher:async input=>{
+      const path=new URL(input).pathname;
+      paths.push(path);
+      if(path.endsWith('/git/ref/heads/main'))return Response.json({ref:'refs/heads/main',object:{sha:main}});
+      if(path.includes('/compare/')) {
+        const sha=path.includes(accepted)?accepted:unbound;
+        return Response.json({status:sha===accepted?'ahead':'diverged',base_commit:{sha},merge_base_commit:{sha}});
+      }
+      if(path.endsWith('/commits/'+accepted))return Response.json({sha:accepted,commit:{message:'fix: retain receipts'},files:[]});
+      return new Response(null,{status:404});
+    },
+  });
+  assert.equal((await read.read('commit',{sha:accepted})).sha,accepted);
+  assert.equal(await read.read('commit',{sha:unbound}),null);
+  assert.ok(!paths.some(path=>path.endsWith('/commits/'+unbound)));
+});
+
+test('source fingerprints revalidate state while ignoring clocks for the same exact source',async()=>{
+  const source={number:17,head:'c'.repeat(40),base:'b'.repeat(40),state:'open',filesCoverage:'available'};
+  async function at(observedAt,state) {
+    return prepareCommand({kind:'pull',subject:{number:'17',head:source.head,base:source.base},
+      reads:{read:()=>({...source,observedAt,state})}});
+  }
+  const first=await at('2026-12-10T18:00:00Z','open');
+  const refreshed=await at('2026-12-10T18:00:02Z','open');
+  const changed=await at('2026-12-10T18:00:03Z','closed');
+  assert.equal(first.sources[0].revision,refreshed.sources[0].revision);
+  assert.notEqual(first.sources[0].revision,changed.sources[0].revision);
+});

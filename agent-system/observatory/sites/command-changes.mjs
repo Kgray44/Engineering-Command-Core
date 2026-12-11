@@ -24,8 +24,20 @@ export function createChangeReader({ db,scope,fetcher,token,signal=AbortSignal.t
   const repository=scope.repository;
   const github='https://github.com/'+repository;
   const reader=githubReader(fetcher,signal,token,Date.now,null,0,repository);
-  async function commit(sha) {
+  async function commit({sha,pr}) {
     if (!isRevision(sha)) return null;
+    if (pr) {
+      if (!pullNumber(pr)) return null;
+      const {result}=await fetchGitHubDetail(fetcher,token,'pulls',Number(pr),{now:Date.now,repository,validators:{}});
+      if (!result.detail?.commit_items?.some(candidate=>candidate.revision===sha)) return null;
+    } else {
+      const {data:main}=await reader.get('/git/ref/heads/main',64*1024);
+      if(main?.ref!=='refs/heads/main'||!isRevision(main.object?.sha))return null;
+      if(main.object.sha!==sha) {
+        const {data:landed}=await reader.get(compare(sha,main.object.sha)+'?per_page=1',readLimit);
+        if(landed?.status!=='ahead'||landed.base_commit?.sha!==sha||landed.merge_base_commit?.sha!==sha)return null;
+      }
+    }
     const {data,hasNext}=await reader.get('/commits/'+sha+'?per_page='+pageLimit,readLimit);
     if (data?.sha!==sha||!Array.isArray(data.files)) return null;
     return {
@@ -92,7 +104,7 @@ export function createChangeReader({ db,scope,fetcher,token,signal=AbortSignal.t
     async read(kind,subject) {
       if (scope.namespace!=='live') return null;
       try {
-        if (kind==='commit') return await commit(subject.sha);
+        if (kind==='commit') return await commit(subject);
         if (kind==='pull') return await pull(subject.number,subject.head,subject.base);
         if (kind==='run') return await run(subject.id);
         if (kind==='range') return await range(subject.start,subject.end);

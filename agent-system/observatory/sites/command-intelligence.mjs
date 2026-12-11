@@ -17,7 +17,7 @@ const projectSubject=object({id:string(36,idPattern)});
 const askSubject=object({question:string(800),taskId:string(41,taskPattern),projectId:string(36,idPattern)},['question']);
 const briefSubject=object({date:string(10,'^[0-9]{4}-[0-9]{2}-[0-9]{2}$'),start:string(5),end:string(5),timezone:string(80)});
 const pullSubject=object({number:string(15,numberPattern),head:string(40,revisionPattern),base:string(40,revisionPattern)});
-const commitSubject=object({sha:string(40,revisionPattern)});
+const commitSubject=object({sha:string(40,revisionPattern),pr:string(15,numberPattern)},['sha']);
 const rangeSubject=object({start:string(40,revisionPattern),end:string(40,revisionPattern)});
 const advice=object({observations:list(5,300),interpretation:list(4,300),suggestedActions:list(4,240),missingEvidence:list(4,220),uncertainty:string(240)});
 const changeCategories=['features','improvements','fixes','performance','engineering','breaking','limitations'];
@@ -126,7 +126,7 @@ export function validateCommandRequest(params) {
   const fields=Object.keys(subject).sort().join(',');
   if (['overview','projects','repository'].includes(view)&&!fields) return {view,subject};
   if (view==='project'&&fields==='id'&&uuid.test(subject.id)) return {view,subject};
-  if (view==='commit'&&fields==='sha'&&isRevision(subject.sha)) return {view,subject};
+  if (view==='commit'&&isRevision(subject.sha)&&(fields==='sha'||fields==='pr,sha'&&pullNumber(subject.pr))) return {view,subject};
   if (view==='pull'&&fields==='base,head,number'&&isRevision(subject.base)&&isRevision(subject.head)&&pullNumber(subject.number)) return {view,subject};
   if (view==='range'&&fields==='end,start'&&isRevision(subject.end)&&isRevision(subject.start)&&subject.end!==subject.start) return {view,subject};
   if (view==='briefing'&&fields==='date,end,start,timezone') {

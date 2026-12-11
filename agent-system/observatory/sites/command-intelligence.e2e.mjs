@@ -32,7 +32,24 @@ test('Command Center navigation and owner Memory controls work through a real de
     return {output:{data:{observations:['Synthetic delivery is in the current application.'],interpretation:[],
       suggestedActions:['Open the scoped Project record.'],missingEvidence:[],uncertainty:'Coverage applies to this application.'},refs:[sources[0]]}};
   });
-  const stage=await startStage(part,{assets,intelligenceProvider:provider});
+  const older='a'.repeat(40),tip='b'.repeat(40);
+  const commit={sha:tip,commit:{message:'fix: restore receipt readback',committer:{date:new Date().toISOString()}},
+    files:[{filename:'sites/receipt-reader.mjs',status:'modified',additions:1,deletions:1}]};
+  const stage=await startStage(part,{assets,intelligenceProvider:provider,githubToken:'synthetic-read-token',revision:tip,fetcher:async url=>{
+    const path=new URL(url).pathname.replace('/repos/synthetic/observatory','');
+    if(path==='/git/ref/heads/main')return Response.json({ref:'refs/heads/main',object:{sha:tip}});
+    if(path==='/commits/main'||path==='/commits/'+tip)return Response.json(commit);
+    if(path==='/compare/'+older+'...'+tip)return Response.json({status:'ahead',base_commit:{sha:older},merge_base_commit:{sha:older},
+      total_commits:1,commits:[commit],files:commit.files});
+    if(path==='/compare/'+tip+'...'+tip)return Response.json({status:'identical',base_commit:{sha:tip},merge_base_commit:{sha:tip}});
+    if(path==='/pulls/45')return Response.json({number:45,title:'Restore readback',state:'closed',merged:true,
+      base:{ref:'main',sha:older,repo:{full_name:'synthetic/observatory'}},head:{ref:'fixture',sha:tip},
+      changed_files:1,commits:1,merge_commit_sha:tip});
+    if(path==='/pulls/45/files')return Response.json(commit.files);
+    if(path==='/pulls/45/commits')return Response.json([commit]);
+    if(path==='/pulls/45/reviews')return Response.json([]);
+    return new Response(null,{status:404});
+  }});
   t.after(()=>stage.close());
   const created=await stage.run('/api/projects',{op:'create',id:projectId,fields:{name:'Synthetic delivery',objective:'Prove scoped command center evidence'}});
   assert.equal(created.status,201);
@@ -173,5 +190,21 @@ test('Command Center navigation and owner Memory controls work through a real de
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
   assert.deepEqual(pageErrors,[]);
   assert.equal(await briefing.count(),0);
+  await page.setViewportSize({width:1260,height:900});
+  await page.goto(stage.origin+'/#pull-requests/45');
+  await page.getByRole('button',{name:'Summarize this revision',exact:true}).waitFor();
+  await page.locator('.github-meta-list').getByRole('link',{name:tip,exact:true}).click();
+  await page.getByRole('heading',{name:'Commit summary',exact:true}).waitFor();
+  await page.getByText('sites/receipt-reader.mjs',{exact:true}).waitFor();
+  await page.goto(stage.origin+'/#changelog');
+  await page.getByLabel('From (exclusive)').fill(older);
+  await page.getByLabel('Through (inclusive)').fill(tip);
+  await page.getByRole('button',{name:'Verify merged range',exact:true}).click();
+  const draft=page.getByLabel('Editable changelog');
+  await draft.waitFor();
+  assert.match(await draft.inputValue(),/## Fixes/);
+  await draft.fill('Owner-edited release notes');
+  assert.equal(await draft.inputValue(),'Owner-edited release notes');
+  await capture('changelog-desktop');
 });
 

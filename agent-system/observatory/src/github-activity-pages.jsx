@@ -140,7 +140,7 @@ function PullDetails({ detail, Panel, Rise, Status }) {
     ]}/></Panel></Rise>
     {detail.commit_items?.length>0&&<Rise><Panel title="Commits">
       <SectionCoverage status={detail.commits_status} observedAt={detail.commits_observed_at} reason={detail.commits_reason}/>
-      <ul className="github-meta-list">{detail.commit_items.map(item=><li key={item.revision}><a className="mono" href={'#commits/'+item.revision}>{item.revision}</a><small>{stamp(item.committed_at)}</small></li>)}</ul>
+      <ul className="github-meta-list">{detail.commit_items.map(item=><li key={item.revision}><a className="mono" href={'#commits/'+item.revision+'?pr='+detail.number}>{item.revision}</a><small>{stamp(item.committed_at)}</small></li>)}</ul>
     </Panel></Rise>}
     {detail.body && <Rise><Panel title="Description"><p className="github-description">{detail.body}</p>
       {detail.body_truncated && <p className="low">Full description available on GitHub.</p>}</Panel></Rise>}
