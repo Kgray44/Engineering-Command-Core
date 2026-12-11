@@ -263,6 +263,22 @@ test('workspace activity reads task execution, active Verifier runs, PR publicat
   assert.deepEqual(overview.runs[0].objectives,active.verifierRuns[0].objectives);
   assert.deepEqual(active.delivery[0].steps,['Opening a pull request']);
   assert.equal(active.ci[0].id,41);
+  const fetcher=async url=>{
+    assert.equal(url,'https://api.github.com/repos/synthetic/observatory/actions/runs?status=in_progress&per_page=6');
+    const workflow_runs=Array.from({length:6},(_,index)=>({id:50+index,head_sha:revision,status:'in_progress',name:'Current CI'}));
+    return Response.json({total_count:8,workflow_runs});
+  };
+  const live=await commandReads({db:part.DB,scope,now,fetcher,readToken:'synthetic-read-token'}).read('running-work');
+  assert.equal(live.summary.github_ci,8);
+  assert.equal(live.summary.github_ci_source,'Filtered GitHub Actions list');
+  assert.deepEqual(new Set(live.ci.map(run=>run.id)),new Set([50,51,52,53,54,55]));
+  part.sqlite.prepare("UPDATE github_snapshot SET snapshot=json_set(snapshot,'$.ci.status','stale')").run();
+  const stale=await commandReads({db:part.DB,scope,now}).read('running-work');
+  assert.equal(stale.summary.github_ci,null);
+  assert.deepEqual(stale.ci,[]);
+  const example=await prepareCommand({kind:'ask',subject:{question:'How busy is the whole engineering pipeline?',workspaceView:'verifier'},
+    planningUnavailable:true,reads:reader});
+  assert.ok(example.input.evidence.some(packet=>packet.type==='running-work'));
 });
 
 test('latest pull request answers survive unrelated GitHub refreshes and revalidate actual PR changes', async t=>{

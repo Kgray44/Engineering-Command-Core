@@ -4,7 +4,7 @@ import { readObservedTurnUsage } from '../src/engineering-token-accounting.mjs';
 import { peekGitHub } from './github-cache.mjs';
 import { activityHref } from '../src/github-activity.mjs';
 import { planningRepository } from '../src/planning-source.mjs';
-import { isRevision } from './github.mjs';
+import { capture, githubReader, isRevision, runItems } from './github.mjs';
 import { verifierQuery } from './verifier-queries.mjs';
 import { activeRepair } from './source-repair.mjs';
 import { taskHref } from '../src/task-workspace.mjs';
@@ -93,7 +93,7 @@ function scopedProjectTasks(groups) {
   });
 }
 
-export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.now()}) {
+export function commandReads({db,scope,changes,fetcher,readToken,signal,memorySearch,now=Date.now()}) {
   const {owner,namespace,repository,applicationId}=scope;
   const application={id:applicationId,repository};
   const q=(sql,...args)=>db.prepare(sql).bind(owner,namespace,...args);
@@ -120,12 +120,38 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
       };
     });
   });
-  const readGitHub=()=>readOnce('github',async()=>{
+  const githubCache=()=>readOnce('github-cache',async()=>{
     if (namespace!=='live') return null;
     const {snapshot}=await peekGitHub(db,readToken,now,repository);
-    if (['rejected','missing','unverified'].includes(snapshot.api?.authentication)) return null;
     return snapshot;
   });
+  const readGitHub=async()=>{
+    const snapshot=await githubCache();
+    if(!snapshot) return null;
+    if (['rejected','missing','unverified'].includes(snapshot.api?.authentication)) return null;
+    return snapshot;
+  };
+  const activeGitHubCi=async()=>{
+    const snapshot=await githubCache();
+    const cached=(await readGitHub())?.ci;
+    const available=cached?.status==='available';
+    const queued=available?visibleGitHub(cached).filter(run=>['queued','requested','waiting','pending'].includes(run.status??run.state)).length:null;
+    if(snapshot&&fetcher&&readToken&&snapshot.api?.authentication!=='rejected'&&!(snapshot.retry_at>now)) {
+      const timeout=AbortSignal.timeout(4500);
+      const reader=githubReader(fetcher,signal?AbortSignal.any([signal,timeout]):timeout,readToken,()=>now,snapshot.api,0,repository);
+      const live=await capture(async()=>{
+        const {data}=await reader.get('/actions/runs?status=in_progress&per_page=6',192*1024);
+        const items=runItems(data.workflow_runs,repository);
+        if(!Number.isSafeInteger(data.total_count)||items.length!==Math.min(data.total_count,6)||items.length!==data.workflow_runs.length||
+          items.some(run=>run.status!=='in_progress')) throw new Error('Invalid active workflow response');
+        return {items,count:data.total_count};
+      });
+      if(live.status==='available') return {...live,queued,observedAt:timestamp,source:'Filtered GitHub Actions list'};
+    }
+    const items=available?visibleGitHub(cached).filter(run=>(run.status??run.state)==='in_progress'):[];
+    return {items,queued,count:available?items.length:null,status:cached?.status??'unavailable',observedAt:cached?.observed_at??null,
+      source:'Recent GitHub CI snapshot'};
+  };
   const projectCatalog=()=>readOnce('project-catalog',()=>all(
     "SELECT id, json_extract(metadata, '$.name') AS name FROM projects WHERE owner_id=? AND namespace=? ORDER BY id"));
   async function namedProject(question) {
@@ -163,23 +189,20 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
       title:bounded(run.title),state:run.state,outcome:run.outcome,objectives:run.objectives}))};
   });
   const runningWork=()=>readOnce('running-work',async()=>{
-    const [tasks,rows,verifier,deliveries,github]=await Promise.all([
+    const [tasks,rows,verifier,deliveries,ci]=await Promise.all([
       listTasks(),taskRows(),verifierOperations(),
       all(`SELECT id,task_id,pr_number,version,record FROM integration_runs WHERE owner_id=? AND namespace=?
         AND json_extract(record,'$.repository')=? AND state NOT IN ('merged','deployed')
         AND (json_extract(record,'$.publication.status')='reserved' OR json_extract(record,'$.merge_attempt.status')='reserved'
           OR json_extract(record,'$.transfer.status')='sending' OR json_extract(record,'$.source_repairs[#-1].status')='running'
           OR json_extract(record,'$.repair_attempts[#-1].status')='reserved') ORDER BY updated_at DESC,id LIMIT 81`,repository),
-      readGitHub(),
+      activeGitHubCi(),
     ]);
     const titles=new Map(tasks.map(task=>[task.id,task.title]));
     const leases=new Map(rows.map(row=>[row.task_id,safeJson(row.engine)?.attempts?.at(-1)?.lease_until]));
     const reported=tasks.filter(task=>['running','pausing','cancelling'].includes(task.state));
     const active=reported.filter(task=>!Number.isFinite(leases.get(task.id))||leases.get(task.id)>now);
     const reviews=verifier.status===200?verifier.body.active:null;
-    const observed=github?.ci;
-    const ci=visibleGitHub(observed).filter(run=>(run.status??run.state)==='in_progress');
-    const queued=visibleGitHub(observed).filter(run=>['queued','requested','waiting','pending'].includes(run.status??run.state)).length;
     const operations=deliveries.slice(0,80).flatMap(row=>{
       const steps=activeDeliverySteps(safeJson(row.record),now);
       return steps.length?[{id:row.id,task_id:row.task_id,version:row.version,title:titles.get(row.task_id)??'Delivery operation',
@@ -189,14 +212,13 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
       verifier_runs:verifier.status===200?verifier.body.active_count:null,
       verifier_queued:verifier.status===200?verifier.body.queue_count:null,
       delivery_operations:operations.reduce((sum,row)=>sum+row.steps.length,0),delivery_truncated:deliveries.length>80,
-      github_ci:observed?.status==='available'?ci.length:null,
-      github_ci_queued:observed?.status==='available'?queued:null,
-      github_ci_last_observed:observed?.observed_at??null,github_ci_coverage:observed?.status??'unavailable',
-      coverage:'Current application and repository only. GitHub CI is a bounded snapshot. Delivery counts reflect recorded active operations; queued and waiting items are separate. Categories can overlap.'},
+      github_ci:ci.count,github_ci_queued:ci.queued,
+      github_ci_last_observed:ci.observedAt,github_ci_coverage:ci.status,github_ci_source:ci.source,
+      coverage:'Current application and repository only. The filtered GitHub Actions list covers all reported in-progress runs and includes up to six examples. A fallback CI snapshot covers only its recent sample. Delivery counts reflect recorded active operations. Categories can overlap.'},
     tasks:active.slice(0,6),verifierRuns:(reviews??[]).slice(0,6).map(run=>({id:run.id,task_id:run.task_id,revision:run.revision,
       title:bounded(run.title),state:run.state,objectives:run.objectives})),delivery:operations.slice(0,6),
-    ci:ci.slice(0,6).map(run=>({id:run.id,title:bounded(run.workflow??run.label),revision:run.revision,attempt:run.attempt,
-      pull_requests:run.pull_requests??[],state:'in_progress',coverage:observed.status}))};
+    ci:ci.items.slice(0,6).map(run=>({id:run.id,title:bounded(run.workflow??run.label),revision:run.revision,attempt:run.attempt,
+      pull_requests:run.pull_requests??[],state:'in_progress',coverage:ci.status}))};
   });
   const delivery=async task=>(await all(
     'SELECT id,task_id,head_sha,pr_number,state,version,updated_at,record FROM integration_runs WHERE owner_id=? AND namespace=? AND task_id=? ORDER BY updated_at DESC LIMIT 12',task))
