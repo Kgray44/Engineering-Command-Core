@@ -239,6 +239,22 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
     verification:async({id})=>(await verification(id)).map(row=>({...row,href:verifierRunHref(row.id,row.task_id)})),
     delivery:({id})=>delivery(id),
     repository:()=>repositoryOverview(),
+    'recent-pulls':async({question,withChecks})=>{
+      const github=await readGitHub();
+      const mergedOnly=/\b(?:latest|recent|recently|last)\s+merged\b|\bwhat\s+(?:was\s+)?merged\b/i.test(question);
+      const runs=withChecks?visibleGitHub(github?.ci):[];
+      return visibleGitHub(github?.pulls).filter(item=>Number.isSafeInteger(item.number)&&(!mergedOnly||item.merged))
+        .sort((a,b)=>(mergedOnly?Date.parse(b.merged_at??0)-Date.parse(a.merged_at??0):0)||b.number-a.number)
+        .slice(0,5).map(item=>({
+          id:item.number, title:bounded(item.title??item.label),
+          state:item.merged?'merged':item.draft&&item.state==='open'?'draft':item.state,
+          head:item.revision, mergedAt:item.merged_at, href:activityHref('pulls',item.number),
+          ...(withChecks?{recordedRuns:runs.filter(run=>item.revision&&run.revision===item.revision&&
+            run.pull_requests?.includes(item.number)).slice(0,3).map(run=>({
+              id:run.id, name:bounded(run.workflow??run.label), state:run.state, attempt:run.attempt,
+            }))}:{}),
+        }));
+    },
     run:async({id})=>(await changes?.read('run',{id}))??(await repositoryOverview())?.runs.find(run=>String(run.id)===id)??null,
     pull:subject=>changes?.read('pull',subject)??null,
     commit:subject=>changes?.read('commit',subject)??null,

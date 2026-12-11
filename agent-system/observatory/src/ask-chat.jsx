@@ -1,102 +1,62 @@
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowDown, ArrowUp, AudioLines, Plus, Square, X } from 'lucide-react';
-import { motion } from 'motion/react';
-import Preloader from './react-bits/preloader';
-import StaggeredText from './react-bits/staggered-text';
+import { AnimatePresence, motion } from 'motion/react';
 import { ChatShader, useChatReducedMotion } from './chat-shader.jsx';
 import './ask-chat.css';
 
-const CloudAtlas=lazy(()=>import('./react-bits/cloud-atlas'));
-const SynapticShift=lazy(()=>import('./react-bits/synaptic-shift'));
+const loadClouds=()=>import('./react-bits/cloud-atlas');
+const loadSynaptic=()=>import('./react-bits/synaptic-shift');
+const CloudAtlas=lazy(loadClouds);
+const SynapticShift=lazy(loadSynaptic);
 const loadPortal=()=>import('./react-bits/portal');
 const Portal=lazy(loadPortal);
 const cloudColors=['#967cc2','#4c3768'];
 const cloudBase='#20192d';
-const revealTiming={pauseMs:0,seconds:.32};
 const enter={duration:.21,ease:[.2,.75,.25,1]};
 
 const cards=new Intl.NumberFormat(undefined,{maximumFractionDigits:1});
-const openMask='inset(0% 0% 0% 0% round 20px)';
-const foldedMask='inset(90% 0% 0% 89% round 30px)';
-
-const flightFrames=[
-  {opacity:.95,transform:'translate(0,0) scale(.29)',offset:0},
-  {opacity:1,transform:'translate(-2.85rem,-4rem) scale(.86)',offset:.32},
-  {opacity:.36,offset:.76},
-  {opacity:0,transform:'translate(-8rem,-10rem) scale(1.25)',offset:1},
-];
-const flightTiming={duration:430,easing:'cubic-bezier(.2,.74,.25,1)',fill:'both'};
+const panelVariants={
+  folded:{opacity:0,scaleX:.07,scaleY:.055,borderRadius:46,transition:{duration:.27,ease:[.42,0,.22,1]}},
+  spread:{opacity:1,scaleX:1,scaleY:1,borderRadius:20,transition:{duration:.38,ease:[.18,.78,.18,1]}},
+};
+const portalVariants={
+  closed:{scale:.32,opacity:0,rotate:0},
+  opening:{scale:1.72,opacity:[.52,.94,0],rotate:-32,transition:{duration:.43,ease:[.16,.68,.24,1]}},
+  open:{opacity:0},
+  closing:{scale:.32,opacity:[null,.76,0],rotate:0,transition:{duration:.27,ease:[.26,.1,.5,1]}},
+};
 
 function PortalFlight({phase}) {
-  const element=useRef(null);
-  const flight=useRef(null);
-  useLayoutEffect(()=>{
-    flight.current=element.current.animate(flightFrames,flightTiming);
-    if(phase==='closing') flight.current.currentTime=flightTiming.duration;
-    return ()=>flight.current?.cancel();
-  },[]);
-  useLayoutEffect(()=>{
-    if(phase!=='closing') return;
-    if(!flight.current.currentTime) {
-      flight.current.pause();
-      return;
-    }
-    flight.current.playbackRate=-flightTiming.duration/360;
-    flight.current.play();
-  },[phase]);
-  return <div ref={element} className="ecc-chat-portal-flight" data-direction={phase} aria-hidden="true">
+  const moving=phase==='opening'||phase==='closing';
+  return <motion.div className="ecc-chat-portal-flight" data-direction={phase} aria-hidden="true"
+    variants={portalVariants} initial="closed" animate={phase}>
     <ChatShader><Suspense fallback={null}>
-      <Portal mode="vortex" interactive={false} intro={false} dpr={1} layerCount={5}
+      <Portal mode="vortex" interactive={false} intro={false} paused={!moving} dpr={.75} layerCount={4}
         ballBgColor="transparent" primaryColor="#a38bff" secondaryColor="#e48acc" centerColor="#f2d6ff"/>
     </Suspense></ChatShader>
-  </div>;
+  </motion.div>;
 }
 
-function Aperture() {
-  const [sealed,setSealed]=useState(true);
-  const frame=useRef(0);
-  useEffect(()=>{
-    frame.current=requestAnimationFrame(()=>{
-      frame.current=requestAnimationFrame(()=>setSealed(false));
-    });
-    return ()=>cancelAnimationFrame(frame.current);
-  },[]);
-  return <div className="ecc-chat-aperture" aria-hidden="true">
-    <Preloader loading={sealed} variant="circle" loadingText="" bgColor="#388a99"
-      revealTiming={revealTiming} respectReducedMotion reducedMotionFallback="none" ariaLive="off"/>
-  </div>;
-}
-
-function RevealText({text,as:Element='p',className='',reduced=false}) {
-  if(reduced) return <Element className={className}>{text}</Element>;
-  return <Element className={className}>
-    <span className="ecc-chat-sr">{text}</span>
-    <span aria-hidden="true"><StaggeredText text={text} as="span" delay={13} duration={.26}
-      direction="bottom" blur={false} threshold={0} respectReducedMotion/></span>
-  </Element>;
-}
-
-function Thinking({reduced}) {
+function Thinking() {
   return <div className="ecc-chat-thinking" role="status" aria-label="Thinking">
     <span className="ecc-chat-signal" aria-hidden="true"><i/><i/><i/></span>
-    <span aria-hidden="true"><RevealText as="span" text="Thinking" reduced={reduced}/></span>
-    <span className="ecc-chat-thinking-detail" aria-hidden="true">Checking engineering records</span>
+    <span aria-hidden="true">Thinking</span>
   </div>;
 }
 
-function Answer({turn,reduced,renderSources,onRetry,onHelpful}) {
+function Answer({turn,renderSources,onRetry,onHelpful}) {
   const {analysis,projection}=turn;
   const [feedback,setFeedback]=useState('');
   if(analysis.state!=='READY') return <div className="ecc-chat-fallback">
     <p>{turn.status}</p>
-    {projection?.state==='READY'&&<div><h3>Observed records</h3>{renderSources(analysis,projection)}</div>}
+    {projection?.state==='READY'&&renderSources(analysis,projection)}
     {onRetry&&<button type="button" className="ecc-chat-action" onClick={()=>onRetry(turn)}>Try again</button>}
   </div>;
   const {title,answer,keyPoints=[],nextStep,limitation}=analysis.value;
   const metrics=analysis.presentation?.metrics??[];
   return <article className="ecc-chat-reply" aria-label={analysis.synthetic?'Synthetic answer':'OpenAI answer'}>
-    <RevealText text={title} as="h3" className="ecc-chat-answer-title" reduced={reduced}/>
-    <RevealText text={answer} className="ecc-chat-answer-copy" reduced={reduced}/>
+    <h3 className="ecc-chat-answer-title">{title}</h3>
+    <p className="ecc-chat-answer-copy">{answer}</p>
     {metrics.length>0&&<dl className="ecc-chat-metrics">
       {metrics.map(({id,label,value,unit})=><div key={id}><dt>{label}</dt>
         <dd>{cards.format(value)}{unit==='minutes'&&<small> min</small>}</dd></div>)}
@@ -121,48 +81,73 @@ function Answer({turn,reduced,renderSources,onRetry,onHelpful}) {
   </article>;
 }
 
-export function AskChatPanel({id,dialog,input,phase,onClose,close,demo,question,onChange,onSubmit,
+export function AskChatPanel({id,dialog,input,phase,onClose,close,onTravelEnd,demo,question,onChange,onSubmit,
   onPreset,onNew,onStop,onRetry,onHelpful,renderSources,starters,turns,busy}) {
   const reduced=useChatReducedMotion();
   const expanded=phase!=='closed';
-  const travelling=!reduced&&(phase==='opening'||phase==='closing');
+  const surface=useRef(null);
   const log=useRef(null);
   const scrollLatest=useRef(true);
+  const scrolling=useRef(false);
+  const motionInput=useRef({x:0,y:0});
 
   const [away,setAway]=useState(false);
   const [scene,setScene]=useState(false);
   useEffect(()=>{
-    if(phase==='open') setScene(true);
     if(phase==='closed') setScene(false);
-  },[phase]);
+    if(phase!=='open'||reduced) return;
+    const timer=window.setTimeout(()=>setScene(true),100);
+    return ()=>window.clearTimeout(timer);
+  },[phase,reduced]);
   useEffect(()=>{
-    if(!reduced) loadPortal().catch(()=>{});
+    if(reduced&&(phase==='opening'||phase==='closing')) onTravelEnd(phase);
+  },[phase,reduced,onTravelEnd]);
+  useEffect(()=>{
+    if(!reduced) Promise.allSettled([loadPortal(),loadClouds(),loadSynaptic()]);
   },[reduced]);
 
+  function moveAtmosphere(event) {
+    if(reduced||phase!=='open') return;
+    const el=event.currentTarget;
+    const {left,top,width,height}=el.getBoundingClientRect();
+    const x=Math.max(0,Math.min(1,(event.clientX-left)/width));
+    const y=Math.max(0,Math.min(1,(event.clientY-top)/height));
+    motionInput.current={x:x*2-1,y:1-y*2};
+    el.style.setProperty('--chat-pointer-x',(x*100).toFixed(1)+'%');
+    el.style.setProperty('--chat-pointer-y',(y*100).toFixed(1)+'%');
+    el.style.setProperty('--chat-pointer-glow','1');
+  }
+  function restAtmosphere(event) {
+    motionInput.current={x:0,y:0};
+    event.currentTarget.style.setProperty('--chat-pointer-glow','.26');
+  }
+
+  function scrollTo(el,top,behavior) {
+    scrolling.current=behavior==='smooth';
+    el.scrollTo({top,behavior});
+  }
   function scrollLatestTurn() {
-    if(!log.current) return;
-    log.current.scrollTop=log.current.scrollHeight;
+    const el=log.current;
+    if(!el) return;
     scrollLatest.current=true;
     setAway(false);
+    scrollTo(el,el.scrollHeight,reduced?'instant':'smooth');
   }
-  useEffect(()=>{
+  useLayoutEffect(()=>{
     const el=log.current;
     if(!expanded||!scrollLatest.current||!el) return;
     const latest=el.lastElementChild?.querySelector('.ecc-chat-response');
-    if(latest&&latest.offsetHeight>el.clientHeight-30) {
-      el.scrollTop+=latest.getBoundingClientRect().top-el.getBoundingClientRect().top-12;
-    } else el.scrollTop=el.scrollHeight;
-  },[expanded,turns]);
+    const overflows=latest&&latest.offsetHeight>el.clientHeight-32;
+    const top=overflows?el.scrollTop+latest.getBoundingClientRect().top-el.getBoundingClientRect().top-12:el.scrollHeight;
+    scrollTo(el,top,reduced||phase==='opening'?'instant':'smooth');
+  },[expanded,turns,reduced]);
   const submit=event=>{
     event.preventDefault();
     scrollLatest.current=true;
+    setAway(false);
     onSubmit();
   };
 
-  const visible={clipPath:openMask,opacity:1,y:0};
-  const transform=reduced?visible:phase==='opening'
-    ? {clipPath:[foldedMask,openMask],opacity:[.42,1],y:[16,0]}
-    : phase==='closing'?{clipPath:foldedMask,opacity:0,y:18}:visible;
   return <dialog className="ecc-ask-dialog" id={id+'-dialog'} ref={dialog} aria-labelledby={id}
     data-phase={phase} onClose={onClose}
     onCancel={event=>{event.preventDefault();close();}}
@@ -171,16 +156,24 @@ export function AskChatPanel({id,dialog,input,phase,onClose,close,demo,question,
       const {left,right,top,bottom}=event.currentTarget.getBoundingClientRect();
       if(event.clientX<left||event.clientX>right||event.clientY<top||event.clientY>bottom) close();
     }}>
-    {travelling&&<PortalFlight phase={phase}/>}
-    <motion.div className="ecc-chat-surface" inert={phase==='closing'} initial={false} animate={transform}
-      transition={{duration:reduced?0:phase==='closing' ? .29 : .36,ease:[.2,.78,.22,1]}}>
-      {expanded&&scene&&<div className="ecc-chat-cloud-layer" aria-hidden="true"><ChatShader><Suspense fallback={null}>
-        <CloudAtlas className="ecc-chat-cloud" colors={cloudColors} backgroundColor={cloudBase} paused={phase==='closing'}/>
-      </Suspense></ChatShader></div>}
-      {expanded&&scene&&<div className="ecc-chat-synaptic" aria-hidden="true"><ChatShader><Suspense fallback={null}>
-        <SynapticShift className="ecc-chat-synaptic-canvas"/>
-      </Suspense></ChatShader></div>}
-      {phase==='opening'&&!reduced&&<Aperture/>}
+    {!reduced&&<PortalFlight phase={phase}/>}
+    <motion.div ref={surface} className="ecc-chat-surface" inert={phase==='closing'}
+      onPointerMove={moveAtmosphere} onPointerDown={moveAtmosphere}
+      onPointerLeave={restAtmosphere} onPointerCancel={restAtmosphere}
+      variants={panelVariants} initial={reduced?false:"folded"} animate={reduced?'spread':phase==='opening'||phase==='open'?'spread':'folded'}
+      transition={reduced?{duration:0}:undefined}
+      onAnimationComplete={name=>{
+        if(name==='spread'&&phase==='opening') onTravelEnd('opening');
+        if(name==='folded'&&phase==='closing') onTravelEnd('closing');
+      }}>
+      <div className="ecc-chat-cloud-layer" aria-hidden="true">{scene&&<ChatShader><Suspense fallback={null}>
+        <CloudAtlas className="ecc-chat-cloud" colors={cloudColors} backgroundColor={cloudBase}
+          interactionRef={surface} cursorStrength={1.6} cursorRadius={.21} speed={.68} paused={phase!=='open'}/>
+      </Suspense></ChatShader>}</div>
+      <div className="ecc-chat-synaptic" aria-hidden="true">{scene&&<ChatShader><Suspense fallback={null}>
+        <SynapticShift className="ecc-chat-synaptic-canvas" interaction={motionInput} dpr={.62}
+          paused={phase!=='open'}/>
+      </Suspense></ChatShader>}</div>
       <header className="ecc-chat-header">
         <span className="ecc-chat-brand" aria-hidden="true"><AudioLines size={20}/></span>
         <div><h2 id={id}>Ask ECC</h2><p>Engineering workspace</p></div>
@@ -189,23 +182,34 @@ export function AskChatPanel({id,dialog,input,phase,onClose,close,demo,question,
       </header>
       {demo?<p className="ecc-chat-demo">Switch to Live mode to ask about engineering records.</p>:<>
         <div ref={log} role="log" aria-label="Conversation" className="ecc-chat-thread"
+          onWheel={()=>{scrolling.current=false;}}
+          onTouchMove={()=>{scrolling.current=false;}}
+          onPointerDown={event=>{if(event.target===event.currentTarget) scrolling.current=false;}}
+          onScrollEnd={()=>{scrolling.current=false;}}
           onScroll={event=>{
+            if(scrolling.current) return;
             const el=event.currentTarget;
             scrollLatest.current=el.scrollHeight-el.scrollTop-el.clientHeight<72;
             setAway(!scrollLatest.current);
           }}>
           {!turns.length&&<div className="ecc-chat-welcome">
-            <RevealText as="h3" text="What are you working on?" reduced={reduced}/>
+            <h3>What are you working on?</h3>
             <p>Ask about this workspace’s tasks, projects, CI, and Engineering Memory.</p>
             <div className="ecc-chat-starters">{starters.map(text=><button type="button" key={text} onClick={()=>onPreset(text)}>{text}</button>)}</div>
           </div>}
           {turns.map((turn,index)=><div key={turn.id} className="ecc-chat-turn">
             <motion.p className="ecc-chat-question" aria-label="You" initial={reduced?false:{opacity:0,y:7,scale:.985}}
               animate={{opacity:1,y:0,scale:1}} transition={enter}>{turn.question}</motion.p>
-            {turn.analysis?<motion.div className="ecc-chat-response" initial={reduced?false:{opacity:0,y:8}}
-              animate={{opacity:1,y:0}} transition={enter}>
-              <Answer turn={turn} reduced={reduced} renderSources={renderSources} onRetry={!busy&&index===turns.length-1?onRetry:null} onHelpful={onHelpful}/>
-            </motion.div>:<Thinking reduced={reduced}/>}
+            <div className="ecc-chat-turn-reply">
+              <AnimatePresence mode="popLayout">
+                {turn.analysis?<motion.div key="answer" className="ecc-chat-response" initial={reduced?false:{opacity:0,y:5}}
+                  animate={{opacity:1,y:0}} transition={enter}>
+                  <Answer turn={turn} renderSources={renderSources} onRetry={!busy&&index===turns.length-1?onRetry:null} onHelpful={onHelpful}/>
+                </motion.div>:<motion.div key="thinking" initial={reduced?false:{opacity:0,y:3}}
+                  animate={{opacity:1,y:0}} exit={reduced?undefined:{opacity:0,y:-3,transition:{duration:.13}}}
+                  transition={enter}><Thinking/></motion.div>}
+              </AnimatePresence>
+            </div>
           </div>)}
         </div>
         {away&&<button className="ecc-chat-latest" type="button" onClick={scrollLatestTurn}><ArrowDown size={15}/> Latest message</button>}
@@ -220,10 +224,18 @@ export function AskChatPanel({id,dialog,input,phase,onClose,close,demo,question,
                 event.currentTarget.form.requestSubmit();
               }
             }}/>
-          {busy?<button className="ecc-chat-send" aria-label="Stop response" title="Stop response" type="button" onClick={onStop}>
-            <Square size={15} fill="currentColor"/></button>:
-            <button className="ecc-chat-send" aria-label="Ask" title="Send message" type="submit" disabled={!question.trim()}>
-              <ArrowUp size={21}/></button>}
+          <button className="ecc-chat-send" aria-label={busy?'Stop response':'Ask'}
+            title={busy?'Stop response':'Send message'} type={busy?'button':'submit'}
+            disabled={!busy&&!question.trim()} onClick={busy?onStop:undefined}>
+            <AnimatePresence initial={false}>
+              <motion.span key={busy?'stop':'send'} aria-hidden="true"
+                initial={reduced?false:{opacity:0,y:4,scale:.82}}
+                animate={{opacity:1,y:0,scale:1}}
+                exit={reduced?undefined:{opacity:0,y:-4,scale:.82}} transition={enter}>
+                {busy?<Square size={14} fill="currentColor"/>:<ArrowUp size={21}/>}
+              </motion.span>
+            </AnimatePresence>
+          </button>
         </form>
       </>}
     </motion.div>

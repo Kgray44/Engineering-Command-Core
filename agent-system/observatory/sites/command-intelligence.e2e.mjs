@@ -154,42 +154,48 @@ test('Command Center navigation and owner Memory controls work through a real de
 
   const dialog=page.getByRole('dialog',{name:'Ask ECC'});
   const dialogDOM=page.locator('.ecc-ask-dialog');
-  const observeClose=()=>dialogDOM.evaluate(element=>{
-    delete element.dataset.closeFlight;
-    const observer=new MutationObserver(()=>{
-      const flight=element.querySelector('.ecc-chat-portal-flight[data-direction="closing"]');
-      if(!flight)return;
-      element.dataset.closeFlight=JSON.stringify({
-        reversed:flight.getAnimations()[0]?.playbackRate<0,
-        inert:element.querySelector('.ecc-chat-surface')?.inert===true,
+  const observeClose=async()=>{
+    await dialogDOM.locator('.ecc-chat-portal-flight').waitFor({state:'attached'});
+    await dialogDOM.evaluate(element=>{
+      delete element.dataset.closeFlight;
+      const portal=element.querySelector('.ecc-chat-portal-flight');
+      const observer=new MutationObserver(()=>{
+        const flight=element.querySelector('.ecc-chat-portal-flight[data-direction="closing"]');
+        if(!flight)return;
+        element.dataset.closeFlight=JSON.stringify({
+          origin:element.style.getPropertyValue('--chat-origin-y').endsWith('px'),
+          reused:flight===portal,
+          inert:element.querySelector('.ecc-chat-surface')?.inert===true,
+        });
+        observer.disconnect();
       });
-      observer.disconnect();
+      observer.observe(element,{childList:true,attributes:true,subtree:true});
     });
-    observer.observe(element,{childList:true,attributes:true,subtree:true});
-  });
+  };
   const closeEvidence=async()=>{
     await page.waitForFunction(()=>document.querySelector('.ecc-ask-dialog')?.hasAttribute('data-close-flight'));
     return JSON.parse(await dialogDOM.getAttribute('data-close-flight'));
   };
   await page.emulateMedia({reducedMotion:'no-preference'});
   const outward=dialog.locator('.ecc-chat-portal-flight[data-direction="opening"]');
-  const aperture=dialog.locator('.ecc-chat-aperture .preloader-circle');
-  await Promise.all([
-    aperture.waitFor({state:'attached'}),
-    outward.waitFor({state:'attached'}),
-    askTrigger.click(),
-  ]);
-  await aperture.waitFor({state:'detached'});
+  await Promise.all([outward.waitFor({state:'attached'}),askTrigger.click()]);
+  await page.waitForFunction(()=>document.querySelector('.ecc-ask-dialog')?.dataset.phase==='open');
+  const atmosphere=dialog.locator('.ecc-chat-surface');
+  const bounds=await atmosphere.boundingBox();
+  await page.mouse.move(bounds.x+bounds.width*.18,bounds.y+bounds.height*.27);
+  const firstLight=await atmosphere.evaluate(node=>node.style.getPropertyValue('--chat-pointer-x'));
+  await page.mouse.move(bounds.x+bounds.width*.85,bounds.y+bounds.height*.71,{steps:6});
+  const secondLight=await atmosphere.evaluate(node=>node.style.getPropertyValue('--chat-pointer-x'));
+  assert.ok(parseFloat(firstLight)<25&&parseFloat(secondLight)>80);
+  assert.equal(await dialog.getByLabel('Engineering question').evaluate(node=>document.activeElement===node),true);
   if(canRenderAura) {
     await dialog.locator('.ecc-chat-cloud canvas').waitFor();
     await dialog.locator('.ecc-chat-synaptic canvas').waitFor();
-    assert.equal(await askTrigger.locator('canvas').count(),0);
     await capture('ask-ecc-cloud');
   }
   await observeClose();
   await page.getByLabel('Engineering question').press('Escape');
-  const inward=dialogDOM.locator('.ecc-chat-portal-flight[data-direction="closing"]');
-  assert.deepEqual(await closeEvidence(),{reversed:true,inert:true});
+  assert.deepEqual(await closeEvidence(),{origin:true,reused:true,inert:true});
   await dialog.waitFor({state:'hidden'});
 
   await askTrigger.and(page.locator(':focus')).waitFor();
@@ -197,10 +203,9 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.clock.pauseAt(new Date(Date.now()+100));
   await askTrigger.click();
   await outward.waitFor({state:'attached'});
-  const initialFlight=await outward.elementHandle();
+  await observeClose();
   await page.getByLabel('Engineering question').press('Escape');
-  await inward.waitFor({state:'attached'});
-  assert.equal(await initialFlight.getAttribute('data-direction'),'closing');
+  assert.deepEqual(await closeEvidence(),{origin:true,reused:true,inert:true});
   await page.clock.resume();
   await dialog.waitFor({state:'hidden'});
   await page.emulateMedia({reducedMotion:'reduce'});
@@ -220,7 +225,10 @@ test('Command Center navigation and owner Memory controls work through a real de
   assert.equal(await page.getByLabel('Engineering question').evaluate(node=>document.activeElement===node),true);
   await page.getByLabel('Engineering question').fill('Show projects');
   await dialog.getByRole('button',{name:'Ask',exact:true}).click();
-  await dialog.getByText('Observed records',{exact:true}).waitFor();
+  const fallbackSources=dialog.locator('.ecc-chat-fallback summary');
+  await fallbackSources.waitFor();
+  assert.equal(await fallbackSources.evaluate(node=>node.parentElement.open),false);
+  await fallbackSources.click();
   await dialog.getByRole('link',{name:'Synthetic delivery'}).waitFor();
   await capture('ask-ecc-desktop');
   await page.keyboard.press('Escape');
@@ -237,7 +245,7 @@ test('Command Center navigation and owner Memory controls work through a real de
   // cannot hide a regression in the inert state.
   await observeClose();
   await source.click();
-  assert.deepEqual(await closeEvidence(),{reversed:true,inert:true});
+  assert.deepEqual(await closeEvidence(),{origin:true,reused:true,inert:true});
   await dialog.waitFor({state:'hidden'});
   await page.locator('main h1').and(page.locator(':focus')).waitFor();
   await page.emulateMedia({reducedMotion:'reduce'});

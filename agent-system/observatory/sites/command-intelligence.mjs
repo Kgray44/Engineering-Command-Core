@@ -54,6 +54,10 @@ const sourceItems=(kind,data,subject)=> {
   if (kind==='run') return [item('ci-run',data.id,data.revision+':'+data.attempt,data)];
   if (kind==='commit') return [item('commit',data.sha,data.sha,data)];
   if (kind==='pull') return [item('pull',data.number,data.head+':'+data.base,data)];
+  if (kind==='recent-pulls') return data.flatMap(({recordedRuns,...entry})=>[
+    item('pull',entry.id,entry.head??entry.state??'listed',entry),
+    ...(recordedRuns??[]).map(run=>item('ci-run',run.id,entry.head+':'+run.attempt,{...run,pull:entry.id})),
+  ]);
   if (kind==='range') return [
     item('commit',data.end,data.start+':'+data.end,{start:data.start,end:data.end,changedPaths:data.files}),
     ...data.changes.map(change=>item('commit',change.sha,change.sha,change)),
@@ -61,7 +65,7 @@ const sourceItems=(kind,data,subject)=> {
   if (kind==='repository') return [
     ...[...(data.longestRuns??[]),...data.runs].map(entry=>item('ci-run',entry.id,entry.revision+':'+entry.attempt,
       {...entry,coverage:data.coverage,rank:data.longestRuns?.findIndex(run=>run.id===entry.id)+1})),
-    ...data.pullRequests.map(entry=>item('pull',entry.id,data.observedAt??'snapshot',entry)),
+    ...data.pullRequests.map(entry=>item('pull',entry.id,entry.state??'listed',entry)),
     ...(data.main?[item('commit',data.main,data.main,{sha:data.main})]:[]),
   ];
   if (kind==='overview'||kind==='briefing') {
@@ -115,14 +119,16 @@ export async function prepareCommand({kind,reads,subject}) {
   const missing=packets.filter(packet=>!packet.sources.length).map(packet=>packet.kind);
   if (!sources.length) return null;
   return {input:{ ...(chat?{...conversation,metrics:chatMetrics(evidence)}:{}), evidence, missing },
-    coverage:missing.length?'Partial application coverage. Missing '+missing.join(', ')+'.':'Scoped application records. Coverage and limits are in the observations.',
+    coverage:missing.length?'Partial application coverage. Missing '+missing.join(', ')+'.'
+      :packets.some(packet=>packet.kind==='recent-pulls')?'Up to five pull requests from the scoped GitHub list. Changes are represented by PR titles. Requested checks cover only linked runs in the snapshot.'
+      :'Scoped application records. Coverage and limits are in the observations.',
     sources};
 }
 
 export function registerCommandIntelligence(registry,{readOptions=()=>({})}={}) {
   for(const [id,[label,tier,kind,subjectSchema,prompt]] of Object.entries(definitions)) {
     const chat=id==='INT-08';
-    registry.register({id,label,tier,group:'command',promptVersion:chat?2:1,schemaVersion:chat?2:1,subjectSchema,
+    registry.register({id,label,tier,group:'command',promptVersion:chat?3:1,schemaVersion:chat?2:1,subjectSchema,
       prompt:factsPrompt+' '+prompt,outputSchema:chat?chatOutput:id==='INT-17'?changelog:advice,
       acceptOutput(value,prepared,refs) {return Array.isArray(refs)&&refs.length>0&&(!chat||acceptChat(value,prepared,refs));},
       ...(chat?{present:presentChat}:{}),

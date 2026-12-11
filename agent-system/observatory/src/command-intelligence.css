@@ -21,28 +21,41 @@
   width: var(--ecc-ask-size);
   height: var(--ecc-ask-size);
   padding: 0;
-  border: 1px solid #d8b1ff71;
+  border: 0;
   border-radius: 50%;
-  overflow: hidden;
-  color: #f2fbff;
+  overflow: visible;
   cursor: pointer;
   touch-action: manipulation;
-  background: #241a35;
-  box-shadow: inset 0 1px 0 #f4dbff48, 0 7px 23px #020912c4, 0 0 20px #b47afb41;
-  transition: transform .18s cubic-bezier(.2,.8,.3,1), box-shadow .18s ease;
+  background: transparent;
+  transition: transform .22s cubic-bezier(.2,.8,.3,1);
 }
-.ecc-ask-launcher:hover {
-  transform: translateY(-2px);
-  box-shadow: inset 0 1px 0 #f4dbff68, 0 8px 26px #020912bf, 0 0 25px #ce9cf06a;
+.ecc-ask-launcher:hover { transform: translateY(-2px) scale(1.055); }
+.ecc-ask-launcher:active { transform: scale(.95); }
+.ecc-ask-launcher:focus-visible { outline: 2px solid #eed6ff; outline-offset: 5px; }
+.ecc-ask-aura {
+  position: absolute;
+  inset: -29%;
+  pointer-events: none;
+  border-radius: 50%;
+  background: radial-gradient(circle closest-side,#100c16 32%,#170f22 45%,#332041 58%,#4b275f75 65%,#3d214449 73%,transparent 91%);
 }
-.ecc-ask-launcher:active { transform: scale(.94); }
-.ecc-ask-launcher:focus-visible { outline: 2px solid #bdf4ff; outline-offset: 4px; }
-.ecc-ask-aura, .ecc-ask-aura-canvas, .ecc-ask-aura-viewport { position: absolute; inset: 0; }
-.ecc-ask-aura-canvas { overflow: hidden; }
+.ecc-ask-aura::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background:
+    radial-gradient(ellipse at 33% 25%,#e4a2f8ba 0,transparent 31%),
+    radial-gradient(ellipse at 63% 73%,#ac72ef9c 0,transparent 32%),
+    radial-gradient(ellipse at 69% 22%,#d77ff7c9 0,transparent 24%),
+    conic-gradient(from 18deg,#9c5bc1,#4a2e82,#a16cdd,#5c3890,#c282ce,#6f49c5,#9c5bc1);
+  mask-image: radial-gradient(circle closest-side,transparent 32%,#0003 42%,#0009 51%,#000d 57%,#0006 64%,transparent 77%);
+}
+.ecc-ask-aura-canvas,.ecc-ask-aura-viewport { position: absolute; inset: 0; }
+.ecc-ask-aura-canvas {
+  mask-image: radial-gradient(circle closest-side,transparent 29%,#0003 36%,#0009 44%,black 51% 62%,#0008 70%,#0002 79%,transparent 89%);
+}
 .ecc-ask-aura-content { position: relative; z-index: 1; width: 100%; height: 100%; }
-.ecc-ask-aura:not(:has(canvas)) {
-  background: radial-gradient(ellipse at 37% 34%, #ffe5f6 0%, #f194d1 13%, #b465ea 28%, #583695 46%, #252043 67%, #20182e 82%);
-}
 
 @media (prefers-reduced-motion: reduce) {
   .ecc-ask-launcher { transition: none; }
