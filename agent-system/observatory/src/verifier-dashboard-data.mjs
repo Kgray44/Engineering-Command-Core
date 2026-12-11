@@ -14,12 +14,14 @@ export const outcomes = [
 const statuses = Object.fromEntries([
   ...outcomes, ['active', 'Running'], ['running', 'Running'], ['verifying', 'Running'],
   ['queued', 'Queued'], ['scheduled', 'Scheduled'], ['externally_blocked', 'Externally blocked'],
+  ['report_pending', 'Report pending'], ['worker_stopped_reporting', 'Worker stopped reporting · no verdict recorded'],
 ]);
 
 const tones = {
   passed: 'passed', active: 'running', running: 'running', verifying: 'running',
   repair_required: 'failed', rejected: 'rejected', failed: 'failed',
   externally_blocked: 'blocked', blocked: 'blocked', interrupted: 'blocked', queued: 'proposed', scheduled: 'proposed',
+  report_pending: 'proposed', worker_stopped_reporting: 'blocked',
 };
 
 export const triggerOptions = [
