@@ -8,11 +8,25 @@ import './ask-chat.css';
 
 const CloudAtlas=lazy(()=>import('./react-bits/cloud-atlas'));
 const SynapticShift=lazy(()=>import('./react-bits/synaptic-shift'));
+const loadPortal=()=>import('./react-bits/portal');
+const Portal=lazy(loadPortal);
 const cloudColors=['#967cc2','#4c3768'];
 const cloudBase='#20192d';
 const revealTiming={pauseMs:0,seconds:.32};
 const enter={duration:.21,ease:[.2,.75,.25,1]};
+
 const cards=new Intl.NumberFormat(undefined,{maximumFractionDigits:1});
+const openMask='inset(0% 0% 0% 0% round 20px)';
+const foldedMask='inset(90% 0% 0% 89% round 30px)';
+
+function PortalFlight({phase}) {
+  return <div className="ecc-chat-portal-flight" data-direction={phase} aria-hidden="true">
+    <ChatShader><Suspense fallback={null}>
+      <Portal mode="vortex" interactive={false} intro={false} dpr={1} layerCount={5}
+        ballBgColor="transparent" primaryColor="#a38bff" secondaryColor="#e48acc" centerColor="#f2d6ff"/>
+    </Suspense></ChatShader>
+  </div>;
+}
 
 function Aperture() {
   const [sealed,setSealed]=useState(true);
@@ -83,12 +97,18 @@ function Answer({turn,reduced,renderSources,onRetry,onHelpful}) {
   </article>;
 }
 
-export function AskChatPanel({id,dialog,input,expanded,onClose,close,demo,question,onChange,onSubmit,
+export function AskChatPanel({id,dialog,input,phase,onClose,close,demo,question,onChange,onSubmit,
   onPreset,onNew,onStop,onRetry,onHelpful,renderSources,starters,turns,busy}) {
   const reduced=useChatReducedMotion();
+  const expanded=phase!=='closed';
+  const travelling=!reduced&&(phase==='opening'||phase==='closing');
   const log=useRef(null);
   const scrollLatest=useRef(true);
+
   const [away,setAway]=useState(false);
+  useEffect(()=>{
+    if(!reduced) loadPortal().catch(()=>{});
+  },[reduced]);
 
   function scrollLatestTurn() {
     if(!log.current) return;
@@ -110,22 +130,28 @@ export function AskChatPanel({id,dialog,input,expanded,onClose,close,demo,questi
     onSubmit();
   };
 
-  return <dialog className="ecc-ask-dialog" id={id+'-dialog'} ref={dialog} aria-labelledby={id} onClose={onClose}
+  const visible={clipPath:openMask,opacity:1,y:0};
+  const transform=reduced?visible:phase==='opening'
+    ? {clipPath:[foldedMask,openMask],opacity:[.42,1],y:[16,0]}
+    : phase==='closing'?{clipPath:foldedMask,opacity:0,y:18}:visible;
+  return <dialog className="ecc-ask-dialog" id={id+'-dialog'} ref={dialog} aria-labelledby={id}
+    data-phase={phase} onClose={onClose}
+    onCancel={event=>{event.preventDefault();close();}}
     onClick={event=>{
       if(event.target!==event.currentTarget)return;
       const {left,right,top,bottom}=event.currentTarget.getBoundingClientRect();
       if(event.clientX<left||event.clientX>right||event.clientY<top||event.clientY>bottom) close();
     }}>
-    <motion.div className="ecc-chat-surface" initial={false}
-      animate={expanded&&!reduced?{clipPath:['inset(86% 0 0 84% round 30px)','inset(0% 0% 0% 0% round 20px)'],
-        opacity:[.55,1]}:{clipPath:'inset(0% round 20px)',opacity:1}} transition={{duration:.29,ease:[.16,1,.3,1]}}>
-      {expanded&&<div className="ecc-chat-cloud-layer" aria-hidden="true"><ChatShader><Suspense fallback={null}>
+    {travelling&&<PortalFlight key={phase} phase={phase}/>}
+    <motion.div className="ecc-chat-surface" initial={false} animate={transform}
+      transition={{duration:reduced?0:phase==='closing'?.29:.36,ease:[.2,.78,.22,1]}}>
+      {phase==='open'&&<div className="ecc-chat-cloud-layer" aria-hidden="true"><ChatShader><Suspense fallback={null}>
         <CloudAtlas className="ecc-chat-cloud" colors={cloudColors} backgroundColor={cloudBase}/>
       </Suspense></ChatShader></div>}
-      {expanded&&<div className="ecc-chat-synaptic" aria-hidden="true"><ChatShader><Suspense fallback={null}>
+      {phase==='open'&&<div className="ecc-chat-synaptic" aria-hidden="true"><ChatShader><Suspense fallback={null}>
         <SynapticShift className="ecc-chat-synaptic-canvas"/>
       </Suspense></ChatShader></div>}
-      {expanded&&!reduced&&<Aperture/>}
+      {phase==='opening'&&!reduced&&<Aperture/>}
       <header className="ecc-chat-header">
         <span className="ecc-chat-brand" aria-hidden="true"><AudioLines size={20}/></span>
         <div><h2 id={id}>Ask ECC</h2><p>Engineering workspace</p></div>

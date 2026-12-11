@@ -149,6 +149,9 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.emulateMedia({reducedMotion:'no-preference'});
   await askTrigger.click();
   await dialog.waitFor();
+  const outward=dialog.locator('.ecc-chat-portal-flight[data-direction="opening"]');
+  await outward.waitFor({state:'attached'});
+  if(canRenderAura) await outward.locator('canvas').waitFor({state:'attached'});
   await dialog.locator('.ecc-chat-aperture .preloader-circle').waitFor({state:'attached'});
 
   await dialog.locator('.ecc-chat-aperture .preloader-circle').waitFor({state:'detached'});
@@ -158,7 +161,16 @@ test('Command Center navigation and owner Memory controls work through a real de
     assert.equal(await askTrigger.locator('canvas').count(),0);
     await capture('ask-ecc-cloud');
   }
+  await page.getByLabel('Engineering question').press('Escape');
+  const inward=dialog.locator('.ecc-chat-portal-flight[data-direction="closing"]');
+  await inward.waitFor({state:'attached'});
+  assert.equal(await inward.evaluate(node=>getComputedStyle(node).animationDirection),'reverse');
+  await dialog.waitFor({state:'hidden'});
+  await askTrigger.and(page.locator(':focus')).waitFor();
   await page.emulateMedia({reducedMotion:'reduce'});
+  await askTrigger.press('Alt+k');
+  await dialog.waitFor();
+  assert.equal(await dialog.locator('.ecc-chat-portal-flight').count(),0);
   await dialog.locator('.ecc-chat-cloud canvas').waitFor({state:'detached'});
   await dialog.locator('.ecc-chat-synaptic canvas').waitFor({state:'detached'});
   assert.equal(await dialog.evaluate(node=>{
