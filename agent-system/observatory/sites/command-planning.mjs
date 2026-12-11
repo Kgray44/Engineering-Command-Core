@@ -1,5 +1,6 @@
 import { documentSegment, planningDocumentPath, planningPdfPath, planningRepository } from '../src/planning-source.mjs';
 import { isRevision } from './github.mjs';
+import { phaseNumber } from './command-facts.mjs';
 import { redactText } from './intelligence/security.mjs';
 
 const root='Development_Docs';
@@ -9,18 +10,6 @@ const maxPdfBytes=768*1024;
 const ignoreWords=new Set(['project','projects','program','phase','planning','plan','roadmap','documents','document','give','all','details',
   'about','what','next','whats','should','current','the','this','with','for','from','that','show','tell','task','work','voyagewright','repo']);
 const words=value=>(String(value??'').toLowerCase().match(/[a-z0-9]+/g)??[]).filter(word=>word.length>=3&&!ignoreWords.has(word));
-const phaseNames=[
-  ['zero'],['one','first','i'],['two','second','ii'],['three','third','iii'],['four','fourth','iv'],
-  ['five','fifth','v'],['six','sixth','vi'],['seven','seventh','vii'],['eight','eighth','viii'],
-  ['nine','ninth','ix'],['ten','tenth','x'],
-];
-const phaseAliases=new Map(phaseNames.flatMap((names,index)=>names.map(name=>[name,String(index)])));
-const phaseLabel=new RegExp('(?:^|[^a-z0-9])phase[\\s_-]+([0-9]{1,3}|'+[...phaseAliases.keys()].join('|')+')(?=$|[^a-z0-9])','i');
-const phaseOrdinal=/\b(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s+phase\b/i;
-function phaseNumber(value) {
-  const phase=phaseLabel.exec(value)?.[1]??phaseOrdinal.exec(value)?.[1];
-  return phase?(phaseAliases.get(phase.toLowerCase())??String(Number(phase))):null;
-}
 const byScore=(a,b)=>b.score-a.score||a.path.localeCompare(b.path);
 const safeBytes=(size,max)=>Number.isSafeInteger(size)&&size>0&&size<=max;
 const route=path=>path.split('/').map(encodeURIComponent).join('/');
@@ -55,8 +44,13 @@ function candidates(entries,query,phase) {
     const filenameWords=new Set(words(file));
     const overlap=[...filenameWords].filter(word=>queryWords.has(word)).length;
     const authority=/(?:phase[_ -]+\d+[_ -]+plan|roadmap|governing|current[_ -]state)/i.test(file)||/\b(?:plan|roadmap|governing)\b/i.test(file.replaceAll('_',' '));
+    const fileTitle=file.replace(/[_-]+/g,' ');
+    const outcomePriority=phase&&phase===filePhase&&!pdf&&!/\b(?:preparation|draft)\b/i.test(fileTitle)
+      ?/\bmainline (?:completion receipt|acceptance record)\b/i.test(fileTitle)?2:
+        /\b(?:completion receipt|validation and integration record|mainline integration record)\b/i.test(fileTitle)?1:0
+      :0;
     const score=(explicit?100:0)+(phase&&phase===filePhase?45:0)+(authority?14:0)+(phase&&pdf?18:0)+overlap*3;
-    return [{...entry,pdf,score}];
+    return [{...entry,pdf,score,outcomePriority}];
   }).sort(byScore);
 }
 
@@ -119,7 +113,7 @@ async function readDocument(reader,entry,query,phase,commit,signal) {
   return projection&&{...projection,commit,path:entry.path,revision:entry.sha};
 }
 
-async function selectDocuments(reader,question,priorPlanningQuestion,labels,commit,signal) {
+async function selectDocuments(reader,question,priorPlanningQuestion,labels,commit,signal,phaseTarget,planned) {
   const roots=await Promise.all(collections.map(async name=>{
     const base=root+'/'+name;
     const {data}=await reader.get('/contents/'+route(base)+'?ref='+commit,160*1024).catch(()=>({data:null}));
@@ -128,7 +122,8 @@ async function selectDocuments(reader,question,priorPlanningQuestion,labels,comm
   }));
   const entriesByFolder=roots.flat();
   let folders=[],context='';
-  for(const candidate of [question,priorPlanningQuestion,...labels].filter(Boolean)) {
+  const candidatesForFolder=planned?[...labels,question]:[question,priorPlanningQuestion,...labels];
+  for(const candidate of candidatesForFolder.filter(Boolean)) {
     folders=matchingFolders(entriesByFolder,candidate);
     if(folders.length) {
       if(candidate!==question) context=candidate;
@@ -137,8 +132,8 @@ async function selectDocuments(reader,question,priorPlanningQuestion,labels,comm
   }
   const requestedPhase=phaseNumber(question);
   const inheritedPhase=!requestedPhase&&context&&priorPlanningQuestion?phaseNumber(priorPlanningQuestion):null;
-  const phase=requestedPhase??inheritedPhase??phaseNumber(context);
-  const query=[question,context!==priorPlanningQuestion&&inheritedPhase?priorPlanningQuestion:null,context]
+  const phase=phaseTarget?String(phaseTarget):requestedPhase??inheritedPhase??phaseNumber(context);
+  const query=[question,phaseTarget?'Phase '+phaseTarget:null,context!==priorPlanningQuestion&&inheritedPhase?priorPlanningQuestion:null,context]
     .filter(Boolean).join(' ').slice(0,2400);
   const entries=(await Promise.all(folders.map(async folder=>{
     const {data}=await reader.get('/git/trees/'+folder.sha+'?recursive=1',384*1024).catch(()=>({data:null}));
@@ -162,19 +157,21 @@ async function selectDocuments(reader,question,priorPlanningQuestion,labels,comm
   const matches=candidates(entries,query,phase);
   // Read one governing PDF at most. If it misses, the three Markdown candidates remain available.
   const governing=matches.find(entry=>entry.pdf);
-  const markdown=matches.filter(entry=>!entry.pdf).slice(0,3);
-  const selected=[governing,...markdown].filter(Boolean);
+  const markdown=matches.filter(entry=>!entry.pdf);
+  const outcome=markdown.find(entry=>entry.outcomePriority===2)??markdown.find(entry=>entry.outcomePriority===1);
+  // Keep the best plan and one exact-phase record of what was actually accepted.
+  const selected=[...new Set([governing,markdown[0],outcome,...markdown])].filter(Boolean).slice(0,governing?4:3);
   const outcomes=await Promise.allSettled(selected.map(entry=>readDocument(reader,entry,query,phase,commit,signal)));
   return outcomes.flatMap(outcome=>outcome.status==='fulfilled'&&outcome.value?[outcome.value]:[]).slice(0,3);
 }
 
-export async function readPlanningDocuments({reader,scope,token,question,priorPlanningQuestion,labels=[],memo,signal}) {
+export async function readPlanningDocuments({reader,scope,token,question,priorPlanningQuestion,labels=[],memo,signal,phase,planned}) {
   if(scope.namespace!=='live'||scope.repository.toLowerCase()!==planningRepository.toLowerCase()||!token) return null;
   const {data:main}=await reader.get('/git/ref/heads/main',64*1024);
   const commit=main?.object?.sha;
   if(main?.ref!=='refs/heads/main'||main.object?.type!=='commit'||!isRevision(commit)) return null;
-  const key=JSON.stringify([commit,question,priorPlanningQuestion,labels]);
-  if(!memo) return selectDocuments(reader,question,priorPlanningQuestion,labels,commit,signal);
-  if(!memo.has(key)) memo.set(key,selectDocuments(reader,question,priorPlanningQuestion,labels,commit,signal));
+  const key=JSON.stringify([commit,question,priorPlanningQuestion,labels,phase,planned]);
+  if(!memo) return selectDocuments(reader,question,priorPlanningQuestion,labels,commit,signal,phase,planned);
+  if(!memo.has(key)) memo.set(key,selectDocuments(reader,question,priorPlanningQuestion,labels,commit,signal,phase,planned));
   return memo.get(key);
 }

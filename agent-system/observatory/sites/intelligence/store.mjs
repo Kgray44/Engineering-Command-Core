@@ -70,7 +70,7 @@ export function createIntelligenceStore(db, scope, priceCard = PRICE_CARD) {
   const active = (key, now) => scoped("SELECT id FROM intelligence_requests WHERE " + scopeWhere +
     " AND fingerprint = ? AND (state = 'RUNNING' OR (held > 0 AND started_at > ?)) LIMIT 1", key, now - 60000).first();
 
-  async function reserve({ id, operationId, capability, fingerprint, model, now, estimate, policy }) {
+  async function reserve({ id, operationId, capability, fingerprint, model, now, estimate, policy, planning = false }) {
     const month = monthOf(now);
     // A single conditional write serializes admission in D1, SQLite and the existing Sites bridge.
     return db.prepare(`INSERT OR IGNORE INTO intelligence_requests
@@ -83,14 +83,15 @@ export function createIntelligenceStore(db, scope, priceCard = PRICE_CARD) {
       AND (SELECT COALESCE(SUM(reserved + held + COALESCE(charge, 0)), 0)
         FROM intelligence_requests WHERE ${scopeWhere} AND month = ?) + ? <= ?
       AND (SELECT COUNT(*) FROM intelligence_requests WHERE ${scopeWhere} AND state = 'RUNNING') < 2
-      AND (SELECT COUNT(*) FROM intelligence_requests WHERE ${scopeWhere} AND mode = 'inference' AND started_at > ?) < 12
+      AND (SELECT COUNT(*) FROM intelligence_requests WHERE ${scopeWhere} AND mode = 'inference' AND started_at > ?
+        AND COALESCE(operation_id LIKE 'plan:%', 0) = ?) < 12
       AND NOT EXISTS (SELECT 1 FROM intelligence_requests WHERE ${scopeWhere} AND fingerprint = ? AND held > 0 AND started_at > ?)
       AND (? IS NOT NULL OR NOT EXISTS (
         SELECT 1 FROM intelligence_requests WHERE ${scopeWhere} AND fingerprint = ? AND state = 'READY' AND result_json IS NOT NULL AND expires_at > ?))
       RETURNING id`).bind(id, ...scopeArgs, capability, fingerprint, operationId, month, now, model.id,
       priceCard.version, Number(model.escalated), estimate, ...scopeArgs, policy.revision, scope.namespace, month,
       estimate, policy.monthlyLimit, ...scopeArgs, month, estimate, policy.applicationLimit ?? policy.monthlyLimit,
-      ...scopeArgs, ...scopeArgs, now - 60000, ...scopeArgs, fingerprint, now - 60000,
+      ...scopeArgs, ...scopeArgs, now - 60000, Number(planning), ...scopeArgs, fingerprint, now - 60000,
       operationId, ...scopeArgs, fingerprint, now).first();
   }
   async function usage(now) {
@@ -109,6 +110,11 @@ export function createIntelligenceStore(db, scope, priceCard = PRICE_CARD) {
   }
   return {
     settings, update, recover, prune, byOperation, lookup, active, reserve, usage,
+    resultPlan(resultId, capability, now) {
+      return scoped(`SELECT json_extract(result_json, '$.retrievalPlanResultId') AS planId,
+        json_type(result_json, '$.retrievalPlanResultId') AS planType FROM intelligence_requests WHERE ${scopeWhere}
+        AND id = ? AND capability = ? AND state = 'READY' AND expires_at > ?`, resultId, capability, now).first();
+    },
     cacheHit({ capability, fingerprint, model, now }) {
       return db.prepare(`INSERT INTO intelligence_requests (id, application, repository, owner, namespace, capability,
         fingerprint, month, started_at, finished_at, state, mode, model, price_version)

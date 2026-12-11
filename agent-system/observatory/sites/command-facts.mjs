@@ -74,20 +74,38 @@ export function isWorkspaceOverview(question) {
   return /^(?:(?:please|(?:can|could|would) you|(?:give|show) me|provide)\s+)*(?:(?:a|an|the)\s+)?(?:(?:quick|brief|short|workspace)\s+)?(?:overview|summary)(?:\s+of\s+(?:(?:this|the|my|our)\s+)?(?:current\s+)?workspace)?[?.!]?$/i.test(question.trim());
 }
 
+const phaseNames=[
+  ['zero'],['one','first','i'],['two','second','ii'],['three','third','iii'],['four','fourth','iv'],
+  ['five','fifth','v'],['six','sixth','vi'],['seven','seventh','vii'],['eight','eighth','viii'],
+  ['nine','ninth','ix'],['ten','tenth','x'],
+];
+const phaseAliases=new Map(phaseNames.flatMap((names,index)=>names.map(name=>[name,String(index)])));
+const phaseLabel=new RegExp('(?:^|[^a-z0-9])phase[\\s_-]+([0-9]{1,3}|'+[...phaseAliases.keys()].join('|')+')(?=$|[^a-z0-9])','i');
+const phaseOrdinal=/\b(first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth)\s+phase\b/i;
+export function phaseNumber(value) {
+  const phase=phaseLabel.exec(value)?.[1]??phaseOrdinal.exec(value)?.[1];
+  return phase?(phaseAliases.get(phase.toLowerCase())??String(Number(phase))):null;
+}
+
 export function asksAboutReadiness(question) {
   return /\b(?:prerequisites?|what (?:are|would be) the (?:requirements|dependencies|acceptance gates))\b/i.test(question)||
     /\b(?:what|which)\b[^?.!]{0,85}\b(?:should|must|need(?:s|ed)?|has to|required)\b[^?.!]{0,85}\bbefore\b/i.test(question);
 }
 
+export function wantsBriefAnswer(question) {
+  return /\b(?:brief(?:ly)?|in (?:one|a single) sentence|just the (?:count|number|answer)|tl;?dr|short answer|keep it (?:short|brief))\b/i.test(question);
+}
+
 export function answerDepth(question) {
   question=question.replaceAll('’',"'");
-  if (/\b(?:brief(?:ly)?|in (?:one|a single) sentence|just the (?:count|number|answer)|tl;?dr|short answer|keep it (?:short|brief))\b/i.test(question)) return 'brief';
+  if (wantsBriefAnswer(question)) return 'brief';
   if (asksAboutReadiness(question)||/\b(?:what(?:'s| is| comes) next|next steps?|what should (?:i|we) (?:do|tackle|work on) next|what (?:do|should) (?:i|we) (?:do|tackle) next|what next)\b/i.test(question)) return 'planning';
   if (/\b(?:all (?:the )?details|(?:full|complete) (?:details|breakdown|plan|context)|deep dive|in[- ]depth|walk me through|detailed|in (?:more )?detail|more details|tell me more|elaborate|expand on|everything (?:about|on))\b/i.test(question)||/\bwhat does\b[^?!]{0,90}\b(?:phase|project|program)\b[^?!]{0,90}\b(?:involve|cover|include)\b/i.test(question)) return 'detailed';
   return 'brief';
 }
 
 export function wantsPlanningDocuments(question,depth,context={}) {
+  if(phaseNumber(question)) return true;
   if (/\b(?:docs?|documents?|documentation|roadmaps?|phase plans?|project plans?)\b/i.test(question)) return true;
   if(/\b(?:failure|failed|error|problem|blocker)\b/i.test(question)&&
     !/\b(?:phase|roadmap|planning|plan)\b/i.test(question)) return false;

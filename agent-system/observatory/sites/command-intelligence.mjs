@@ -2,10 +2,11 @@ import { uuid } from './application-config.mjs';
 import { isRevision, readBounded } from './github.mjs';
 import { createChangeReader, pullNumber } from './command-changes.mjs';
 import { commandReads } from './command-projections.mjs';
-import { answerDepth, briefingWindow, isWorkspaceOverview } from './command-facts.mjs';
+import { answerDepth, briefingWindow, isWorkspaceOverview, phaseNumber, wantsBriefAnswer } from './command-facts.mjs';
 import { compileSchema } from './intelligence/schema.mjs';
 import { redactText } from './intelligence/security.mjs';
-import { acceptChat, chatHistory, chatMetrics, chatOutput, chatPrompt, needsFailureContext, presentChat, presentChatSources, pullChatHeading, safeChatHistory, selectChatReads, summarizeRecentPulls, visibleChatText } from './ask-chat.mjs';
+import { acceptChat, chatHistory, chatMetrics, chatOutput, chatPrompt, isPlanningFollowup, needsFailureContext, presentChat, presentChatSources, pullChatHeading, safeChatHistory, selectChatReads, summarizeRecentPulls, visibleChatText } from './ask-chat.mjs';
+import { askRetrievalPlanner, plannedChatReads } from './ask-planner.mjs';
 import { sha256 } from './task-telemetry.mjs';
 
 export const commandPath='/api/command-intelligence/v1';
@@ -60,11 +61,14 @@ function workspaceSummary(evidence) {
   return {metrics,refs:[overview.id]};
 }
 
-function blockerReply({project,total,tasks}) {
-  const location=project?'this project’s direct Tasks':'the workspace';
+function blockerReply({project,total,tasks,taskCount,subprojectCount,unacceptedIntegrated}) {
+  const location=project?(subprojectCount?project.name+' and its subprojects':project.name):'the workspace';
   const scope=project?'':'No project is selected. ';
   const answer=scope+(total===0?'No blocked Tasks are recorded in '+location+'.':
     String(total)+(total===1?' blocked Task is':' blocked Tasks are')+' recorded in '+location+'.');
+  const coverage=project?[taskCount===0?'There are no linked Tasks in the checked scope.':null,
+    unacceptedIntegrated?String(unacceptedIntegrated)+(unacceptedIntegrated===1?' integrated milestone has':' integrated milestones have')+
+      ' no recorded acceptance.':null].filter(Boolean).join(' '):'';
   const keyPoints=tasks.slice(0,2).map(task=>{
     const name=redactText(task.title??'Blocked Task');
     const blocker=task.blockers[0];
@@ -73,11 +77,17 @@ function blockerReply({project,total,tasks}) {
     const label={task:'a prerequisite Task',milestone:'a project milestone',project:'the project state',capability:'a required capability'};
     return name+' is blocked by '+(label[blocker.type]??'a recorded prerequisite')+'.';
   });
-  return {heading:project?'Project blockers':'Workspace blockers',reply:{answer,keyPoints}};
+  return {heading:project?'Project blockers':'Workspace blockers',reply:{answer,keyPoints,...(coverage?{limitation:coverage}:{})}};
 }
 
 const failureClarification={heading:'Which failure?',reply:{
   answer:'I don’t see a specific failure attached to this question. Open the affected task or tell me its name, error, or failed run so I can check for a match.',
+}};
+const subjectClarification={heading:'More context needed',reply:{
+  answer:'I couldn’t identify the record you mean. Which project, task, phase, or run should I check?',
+}};
+const evidenceUnavailable={heading:'Evidence unavailable',reply:{
+  answer:'I couldn’t find a matching record in the available workspace evidence. A project name, task title, or run number can help narrow the search.',
 }};
 
 function presentAttention(value,prepared) {
@@ -98,7 +108,8 @@ const sourceItems=(kind,data,subject)=> {
   }
   if (kind==='blockers') return [
     item(data.project?'project':'overview',data.project?.id??'overview',data.project?.version??'blockers',
-      {title:data.project?.name??'Workspace blockers',scope:data.project?'Selected project’s direct Tasks':'Workspace Tasks',blockedTaskCount:data.total}),
+      {title:data.project?.name??'Workspace blockers',scope:data.project?'Selected project and subprojects':'Workspace Tasks',
+        checkedTaskCount:data.taskCount,subprojectCount:data.subprojectCount,unacceptedIntegratedMilestones:data.unacceptedIntegrated,blockedTaskCount:data.total}),
     ...data.tasks.map(task=>item('task',task.id,task.version,task)),
   ];
   if (kind==='project') return [
@@ -135,8 +146,8 @@ const sourceItems=(kind,data,subject)=> {
   ];
   if (kind==='overview'||kind==='briefing') {
     const chat=Boolean(subject.question);
-    const wantsWorkers=!chat||/\b(workers?|heartbeats?)\b/i.test(subject.question);
-    const wantsUsage=!chat||/\b(tokens?|usage|spend|cost)\b/i.test(subject.question);
+    const wantsWorkers=!chat||subject.detail==='workers'||!subject.planned&&/\b(workers?|heartbeats?)\b/i.test(subject.question);
+    const wantsUsage=!chat||subject.detail==='usage'||!subject.planned&&/\b(tokens?|usage|spend|cost)\b/i.test(subject.question);
     const workers=chat?data.workers.map(({id,state,fresh})=>({id,state,fresh})).sort((a,b)=>a.id.localeCompare(b.id)):data.workers;
     const coverage=chat?{...data.coverage,githubAt:undefined}:data.coverage;
     const counts=chat?Object.fromEntries(Object.entries(data.counts).filter(([key])=>['completed','verified','merged','failed','interrupted','repairing','recovered'].includes(key))):data.counts;
@@ -153,16 +164,32 @@ function withoutLinks(key,value) {
   return ['href','url','asOf','observedAt','changesObservedAt'].includes(key)?undefined:value;
 }
 
-export async function prepareCommand({kind,reads,subject,fitsTextInput}) {
+export async function prepareCommand({kind,reads,subject,fitsTextInput,retrievalPlan,planningUnavailable=false}) {
   const chat=kind==='ask';
   const conversation=chat?{question:redactText(subject.question),history:safeChatHistory(subject.history)}:null;
-  const responseDepth=chat?answerDepth(conversation.question):null;
-  const operations=chat?selectChatReads({...subject,...conversation}):[{kind,...subject}];
+  const depth=chat?answerDepth(conversation.question):null;
+  const responseDepth=retrievalPlan?.depth??(depth==='brief'&&phaseNumber(conversation.question)&&!wantsBriefAnswer(conversation.question)
+    ?'adaptive':depth);
+  let scopedSubject=subject;
+  if(chat&&!retrievalPlan&&reads.namedProject&&!isWorkspaceOverview(conversation.question)) {
+    const named=await reads.namedProject(conversation.question);
+    const topic=!named&&isPlanningFollowup(conversation.question)
+      ?conversation.history.findLast(turn=>!isPlanningFollowup(turn.question))?.question:null;
+    const selected=named??(topic?await reads.namedProject(topic):null);
+    if(selected&&selected!==subject.projectId) {
+      scopedSubject={...subject,projectId:selected,taskId:undefined};
+      if(named&&!isPlanningFollowup(conversation.question)) conversation.history=[];
+    }
+  }
+  const operations=retrievalPlan?await plannedChatReads(retrievalPlan,{...subject,...conversation},reads)
+    :chat?selectChatReads({...scopedSubject,...conversation}):[{kind,...subject}];
   const packets=await Promise.all(operations.map(async operation=>{
-    const {kind,searchQuestion,...selection}=operation;
-    const args=chat?{...selection,question:searchQuestion,taskId:subject.taskId,projectId:subject.projectId,responseDepth}:subject;
+    const {kind,searchQuestion,unresolved,...selection}=operation;
+    const args=chat?{...(!retrievalPlan&&{taskId:scopedSubject.taskId,projectId:scopedSubject.projectId}),...selection,
+      question:searchQuestion,responseDepth,planned:Boolean(retrievalPlan)}:subject;
+    if(unresolved) return {kind,selection,sources:[]};
     const data=await reads.read(kind,args);
-    return {kind,data,sources:data?sourceItems(kind,data,args):[]};
+    return {kind,data,selection,sources:data?sourceItems(kind,data,args):[]};
   }));
   const sources=[];
   const evidence=[];
@@ -173,28 +200,38 @@ export async function prepareCommand({kind,reads,subject,fitsTextInput}) {
   const limit=chat?recordLimit-encoder.encode(JSON.stringify(conversation)).length:19_000;
   let size=0;
   for (const record of packets.flatMap(packet=>packet.sources)) {
-    const key=record.type+'|'+record.canonicalId+'|'+record.revision;
     const message=JSON.stringify(record.data,withoutLinks);
     const bytes=encoder.encode(message).length;
-    if(ids.has(key)||sources.length>=32||size+bytes>limit) continue;
+    if(sources.length>=32||size+bytes>limit) continue;
+    const {type,canonicalId,revision}=record;
+    const contentRevision=revision+':'+(await sha256(message)).slice(0,16);
+    const key=type+'|'+canonicalId+'|'+contentRevision;
+    if(ids.has(key)) continue;
     ids.add(key);
     const id='s'+(sources.length+1);
-    const {type,canonicalId,revision}=record;
-    sources.push({id,type,canonicalId,revision:revision+':'+(await sha256(message)).slice(0,16)});
+    sources.push({id,type,canonicalId,revision:contentRevision});
     evidence.push({id,type,record:JSON.parse(message)});
     if(record.location) documentLocations[id]=record.location;
     size+=bytes;
   }
   const missing=packets.filter(packet=>!packet.sources.length).map(packet=>packet.kind);
-  if (!sources.length) return null;
-  const recentPulls=packets.some(packet=>packet.kind==='recent-pulls'&&packet.sources.length>0);
+  if(!sources.length) {
+    if(!retrievalPlan) return null;
+    const notice=retrievalPlan.clarification==='failure'?failureClarification
+      :retrievalPlan.clarification==='subject'?subjectClarification:evidenceUnavailable;
+    return {input:{...conversation,responseDepth:'brief',evidence,metrics:[],missing,clarification:notice.reply.answer},
+      coverage:'No matching scoped records.',sources,notice};
+  }
+  const recentPulls=packets.find(packet=>packet.kind==='recent-pulls'&&packet.sources.length>0);
   const blockers=packets.find(packet=>packet.kind==='blockers')?.data;
   const recordedReply=blockers?blockerReply(blockers):null;
   let pullSummary;
   const makeInput=(evidenceTruncated=false)=>{
-    pullSummary=recentPulls?summarizeRecentPulls(conversation.question,evidence):null;
+    pullSummary=recentPulls&&(!retrievalPlan||retrievalPlan.cards)
+      ?summarizeRecentPulls(conversation.question,evidence,recentPulls.selection.pullMode):null;
     return { ...(chat?{...conversation,responseDepth,metrics:chatMetrics(evidence)}:{}), evidence, missing,
-      ...(blockers?{blockerScope:blockers.project?'selected project, direct Tasks':'workspace, no project selected'}:{}),
+      ...(retrievalPlan?{allowCards:retrievalPlan.cards}:{}),
+      ...(blockers?{blockerScope:blockers.project?'selected project and its subprojects':'workspace, no project selected'}:{}),
       ...(pullSummary?{pullRequestCounts:pullSummary.counts}:{}),
       ...(evidenceTruncated?{evidenceTruncated:true}:{}) };
   };
@@ -206,13 +243,15 @@ export async function prepareCommand({kind,reads,subject,fitsTextInput}) {
     delete documentLocations[removed.id];
     input=makeInput(true);
   }
-  const workspaceOverview=chat&&isWorkspaceOverview(conversation.question);
+  const workspaceOverview=chat&&(retrievalPlan?retrievalPlan.cards&&operations[0]?.kind==='overview'&&!operations[0].detail
+    :isWorkspaceOverview(conversation.question));
   const hasPlanningDocs=Object.keys(documentLocations).length>0;
   const summary=pullSummary??(workspaceOverview?workspaceSummary(evidence):null);
   return {input,
+    ...(planningUnavailable?{planningUnavailable}:{}),
     ...(recordedReply?{heading:recordedReply.heading,recordedReply}:{}),
     ...(workspaceOverview?{heading:'Workspace overview'}:{}),
-    ...(recentPulls?{heading:pullChatHeading(conversation.question)}:{}),
+    ...(recentPulls?{heading:pullChatHeading(conversation.question,recentPulls.selection.pullMode)}:{}),
     ...(summary?{summary}:{}),
     ...(hasPlanningDocs?{documentLocations}:{}),
     coverage:kind==='attention'?'Current Needs attention records in this workspace.'
@@ -228,15 +267,17 @@ export function registerCommandIntelligence(registry,{readOptions=()=>({})}={}) 
   const planningByRequest=new WeakMap();
   for(const [id,[label,tier,kind,subjectSchema,prompt]] of Object.entries(definitions)) {
     const chat=id==='INT-08';
-    registry.register({id,label,tier,group:'command',promptVersion:chat?11:id==='INT-09'?2:1,schemaVersion:chat?5:1,subjectSchema,
-      ...(chat?{inputTokens:40_000}:{}),
+    registry.register({id,label,tier,group:'command',promptVersion:chat?13:id==='INT-09'?2:1,schemaVersion:chat?5:1,subjectSchema,
+      ...(chat?{inputTokens:40_000,planner:askRetrievalPlanner}:{}),
       prompt:factsPrompt+' '+prompt,outputSchema:chat?chatOutput:id==='INT-17'?changelog:advice,
-      acceptOutput(value,prepared,refs) {return Array.isArray(refs)&&refs.length>0&&(!chat||acceptChat(value,prepared,refs));},
+      acceptOutput(value,prepared,refs) {
+        return prepared.notice?refs.length===0:refs.length>0&&(!chat||acceptChat(value,prepared,refs));
+      },
       ...(chat?{present:presentChat,referenceIds:(_value,prepared)=>prepared.summary?.refs??[]}:{}),
       ...(id==='INT-09'?{present:presentAttention}:{}),
       async prepare(context) {
         const {db,scope,subject,signal}=context;
-        if (chat&&(!subject.question.trim()||needsFailureContext(subject))) return null;
+        if (chat&&(!subject.question.trim()||!context.retrievalPlan&&needsFailureContext(subject))) return null;
         if (kind==='briefing') {
           try {briefingWindow(subject);} catch {return null;}
         }
@@ -247,7 +288,8 @@ export function registerCommandIntelligence(registry,{readOptions=()=>({})}={}) 
           options.planningMemo=planningByRequest.get(context.readContext);
         }
 
-        return prepareCommand({kind,subject,fitsTextInput:context.fitsTextInput,reads:commandReads({db,scope,...options,
+        return prepareCommand({kind,subject,fitsTextInput:context.fitsTextInput,retrievalPlan:context.retrievalPlan,
+          planningUnavailable:context.planningUnavailable,reads:commandReads({db,scope,...options,
           // Read the same interval twice, while still fetching fresh records for revalidation.
           ...((chat||kind==='attention')?{now:context.requestedAt}:{}),
           changes:options.fetcher?createChangeReader({db,scope,signal,...options}):null})});

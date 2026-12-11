@@ -63,7 +63,7 @@ function projectProgress(project, tasks, milestones, integrations) {
   };
 }
 
-export async function projectOperation({ db, owner, namespace, application, body, registerTask }) {
+export async function projectOperation({ db, owner, namespace, application, body, registerTask, includeSubtree = false }) {
   if (!isObject(body)) return fail(400, 'Invalid Projects request');
   const scope = (sql, ...args) => db.prepare(sql).bind(owner, namespace, ...args);
   const getProject = id => scope('SELECT * FROM projects WHERE owner_id = ? AND namespace = ? AND id = ?', id).first();
@@ -203,9 +203,15 @@ export async function projectOperation({ db, owner, namespace, application, body
     Object.assign(telemetry, { measured_attempts: measured.byAttempt.filter(attempt => attempt.observed.totalTokens !== null).length,
       input_tokens: measured.observed.inputTokens, cached_input_tokens: measured.observed.cachedInputTokens,
       output_tokens: measured.observed.outputTokens });
-    const hierarchy = projectHierarchy(projectRows.results.map(serialize), categories, row => row.id === project.id ? summary.progress : view.forProject(row).progress);
+    const projects = projectRows.results.map(serialize);
+    const hierarchy = projectHierarchy(projects, categories, row => row.id === project.id ? summary.progress : view.forProject(row).progress);
     const { aggregate_progress } = hierarchy.project(project);
-    return success({ project: { ...project, aggregate_progress }, ...summary, aggregate_progress, landed_ci_receipts:[...landedCI.values()], breadcrumbs: hierarchy.breadcrumbs(project), artifacts, github,
+    const subtree = includeSubtree ? projects.filter(row => row.id === project.id || hierarchy.breadcrumbs(row).some(parent => parent.id === project.id))
+      .map(row => {
+        const { tasks, milestones, dependencies } = row.id === project.id ? summary : view.forProject(row);
+        return { id: row.id, name: row.name, tasks, milestones, dependencies };
+      }) : null;
+    return success({ project: { ...project, aggregate_progress }, ...summary, aggregate_progress, ...(subtree ? { subtree } : {}), landed_ci_receipts:[...landedCI.values()], breadcrumbs: hierarchy.breadcrumbs(project), artifacts, github,
       history: [...history.results, ...milestoneHistory.results, ...relationshipHistory.results].sort((a,b) => a.occurred_at.localeCompare(b.occurred_at)), task_milestones: associations.results, telemetry });
   }
   if (body.op === 'register_task') {

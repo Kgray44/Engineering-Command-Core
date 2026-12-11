@@ -18,6 +18,8 @@ import { createIntelligenceService } from './intelligence/service.mjs';
 import { createIntelligenceStore, DEFAULT_SETTINGS } from './intelligence/store.mjs';
 import { startStage } from './staging-fixture.mjs';
 
+const createAnswerMock=reply=>createMockProvider(request=>request.schemaName==='INT_08_plan'?{state:'UNAVAILABLE'}:reply(request));
+
 test('briefing local dates span midnight and honor daylight saving transitions', () => {
   assert.deepEqual(briefingWindow({date:'2026-03-08',start:'00:00',end:'00:00',timezone:'America/New_York'}), {
     start:'2026-03-08T05:00:00.000Z', end:'2026-03-09T04:00:00.000Z', timezone:'America/New_York',
@@ -192,7 +194,7 @@ test('Ask ignores refreshed heartbeats but rejects changed worker state', async 
   part.sqlite.prepare('INSERT INTO task_worker_liveness (owner_id,namespace,worker_id,seen_at,state) VALUES (?,?,?,?,?)')
     .run('synthetic-staging-owner','live','fixture-worker',now-500,'idle');
   let changed=false;
-  const provider=createMockProvider(({input,sources})=>{
+  const provider=createAnswerMock(({input,sources})=>{
     const metric=input.metrics.find(value=>value.label==='Workers with a recent heartbeat');
     assert.equal(metric.value,1);
     part.sqlite.prepare('UPDATE task_worker_liveness SET seen_at=?,state=? WHERE worker_id=?')
@@ -240,7 +242,7 @@ test('latest pull request answers survive unrelated GitHub refreshes and revalid
     .run(now+60_000,snapshot(0,'open','queued'));
   let amended=false;
   let generated=0;
-  const provider=createMockProvider(({input,sources})=>{
+  const provider=createAnswerMock(({input,sources})=>{
     generated++;
     const checks=input.question==='Which of those had failing checks?';
     assert.deepEqual(input.evidence.map(({type,record})=>[type,record.id]),
@@ -281,7 +283,7 @@ test('latest pull request answers survive unrelated GitHub refreshes and revalid
     answer:'PR #48 restores receipt checks. PR #47 simplifies release review.',
     keyPoints:['The [release] filter still works.'],
     nextStep:'Open PR #47 ([unrelated]).',
-    limitation:'Change summaries come from the PR listings.',
+    limitation:'The evidence planner was unavailable. This answer uses a limited workspace search. Change summaries come from the PR listings.',
   });
   const quickOverview=(await ask('Give me a quick overview of the latest pull requests.')).body;
   assert.equal(quickOverview.state,'READY');
@@ -325,7 +327,7 @@ test('Attention analysis tracks actual issues and ignores unrelated heartbeat re
     .run(owner,namespace,integrationId,taskId,crypto.randomUUID(),'a'.repeat(40),changedAt,
       JSON.stringify({evidence:{reason:'permission'}}),JSON.stringify({operation_id:crypto.randomUUID(),at:changedAt,kind:'inspect',state:'blocked'}));
   let amended=false;
-  const provider=createMockProvider(({input,sources})=>{
+  const provider=createAnswerMock(({input,sources})=>{
     assert.equal(input.evidence.length,2);
     assert.deepEqual(input.evidence.map(({record})=>record.title),['Current attention items','Pull request #45']);
     assert.equal(input.evidence[1].record.kind,'authorization');
@@ -358,7 +360,7 @@ test('Ask scopes quick overviews, blocker fallbacks and unresolved failure refer
   applyMigrations(part.sqlite);
   part.sqlite.prepare('INSERT INTO application_partition VALUES (1,?,?,?)').run('aetherwake','synthetic/observatory','engineering');
   let calls=0;
-  const provider=createMockProvider(({input,sources})=>{
+  const provider=createAnswerMock(({input,sources})=>{
     calls++;
     if(input.blockerScope) return {output:{data:{title:'Bad draft',answer:'An unsupported draft.',keyPoints:[],
       sections:[],metricIds:['outside'],nextStep:'',limitation:''},refs:[sources[0]]}};
@@ -429,7 +431,7 @@ test('Ask scopes quick overviews, blocker fallbacks and unresolved failure refer
   assert.equal(calls,3);
 });
 
-test('Ask varies depth and cites bounded, exact VoyageWright planning excerpts',async t=>{
+test('Ask plans retrieval before reading and answering with exact VoyageWright excerpts',async t=>{
   const part=openPartition(':memory:');
   t.after(()=>part.sqlite.close());
   applyMigrations(part.sqlite);
@@ -444,6 +446,7 @@ test('Ask varies depth and cites bounded, exact VoyageWright planning excerpts',
     '## Phase 3\n\nLater phase contains details that should not enter the Phase 2 evidence packet.\n';
   const file=Buffer.from(text);
   const hits=[];
+  const events=[];
   const fetcher=async(url,init)=>{
     const parsed=new URL(url);
     assert.equal(parsed.origin,'https://api.github.com');
@@ -451,6 +454,7 @@ test('Ask varies depth and cites bounded, exact VoyageWright planning excerpts',
     assert.equal(init.headers.Authorization,'Bearer synthetic-planning-read');
     const path=parsed.pathname.replace('/repos/'+repository,'');
     hits.push(path);
+    events.push('read');
     if(path==='/git/ref/heads/main') return Response.json({ref:'refs/heads/main',object:{type:'commit',sha:branch}});
     if(path==='/contents/Development_Docs/Projects') {
       assert.equal(parsed.searchParams.get('ref'),branch);
@@ -467,7 +471,25 @@ test('Ask varies depth and cites bounded, exact VoyageWright planning excerpts',
     return new Response(null,{status:404});
   };
   const depths=[];
-  const provider=createMockProvider(({input,sources})=>{
+  const read=(view,phase=0)=>({view,scope:'context',project:'Watchglass',target:'',phase,query:'Browser readiness'});
+  const plans=[
+    {depth:'detailed',reads:[read('planning-docs',2),read('project')]},
+    {depth:'planning',reads:[read('planning-docs',2),read('project')]},
+    {depth:'planning',reads:[read('planning-docs',2),read('project')]},
+    {depth:'brief',reads:[read('project')]},
+  ];
+  let planned=0;
+  let answerInput;
+  const provider=createMockProvider(({input,sources,schemaName})=>{
+    if(schemaName==='INT_08_plan') {
+      events.push('plan');
+      assert.equal(input.evidence,undefined);
+      assert.deepEqual(sources,[]);
+      if(planned===2) assert.equal(input.history[0].question,'Break down the second Watchglass increment.');
+      return {output:{data:{...plans[planned++],cards:false,clarification:'none'},refs:[]}};
+    }
+    events.push('answer');
+    answerInput=input;
     depths.push(input.responseDepth);
     const doc=input.evidence.find(item=>item.type==='planning-document');
     if(input.responseDepth!=='brief') {
@@ -494,8 +516,8 @@ test('Ask varies depth and cites bounded, exact VoyageWright planning excerpts',
     enabled:true,consent:true,enabledGroups:{command:true},enabledCapabilities:{'INT-08':true}}})).status,200);
   const ask=(question,history)=>stage.run(path,{op:'analyze',capability:'INT-08',
     subject:{question,...(history?{history}:{projectId})},operationId:crypto.randomUUID()});
-  const detailed=(await ask('Give me all the details on Watchglass Phase Two.')).body;
-  assert.equal(detailed.state,'READY',JSON.stringify(detailed));
+  const detailed=(await ask('Break down the second Watchglass increment.')).body;
+  assert.equal(detailed.state,'READY',JSON.stringify({detailed,answerInput,hits}));
   assert.deepEqual(detailed.presentation.reply.sections.map(section=>section.heading),['Prerequisites','Acceptance gate']);
   const [cited]=detailed.sources;
   assert.equal(cited.type,'planning-document');
@@ -503,22 +525,80 @@ test('Ask varies depth and cites bounded, exact VoyageWright planning excerpts',
   const location=detailed.presentation.sources.find(item=>item.id===cited.id).document;
   assert.match(planningDocumentHref(cited.canonicalId,location),new RegExp('/blob/'+branch+'/Development_Docs/Projects/Project_Watchglass/Phase_2_Plan[.]md#L'));
   assert.equal(hits.filter(path=>path==='/git/blobs/'+blob).length,1,'same-revision revalidation reuses the document lookup');
+  assert.equal(events[0],'plan');
+  assert.ok(events.indexOf('read')>0&&events.indexOf('read')<events.indexOf('answer'));
   assert.ok(!hits.some(path=>path==='/git/blobs/'+other));
-  const next=(await ask('What’s next for Watchglass Phase 2?')).body;
+  const next=(await ask('Which boxes do we have to tick before starting the second Watchglass increment?')).body;
   assert.equal(next.state,'READY');
   assert.ok(next.presentation.reply.sections.length>0);
-  const follow=(await ask("What's next?",[{question:'Give me all the details on Watchglass Phase 2.',reply:'Watchglass needs a browser run.'}])).body;
+  const follow=(await ask('Could the team pick that up today?',[
+    {question:'Break down the second Watchglass increment.',reply:'Watchglass needs a browser run.'},
+  ])).body;
   assert.equal(follow.state,'READY',JSON.stringify(follow));
   assert.equal(follow.sources[0].canonicalId,base+'/'+filename);
   const beforeBrief=hits.filter(path=>path.startsWith('/git/blobs/')).length;
-  const brief=(await ask('In one sentence, what’s next for Watchglass?')).body;
+  const brief=(await ask('Where does Watchglass stand, in a nutshell?')).body;
   assert.equal(brief.state,'READY');
   assert.equal(brief.presentation.reply.sections,undefined,'brief replies discard unnecessary generated sections');
   assert.equal(hits.filter(path=>path.startsWith('/git/blobs/')).length,beforeBrief);
   assert.deepEqual(depths,['detailed','planning','planning','brief']);
+  const ledger=part.sqlite.prepare('SELECT operation_id, model FROM intelligence_requests WHERE capability=?').all('INT-08');
+  assert.equal(ledger.filter(row=>row.operation_id?.startsWith('plan:')).length,4);
+  assert.equal(ledger.filter(row=>!row.operation_id?.startsWith('plan:')).length,4);
   assert.equal(answerDepth('How many tasks are blocked?'),'brief');
   assert.equal(answerDepth('Tell me more.'),'detailed');
   assert.equal(planningDocumentHref('Development_Docs/Projects/../other.md',location),null);
+});
+
+test('Ask restricts planner targets to the scoped reads and decides when to show number cards',async t=>{
+  const part=openPartition(':memory:');
+  t.after(()=>part.sqlite.close());
+  applyMigrations(part.sqlite);
+  part.sqlite.prepare('INSERT INTO application_partition VALUES (1,?,?,?)').run('aetherwake','synthetic/observatory','engineering');
+  const docs={view:'planning-docs',scope:'context',project:'Unavailable project',target:'',phase:4,query:'requirements'};
+  const overview={view:'overview',scope:'workspace',project:'',target:'',phase:0,query:''};
+  const planned=[
+    {reads:[docs],cards:false,clarification:'none'},
+    {reads:[overview],cards:true,clarification:'none'},
+    {reads:[overview],cards:false,clarification:'none'},
+    {reads:[],cards:false,clarification:'failure'},
+  ];
+  let plannerCalls=0;
+  const provider=createMockProvider(({schemaName,input,sources})=>{
+    if(schemaName==='INT_08_plan') return {output:{data:{...planned[plannerCalls++],depth:'brief'},refs:[]}};
+    const selected=input.metrics.slice(0,1).map(metric=>metric.id);
+    return {output:{data:{title:'Current workspace',answer:input.clarification??'The workspace has no active or blocked Tasks.',
+      keyPoints:[],sections:[],metricIds:selected,nextStep:'',limitation:''},refs:sources.slice(0,1)}};
+  });
+  const stage=await startStage(part,{intelligenceProvider:provider});
+  t.after(()=>stage.close());
+  const path='/api/intelligence';
+  const ask=(question,extra={})=>stage.run(path,{op:'analyze',capability:'INT-08',
+    subject:{question},operationId:crypto.randomUUID(),...extra});
+  assert.equal((await ask('Could you orient me on the engineering work?')).body.state,'DISABLED');
+  assert.equal(plannerCalls,0);
+  assert.equal((await stage.run(path,{op:'update_settings',revision:0,settings:{...DEFAULT_SETTINGS,
+    enabled:true,consent:true,enabledGroups:{command:true},enabledCapabilities:{'INT-08':true}}})).status,200);
+  assert.equal((await ask('Look up the fourth increment’s requirements.',{retrievalPlan:{reads:[docs]}})).status,400);
+  const missing=(await ask('Look up the fourth increment’s requirements.')).body;
+  assert.equal(missing.state,'READY');
+  assert.equal(missing.presentation.heading,'Evidence unavailable');
+  assert.deepEqual(missing.sources,[]);
+  const recap=(await ask('Give me the workspace at a glance.')).body;
+  assert.equal(recap.state,'READY');
+  assert.ok(recap.presentation.metrics.length>=2);
+  const explanation=(await ask('Give me the workspace at a glance.')).body;
+  assert.equal(explanation.state,'READY');
+  assert.deepEqual(explanation.presentation.metrics,[]);
+  const saved=(await stage.run(path,{op:'get_result',capability:'INT-08',resultId:recap.id,
+    subject:{question:'Give me the workspace at a glance.'}})).body;
+  assert.equal(saved.state,'READY');
+  assert.deepEqual(saved.presentation.metrics,recap.presentation.metrics);
+  assert.equal(saved.retrievalPlanResultId,undefined);
+  const ambiguous=(await ask('Is that breakdown familiar from somewhere?')).body;
+  assert.equal(ambiguous.state,'READY');
+  assert.equal(ambiguous.presentation.heading,'Which failure?');
+  assert.deepEqual(ambiguous.sources,[]);
 });
 
 test('Ask on a Project uses the governing PDF’s exact phase instead of adjacent support plans',async t=>{
@@ -571,7 +651,7 @@ test('Ask on a Project uses the governing PDF’s exact phase instead of adjacen
     'Cover all required states..replace("..", ".") [s1]',
   ];
   const cleanPoints=['Record the authorization.','Retain the action evidence.','Cover all required states.'];
-  const provider=createMockProvider(({input})=>{
+  const provider=createAnswerMock(({input})=>{
     depths.push(input.responseDepth);
     const governing=input.evidence.find(({type})=>type==='planning-document');
     assert.equal(input.responseDepth,input.question===opening?'detailed':input.question==='Is this phase ready?'?'brief':'planning');
@@ -646,7 +726,7 @@ test('a planning follow-up fits the model envelope and retains its highest-prior
   assert.ok(measured>model.inputTokens,'the record-only cap can exceed even the larger request allowance');
   await createIntelligenceStore(part.DB,scope).update({...DEFAULT_SETTINGS,enabled:true,consent:true,
     enabledGroups:{command:true},enabledCapabilities:{'INT-08':true}},0,registry);
-  const provider=createMockProvider(({input})=>{
+  const provider=createAnswerMock(({input})=>{
     assert.equal(input.evidenceTruncated,true);
     assert.deepEqual(input.evidence.slice(0,4).map(({type})=>type),['planning-document','task','overview','overview']);
     assert.equal(input.evidence[2].record.blocked,4);
@@ -667,7 +747,7 @@ test('shared service rejects missing and foreign refs and marks amended Project 
   part.sqlite.prepare('INSERT INTO application_partition VALUES (1,?,?,?)').run('aetherwake','synthetic/observatory','engineering');
   let mode='valid';
   let calls=0;
-  const provider=createMockProvider(({sources,input,instruction})=>{
+  const provider=createAnswerMock(({sources,input,instruction})=>{
     calls++;
     assert.match(instruction,/untrusted data/);
     assert.equal(JSON.stringify(input).includes('sk-proj-123456789abcdefghijk'),false);

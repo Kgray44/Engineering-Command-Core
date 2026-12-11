@@ -36,12 +36,12 @@ function estimateAccounting(result, rates, ceiling, synthetic) {
 export function createIntelligenceService({ registry, clock = Date.now, priceCard = PRICE_CARD }) {
   const pending = new Map();
   const healthAttempts = new Map();
-  async function prepare({ definition, db, scope, subject, signal, policy, model, readContext, adapters, synthetic, requestedAt }) {
+  async function prepare({ definition, db, scope, subject, signal, policy, model, readContext, adapters, synthetic, requestedAt, retrievalPlan, planningUnavailable }) {
     try {
       // The preparation and admission checks use the same UTF-8 envelope measurement.
       const textSize = (input, refs) => utf8Size(JSON.stringify([input, refs, definition.prompt, definition.outputSchema])) + 1024;
       const fitsTextInput = (input, refs) => textSize(redactPayload(input), refs) <= model.inputTokens;
-      const snapshot = await definition.prepare({ db, scope, subject, signal, policy, readContext, adapters, requestedAt, fitsTextInput, privacy: {
+      const snapshot = await definition.prepare({ db, scope, subject, signal, policy, readContext, adapters, requestedAt, fitsTextInput, retrievalPlan, planningUnavailable, privacy: {
         visual: policy.visual, restricted: policy.restricted, synthetic,
       } });
       if (!snapshot || !Array.isArray(snapshot.sources) || snapshot.sources.length > 40 ||
@@ -57,14 +57,15 @@ export function createIntelligenceService({ registry, clock = Date.now, priceCar
       const prepared = {
         ...snapshot, input: redactPayload(snapshot.input), images,
         sources: snapshot.sources.map(({ id, type, canonicalId, revision }) => ({ id, type, canonicalId, revision })),
-        coverage: typeof snapshot.coverage === 'string' ? redactText(snapshot.coverage).slice(0, 500) : 'Selected evidence',
+        coverage: (planningUnavailable ? 'Evidence planner was unavailable. ' : '') +
+          (typeof snapshot.coverage === 'string' ? redactText(snapshot.coverage) : 'Selected evidence'),
       };
       // For bounded short-context text, count UTF-8 bytes plus framing, and reserve conservatively for low-detail images.
       const estimatedInput = textSize(prepared.input, prepared.sources.map(ref => ref.id)) + images.length * 4096;
       if (estimatedInput > model.inputTokens) return state('NOT_ELIGIBLE');
-      const fingerprint = await digest([scope, definition.id, definition.promptVersion, definition.schemaVersion, model,
+      const fingerprint = await digest([scope, definition.stage ? [definition.id, definition.stage] : definition.id, definition.promptVersion, definition.schemaVersion, model,
         priceCard.version, priceCard.rates[model.id], policy.revision, aliases(prepared.sources), prepared.input,
-        await Promise.all(images.map(image => digest([image.ref, image.dataUrl])))]);
+        await Promise.all(images.map(image => digest([image.ref, image.dataUrl]))), ...(planningUnavailable ? [true] : [])]);
       return { prepared, fingerprint, estimatedInput };
     } catch {
       return state(signal?.aborted ? 'CANCELLED' : 'SOURCE_UNAVAILABLE');
@@ -81,8 +82,34 @@ export function createIntelligenceService({ registry, clock = Date.now, priceCar
     if (!enabledData(policy, definition)) return state('DATA_RESTRICTED');
     const model = selectModel(policy, definition, escalation);
     if (!model) return state('NOT_ELIGIBLE');
-    const context = { definition, db, scope, subject, signal, policy, model, readContext, adapters,
-      requestedAt: clock(), synthetic: provider?.synthetic === true };
+    const context = { db, scope, subject, signal, policy, readContext, adapters, synthetic: provider?.synthetic === true };
+    let retrievalPlan;
+    let retrievalPlanResultId;
+    if (definition.planner) {
+      const planner = definition.planner;
+      const planModel = selectModel(policy, planner, null);
+      if (!planModel) return state('NOT_ELIGIBLE');
+      const original = resultId ? await store.resultPlan(resultId, capability, clock()) : null;
+      if (resultId && !original?.planType) return state('STALE');
+      if (original?.planType === 'null') retrievalPlanResultId = null;
+      else {
+        const plan = await runDefinition({ ...context, definition: planner, model: planModel, requestedAt: clock() }, {
+          store, provider, capability, operationId: cacheOnly || resultId ? null : 'plan:' + (operationId ?? crypto.randomUUID()),
+          resultId: original?.planId ?? null, cacheOnly: cacheOnly || Boolean(resultId),
+        });
+        if (plan.state !== 'READY' && !['INVALID_OUTPUT', 'UNAVAILABLE', 'TIMEOUT'].includes(plan.state)) return plan;
+        retrievalPlan = plan.value;
+        retrievalPlanResultId = plan.id ?? null;
+      }
+    }
+    return runDefinition({ ...context, definition, model, requestedAt: clock(), retrievalPlan,
+      retrievalPlanResultId, planningUnavailable: retrievalPlanResultId === null }, {
+      store, provider, capability, operationId, resultId, cacheOnly,
+    });
+  }
+
+  async function runDefinition(context, { store, provider, capability, operationId, resultId, cacheOnly }) {
+    const { definition, policy, model, signal, scope, retrievalPlanResultId } = context;
     const snapshot = await prepare(context);
     if (snapshot.state) return snapshot;
     const { prepared, fingerprint, estimatedInput } = snapshot;
@@ -90,7 +117,7 @@ export function createIntelligenceService({ registry, clock = Date.now, priceCar
     const readCached = async cached => {
       if (!cached) return null;
       if ((await store.settings()).revision !== policy.revision) return state('STALE');
-      const result = JSON.parse(cached.result_json);
+      const { retrievalPlanResultId: _planId, ...result } = JSON.parse(cached.result_json);
       if (resultId === null && !cacheOnly) await store.cacheHit({ capability, fingerprint, now, model: result.model });
       return { ...result, cached: true };
     };
@@ -118,7 +145,8 @@ export function createIntelligenceService({ registry, clock = Date.now, priceCar
       const rates = priceCard.rates[model.id];
       const ceiling = upperCharge(rates, estimatedInput, model.maxOutputTokens);
       const reservation = provider.synthetic ? 0 : ceiling * PROVIDER_ATTEMPTS;
-      const claim = await store.reserve({ id, operationId, capability, fingerprint, model, now, estimate: reservation, policy });
+      const claim = await store.reserve({ id, operationId, capability, fingerprint, model, now, estimate: reservation, policy,
+        planning: definition.stage === 'plan' });
       if (!claim) {
         if (!operationId) {
           const cached = await readCached(await store.lookup(fingerprint, clock()));
@@ -149,8 +177,9 @@ export function createIntelligenceService({ registry, clock = Date.now, priceCar
         ? { ...result, id, capability, state: outcome, cached: false, createdAt: new Date(completed).toISOString(),
           schemaVersion: definition.schemaVersion, promptVersion: definition.promptVersion } : null;
       const accounting = estimateAccounting(called, rates, ceiling, provider.synthetic === true);
+      const storedResult = details && (retrievalPlanResultId === undefined ? details : { ...details, retrievalPlanResultId });
       const committed = await store.settle(id, { ...accounting, usage, latency: completed - now, state: outcome,
-        now: completed, result: details, expires: details ? completed + policy.resultDays * DAY : null });
+        now: completed, result: storedResult, expires: details ? completed + policy.resultDays * DAY : null });
       if (!committed || signal?.aborted) return state(signal?.aborted ? 'CANCELLED' : 'STALE');
       return outcome === 'READY' ? details : state(outcome);
     };
