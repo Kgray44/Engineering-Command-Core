@@ -1,0 +1,217 @@
+import assert from 'node:assert/strict';
+import {mkdir,readdir,readFile} from 'node:fs/promises';
+import {join} from 'node:path';
+import test from 'node:test';
+import {chromium} from 'playwright';
+import {applyMigrations,openPartition} from './sqlite-runtime.mjs';
+import {createMockProvider} from './intelligence/index.mjs';
+import {DEFAULT_SETTINGS} from './intelligence/store.mjs';
+import {startStage} from './staging-fixture.mjs';
+
+const verifierId='11111111-1111-4111-8111-111111111111';
+const projectId='11111111-1111-4111-8111-111111111121';
+
+test('Command Center navigation and owner Memory controls work through a real desktop and mobile browser',async t=>{
+  const part=openPartition(':memory:');
+  t.after(()=>part.sqlite.close());
+  applyMigrations(part.sqlite);
+  part.sqlite.prepare('INSERT INTO application_partition VALUES (1,?,?,?)').run('aetherwake','synthetic/observatory','engineering');
+  const dist=new URL('../dist/',import.meta.url);
+  const assets={'/':{type:'text/html',content:await readFile(new URL('index.html',dist),'utf8')}};
+  for(const file of await readdir(new URL('assets/',dist))){
+    assets['/assets/'+file]={type:file.endsWith('.css')?'text/css':'text/javascript',content:await readFile(new URL('assets/'+file,dist),'utf8')};
+  }
+  const browser=await chromium.launch({headless:true,executablePath:process.env.OBSERVATORY_BROWSER_EXECUTABLE});
+  t.after(()=>browser.close());
+  let generated=0;
+  const provider=createMockProvider(({sources,input})=>{
+    generated++;
+    assert.equal(input.evidence[0].type,'project');
+    return {output:{data:{observations:['Synthetic delivery is in the current application.'],interpretation:[],
+      suggestedActions:['Open the scoped Project record.'],missingEvidence:[],uncertainty:'Coverage applies to this application.'},refs:[sources[0]]}};
+  });
+  const older='a'.repeat(40),tip='b'.repeat(40);
+  const commit={sha:tip,commit:{message:'fix: restore receipt readback',committer:{date:new Date().toISOString()}},
+    files:[{filename:'sites/receipt-reader.mjs',status:'modified',additions:1,deletions:1}]};
+  const stage=await startStage(part,{assets,intelligenceProvider:provider,githubToken:'synthetic-read-token',revision:tip,fetcher:async url=>{
+    const path=new URL(url).pathname.replace('/repos/synthetic/observatory','');
+    if(path==='/git/ref/heads/main')return Response.json({ref:'refs/heads/main',object:{sha:tip}});
+    if(path==='/commits/main'||path==='/commits/'+tip)return Response.json(commit);
+    if(path==='/compare/'+older+'...'+tip)return Response.json({status:'ahead',base_commit:{sha:older},merge_base_commit:{sha:older},
+      total_commits:1,commits:[commit],files:commit.files});
+    if(path==='/compare/'+tip+'...'+tip)return Response.json({status:'identical',base_commit:{sha:tip},merge_base_commit:{sha:tip}});
+    if(path==='/pulls/45')return Response.json({number:45,title:'Restore readback',state:'closed',merged:true,
+      base:{ref:'main',sha:older,repo:{full_name:'synthetic/observatory'}},head:{ref:'fixture',sha:tip},
+      changed_files:1,commits:1,merge_commit_sha:tip});
+    if(path==='/pulls/45/files')return Response.json(commit.files);
+    if(path==='/pulls/45/commits')return Response.json([commit]);
+    if(path==='/pulls/45/reviews')return Response.json([]);
+    return new Response(null,{status:404});
+  }});
+  t.after(()=>stage.close());
+  const created=await stage.run('/api/projects',{op:'create',id:projectId,fields:{name:'Synthetic delivery',objective:'Prove scoped command center evidence'}});
+  assert.equal(created.status,201);
+  const milestoneId=crypto.randomUUID();
+  const dependencyProject=crypto.randomUUID();
+  assert.equal((await stage.run('/api/projects',{op:'create',id:dependencyProject,fields:{name:'Evidence services',objective:'Provide independently verified receipts'}})).status,201);
+  assert.equal((await stage.run('/api/projects',{op:'milestone',id:dependencyProject,milestone_id:milestoneId,status:'integrated',
+    name:'Signed release receipt',acceptance:'Independent evidence recorded'})).status,201);
+  const registration=await stage.run('/api/projects',{op:'register_task',id:projectId,operation_id:crypto.randomUUID(),
+    fields:{title:'Synthetic protected rollout',objective:'Follow verified rollout gates',primary:'backend',profile_id:'backend',criteria:['Observe the receipt']}});
+  assert.equal(registration.status,201,JSON.stringify(registration.body));
+  const taskId=registration.body.task.id;
+  assert.equal((await stage.run('/api/projects',{op:'milestone_gate',id:projectId,task_id:taskId,milestone_id:milestoneId})).status,200);
+  assert.equal((await stage.run('/api/task-engine/v1',{op:'command',task_id:taskId,operation_id:crypto.randomUUID(),
+    expected_version:1,action:{type:'admit',executor:'codex'}})).status,200);
+  const at=new Date(Date.now()-120_000).toISOString();
+  part.sqlite.prepare("INSERT INTO integration_runs VALUES ('synthetic-staging-owner','live',?,?,?,? ,45,'blocked',1,?,?,?)")
+    .run(crypto.randomUUID(),taskId,crypto.randomUUID(),'a'.repeat(40),at,
+      JSON.stringify({evidence:{reason:'permission'}}),JSON.stringify({operation_id:crypto.randomUUID(),at,kind:'inspect',state:'blocked'}));
+  part.sqlite.prepare("INSERT INTO integration_runs VALUES ('synthetic-staging-owner','live',?,?,?,? ,46,'merged',1,?,?,?)")
+    .run(crypto.randomUUID(),taskId,crypto.randomUUID(),'b'.repeat(40),at,
+      JSON.stringify({evidence:{merged_sha:'c'.repeat(40)}}),JSON.stringify({operation_id:crypto.randomUUID(),at,kind:'inspect',state:'merged'}));
+  const page=await browser.newPage({viewport:{width:1330,height:950},reducedMotion:'reduce',extraHTTPHeaders:{authorization:'Bearer '+stage.proof}});
+  page.setDefaultTimeout(8000);
+  const artifactPath=process.env.ECC_COMMAND_CAPTURE;
+  if(artifactPath)await mkdir(artifactPath,{recursive:true});
+  async function capture(name) {if(artifactPath)await page.screenshot({path:join(artifactPath,name+'.png'),animations:'disabled'});}
+  const pageErrors=[];
+  page.on('pageerror',error=>pageErrors.push(error.message));
+  let inference=0;
+  page.on('request',request=>{
+    if(new URL(request.url()).pathname==='/api/intelligence'&&request.method()==='POST')inference++;
+  });
+  const owner='synthetic-staging-owner',repository='synthetic/observatory';
+  const insertReview=part.sqlite.prepare(
+    'INSERT INTO verifier_reviews (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,state,snapshot,report,report_digest,updated_at,requested_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
+  function review(id,state,letter,symptom,previous=null) {
+    const revision=letter.repeat(40);
+    const outcomes=[{id:'runner',status:state==='passed'?'passed':'failed',finding:symptom,repair:'Restart the synthetic CI runner and inspect the receipt'}];
+    insertReview.run(owner,'live',repository,id,taskId,1,crypto.randomUUID(),revision,state,
+      JSON.stringify({previous_review_id:previous,spec_version:1}),JSON.stringify({tree:revision,criteria:outcomes}),
+      'digest-'+id,Date.now(),Date.now());
+  }
+  review(verifierId,'repair-required','a','Synthetic runner lost its lease');
+  const failed=crypto.randomUUID(),passed=crypto.randomUUID();
+  review(failed,'repair-required','b','Replacement runner lacked a receipt');
+  review(passed,'passed','c','Replacement runner recorded a pass',failed);
+  const original=await stage.run('/api/engineering-memory/v1',{op:'propose_lesson',failure_review_id:verifierId});
+  assert.ok(original.status<300,JSON.stringify(original.body));
+  const corroborated=await stage.run('/api/engineering-memory/v1',{op:'propose_lesson',failure_review_id:failed,success_review_id:passed});
+  assert.ok(corroborated.status<300,JSON.stringify(corroborated.body));
+  assert.equal(corroborated.body.lesson.status,'corroborated');
+  const firstLesson=original.body.lesson.id;
+  const linkedLessons=await stage.run('/api/command-intelligence/v1',{question:'Find memory about the replacement runner receipt'});
+  assert.ok(linkedLessons.body.sources.some(source=>source.type==='memory'&&source.canonicalId===corroborated.body.lesson.id));
+
+  await page.goto(stage.origin);
+  const briefing=page.getByRole('region').filter({has:page.getByRole('heading',{name:'Engineering briefing'})});
+  await page.getByRole('heading',{name:'Engineering briefing',exact:true}).waitFor();
+  await page.getByText('Needs attention',{exact:true}).waitFor();
+  await page.getByText('Authorization',{exact:true}).waitFor();
+  await capture('overview-desktop');
+  assert.equal(inference,0);
+  await page.getByText('Overnight recap',{exact:true}).click();
+  await page.getByRole('button',{name:'Read selected interval',exact:true}).click();
+  await page.getByRole('button',{name:'Explain outcomes',exact:true}).waitFor();
+  assert.equal(inference,0);
+
+  await page.keyboard.press('Alt+k');
+  const dialog=page.getByRole('dialog',{name:'Ask ECC'});
+  await dialog.waitFor();
+  assert.equal(await page.getByLabel('Engineering question').evaluate(node=>document.activeElement===node),true);
+  await page.getByLabel('Engineering question').fill('Show projects');
+  await dialog.getByRole('button',{name:'Ask',exact:true}).click();
+  await dialog.getByText('Observed records',{exact:true}).waitFor();
+  await dialog.getByRole('link',{name:'Synthetic delivery'}).waitFor();
+  await capture('ask-ecc-desktop');
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({state:'hidden'});
+  assert.equal(await page.getByRole('button',{name:/Ask ECC/}).evaluate(node=>document.activeElement===node),true);
+  await page.keyboard.press('Alt+k');
+  await dialog.getByRole('link',{name:'Synthetic delivery'}).click();
+  await page.getByRole('heading',{name:'Project intelligence',exact:true}).waitFor();
+  await page.getByRole('button',{name:'Suggest next actions',exact:true}).waitFor();
+  await page.getByText('Synthetic protected rollout has prerequisites to clear.',{exact:true}).waitFor();
+  assert.equal(await page.locator('#project-intelligence').getByRole('link',{name:'Signed release receipt',exact:true}).getAttribute('href'),'#projects/'+dependencyProject);
+  await page.getByRole('heading',{name:'Synthetic delivery',exact:true}).scrollIntoViewIfNeeded();
+  await capture('project-desktop');
+  assert.equal(inference,1);
+  assert.equal(generated,0);
+  const policy=await stage.run('/api/intelligence',{op:'update_settings',revision:0,settings:{...DEFAULT_SETTINGS,
+    enabled:true,consent:true,enabledGroups:{command:true},enabledCapabilities:{'INT-08':true}}});
+  assert.equal(policy.status,200,JSON.stringify(policy.body));
+  await page.keyboard.press('Alt+k');
+  await page.getByLabel('Engineering question').fill('Show projects');
+  await dialog.getByRole('button',{name:'Ask',exact:true}).click();
+  await dialog.getByText('Synthetic delivery is in the current application.',{exact:true}).waitFor();
+  await dialog.getByText('Sources (1)',{exact:true}).click();
+  assert.ok(await dialog.getByRole('link',{name:/project/}).isVisible());
+  assert.equal(generated,1);
+  await page.keyboard.press('Escape');
+
+  await page.setViewportSize({width:390,height:844});
+  await page.getByRole('button',{name:'Engineering Memory',exact:true}).click();
+  await page.getByRole('heading',{name:'Engineering lessons',exact:true}).waitFor();
+  await page.getByLabel('Search lessons').fill('runner');
+  await page.getByRole('button',{name:'Search',exact:true}).click();
+  await page.getByText('Corroborated',{exact:true}).last().waitFor();
+  await page.getByRole('heading',{name:'Engineering lessons',exact:true}).scrollIntoViewIfNeeded();
+  await capture('memory-search-mobile');
+  await page.getByRole('link',{name:/Synthetic runner lost its lease/}).click();
+  await page.getByRole('heading',{name:'Original symptoms'}).waitFor();
+  await page.getByRole('heading',{name:'Synthetic runner lost its lease',exact:true}).scrollIntoViewIfNeeded();
+  await capture('memory-lesson-mobile');
+  await page.getByRole('link',{name:'Open Verifier receipt'}).waitFor();
+  await page.getByText('Review applicability and retention',{exact:true}).click();
+  await page.getByLabel('Runtime',{exact:true}).fill('Node 22');
+  await page.getByRole('button',{name:'Save lesson review',exact:true}).click();
+  await page.getByText('Lesson updated.',{exact:true}).waitFor();
+  const stored=await stage.run('/api/engineering-memory/v1?id='+firstLesson);
+  assert.equal(stored.body.lesson.version,2);
+  assert.equal(stored.body.lesson.applicability.runtime,'Node 22');
+  await page.getByText('Propose a correction',{exact:true}).click();
+  await page.getByLabel('Corrected resolution',{exact:true}).fill('Confirm the CI worker has released its previous lease.');
+  await page.getByRole('button',{name:'Propose correction',exact:true}).click();
+  await page.getByRole('link',{name:'Open original lesson',exact:true}).waitFor();
+  await capture('memory-correction-mobile');
+  const correctedId=new URL(page.url()).hash.split('/')[1];
+  const corrected=await stage.run('/api/engineering-memory/v1?id='+correctedId);
+  assert.equal(corrected.body.lesson.status,'proposed');
+  assert.equal(corrected.body.lesson.supersedes,firstLesson);
+  await page.getByRole('link',{name:'Open original lesson',exact:true}).click();
+  await page.getByRole('button',{name:'Revoke lesson',exact:true}).click();
+  await page.getByRole('button',{name:'Confirm',exact:true}).scrollIntoViewIfNeeded();
+  await capture('memory-confirm-mobile');
+  await page.getByRole('button',{name:'Confirm',exact:true}).click();
+  await page.getByText('Revoked',{exact:true}).waitFor();
+  const revoked=await stage.run('/api/engineering-memory/v1?id='+firstLesson);
+  assert.equal(revoked.body.lesson.status,'revoked');
+  assert.equal(revoked.body.lesson.version,3);
+  await capture('memory-mobile');
+  await page.getByRole('button',{name:'Delete lesson content',exact:true}).click();
+  await page.getByRole('button',{name:'Confirm',exact:true}).click();
+  await page.getByText('Deleted',{exact:true}).waitFor();
+  const deleted=await stage.run('/api/engineering-memory/v1?id='+firstLesson);
+  assert.deepEqual(deleted.body.lesson.evidence,[]);
+
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
+  assert.deepEqual(pageErrors,[]);
+  assert.equal(await briefing.count(),0);
+  await page.setViewportSize({width:1260,height:900});
+  await page.goto(stage.origin+'/#pull-requests/45');
+  await page.getByRole('button',{name:'Summarize this revision',exact:true}).waitFor();
+  await page.locator('.github-meta-list').getByRole('link',{name:tip,exact:true}).click();
+  await page.getByRole('heading',{name:'Commit summary',exact:true}).waitFor();
+  await page.getByText('sites/receipt-reader.mjs',{exact:true}).waitFor();
+  await page.goto(stage.origin+'/#changelog');
+  await page.getByLabel('From (exclusive)').fill(older);
+  await page.getByLabel('Through (inclusive)').fill(tip);
+  await page.getByRole('button',{name:'Verify merged range',exact:true}).click();
+  const draft=page.getByLabel('Editable changelog');
+  await draft.waitFor();
+  assert.match(await draft.inputValue(),/## Fixes/);
+  await capture('changelog-desktop');
+  await draft.fill('Owner-edited release notes');
+  assert.equal(await draft.inputValue(),'Owner-edited release notes');
+});

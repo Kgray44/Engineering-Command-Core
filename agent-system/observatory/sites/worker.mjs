@@ -6,6 +6,7 @@ import { mcp } from './mcp.mjs';
 import { MAX_SYNC_BYTES, validateProjection, storeProjection } from './sync.mjs';
 import { proposedTask, TASK_REQUEST_MAX_BYTES } from '../intake.mjs';
 import { isRevision, readBounded } from './github.mjs';
+import { commandPath, commandReadRoute } from './command-intelligence.mjs';
 import { cachedGitHub, cachedGitHubDetail, peekGitHub, peekTaskGitHubDetails } from './github-cache.mjs';
 import { publishProposal } from './github-proposals.mjs';
 import { changeProposal, operationId as UUID, proposalControl } from './proposal-controls.mjs';
@@ -16,7 +17,7 @@ import { readPublicCheckEvidence } from './public-check-evidence.mjs';
 import { combinedTelemetry, ingestTaskTelemetry, sha256, telemetryBaseline } from './task-telemetry.mjs';
 import { createOpenAIModelPricing } from './openai-pricing.mjs';
 import { telemetryTaskId } from '../telemetry-delta.mjs';
-import { engineeringMemoryPath } from './engineering-memory.mjs';
+import { engineeringMemoryPath, searchEngineeringLessons } from './engineering-memory.mjs';
 import { executionIntelligencePath, executionIntelligenceRoute, executionMemoryRoute, executionScope } from './execution-routes.mjs';
 
 const MAX_PROPOSALS = 500;
@@ -52,6 +53,13 @@ export function createWorker({ assets, validate, sourceRevision, validateEvent, 
       return json({pricing: await lookupOpenAIPrice(priceRoute[1])});
     }
     const namespace = verification === null ? 'live' : 'verification:' + verification;
+    if (url.pathname === commandPath) {
+      if (!application || owner !== env.OBSERVATORY_TASK_ENGINE_OWNER_ID) return error('Command Intelligence owner access required', 403);
+      if (!env.DB) return error('Application storage unavailable', 503);
+      const result = await commandReadRoute({request,url,db:env.DB,fetcher,readToken:env.GITHUB_READ_TOKEN,
+        scope:{applicationId:application.id,repository,owner,namespace},memorySearch:searchEngineeringLessons});
+      return json(result.body,result.status);
+    }
     if (url.pathname === verifierIntelligencePath) {
       if (!application || owner !== env.OBSERVATORY_TASK_ENGINE_OWNER_ID) return error('Verifier owner access required',403);
       if (!env.DB) return error('Verification evidence storage unavailable',503);

@@ -1,0 +1,260 @@
+import { projectOperation } from './projects.mjs';
+import { readTaskRows, storedTaskDispatch } from './task-engine.mjs';
+import { readObservedTurnUsage } from '../src/engineering-token-accounting.mjs';
+import { peekGitHub } from './github-cache.mjs';
+import { activityHref } from '../src/github-activity.mjs';
+import { taskHref } from '../src/task-workspace.mjs';
+import { verifierRunHref } from '../src/verifier-routes.mjs';
+import { briefingWindow,groupAttention,projectRecommendations,summarizeEvents } from './command-facts.mjs';
+
+const readLimit=80;
+const eventLimit=600;
+const MAX_RECORDS=12;
+const bounded=(value,length=180)=>typeof value==='string'?value.slice(0,length):null;
+const safeTime=value=>Number.isFinite(Date.parse(value))?new Date(value).toISOString():null;
+const projectHref=id=>'#projects/'+id;
+const mergeHref=id=>id?'#merge?task='+encodeURIComponent(id):'#merge';
+const visibleGitHub=group=>['available','stale'].includes(group?.status)?group.items??[]:[];
+const currentKinds=new Set(['blocked','failed','owner','repairing','security','authorization','policy']);
+const wideList=(list,count=MAX_RECORDS)=>list.slice(0,count);
+const safeJson=value=>JSON.parse(value??'null');
+
+export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.now()}) {
+  const {owner,namespace,repository,applicationId}=scope;
+  const application={id:applicationId,repository};
+  const q=(sql,...args)=>db.prepare(sql).bind(owner,namespace,...args);
+  const all=async(sql,...args)=>(await q(sql,...args).all()).results;
+  const queries={};
+  const readOnce=(key,fn)=>queries[key]??=fn();
+  const timestamp=new Date(Math.floor(now/60_000)*60_000).toISOString();
+
+  const listTasks=()=>readOnce('tasks',async()=>{
+    const rows=await readTaskRows({db,owner,namespace,now,reconcileExpired:false});
+    const rowMap=new Map(rows.map(row=>[row.task_id,row]));
+    return rows.map(row=>{
+      const task=safeJson(row.record), lifecycle=safeJson(row.engine);
+      const dispatch=storedTaskDispatch(row,rowMap,now);
+      return {
+        id:row.task_id,title:bounded(task.title),objective:bounded(task.objective,280),
+        projectId:row.project_id, category:task.primary_category??task.category??null, state:dispatch.state, acceptance:task.owner_acceptance, version:row.version,
+        blockers:dispatch.blockers??[], href:taskHref(row.task_id),
+        attempts:wideList((lifecycle?.attempts??[]).slice().reverse().map(item=>({
+          id:item.id,state:item.state,revision:item.candidate_revision??item.revision??null,failureKind:item.failure_kind??null,
+          startedAt:item.started_at??null,finishedAt:item.finished_at??null,
+        })),6),
+      };
+    });
+  });
+  const readGitHub=()=>readOnce('github',async()=>{
+    if (namespace!=='live') return null;
+    const {snapshot}=await peekGitHub(db,readToken,now,repository);
+    if (['rejected','missing','unverified'].includes(snapshot.api?.authentication)) return null;
+    return snapshot;
+  });
+  async function listProjects(id) {
+    const response=await projectOperation({db,owner,namespace,application,body:id?{op:'get',id}:{op:'list'}});
+    return response.status===200?response.body:null;
+  }
+  const verification=async task=>all(
+    'SELECT id,task_id,attempt_id,revision,state,updated_at,report_digest FROM verifier_reviews WHERE owner_id=? AND namespace=? AND repository=? AND task_id=? ORDER BY updated_at DESC LIMIT 12',repository,task);
+  const delivery=async task=>(await all(
+    'SELECT id,task_id,head_sha,pr_number,state,version,updated_at,record FROM integration_runs WHERE owner_id=? AND namespace=? AND task_id=? ORDER BY updated_at DESC LIMIT 12',task))
+    .map(({record,...row})=>{
+      const item=safeJson(record);
+      return {...row,reason:bounded(item?.evidence?.reason,80), mergedSha:item?.evidence?.merged_sha??null,
+        checks:wideList(item?.evidence?.checks??[],8).map(check=>({name:bounded(check.name),state:check.conclusion??check.state})),
+        logFacts:wideList(item?.log_diagnostics?.facts??[],8).map(fact=>({kind:bounded(fact.kind,40),code:typeof fact.code==='number'?fact.code:bounded(fact.code,80)})),
+        href:mergeHref(task)};
+    });
+  const projectSummary=async id=>{
+    const data=await listProjects(id);
+    if(!data) return null;
+    const {project,tasks:linkedTasks,milestones,integrations,progress,aggregate_progress,history,telemetry,dependencies}=data;
+    const gates=new Map(dependencies.map(gate=>[gate.milestone_id,gate]));
+    const tasks=linkedTasks.map(task=>({...task,blockers:task.blockers.map(blocker=>{
+      const gate=blocker.type==='milestone'?gates.get(blocker.id):null;
+      return gate?{...blocker,name:gate.name,href:projectHref(gate.project_id)}:blocker;
+    })}));
+    const dependencyCounts=new Map();
+    for (const task of tasks) for (const blocker of task.blockers) {
+      const key=blocker.type+':'+blocker.id;
+      const prior=dependencyCounts.get(key);
+      dependencyCounts.set(key,{...blocker,count:(prior?.count??0)+1});
+    }
+    const sharedDependencies=[...dependencyCounts.values()].filter(item=>item.count>1)
+      .sort((a,b)=>b.count-a.count).slice(0,6);
+    return {sharedDependencies,project:{id,name:project.name,version:project.version,updatedAt:project.updated_at,
+      state:project.status,objective:bounded(project.objective,450),href:projectHref(id)},
+      progress,aggregateProgress:aggregate_progress,telemetry,
+      tasks:wideList(tasks.slice().sort((a,b)=>Number(Boolean(b.blockers.length))-Number(Boolean(a.blockers.length)))),
+      milestones:wideList(milestones).map(({id,name,status,version})=>({id,name,status,version})),
+      integrations:wideList(integrations).map(item=>({...item,href:mergeHref(item.task_id)})),
+      history:wideList(history.slice().reverse(),6),
+      recommendations:projectRecommendations({project,tasks,milestones}),
+      coverage:'Direct records and canonical subtree totals. Detailed Task rows describe direct Project membership.',
+    };
+  };
+  async function usageFor(interval) {
+    const rows=await all("SELECT t.task_id,t.received_at,CASE WHEN LENGTH(t.payload)<=262144 THEN t.payload END AS payload FROM task_telemetry t JOIN proposals p USING (owner_id,namespace,task_id) WHERE t.owner_id=? AND t.namespace=? AND t.received_at>=? ORDER BY t.received_at DESC LIMIT 21",interval.start);
+    const totals={input:0,cached:0,output:0,reportedTurns:0};
+    const seen=new Set();
+    for (const row of rows.slice(0,20)) {
+      for (const event of safeJson(row.payload)?.events??[]) {
+        if (event.repository!==repository||event.task_id!==row.task_id||event.occurred_at<interval.start||event.occurred_at>=interval.end||event.kind!=='measurement') continue;
+        const key=event.task_id+':'+event.attempt_id+':'+event.event_id;
+        if(seen.has(key))continue;
+        const {inputTokens:input,cachedInputTokens:cached,outputTokens:output}=readObservedTurnUsage(event);
+        if (![input,cached,output].every(item=>Number.isSafeInteger(item)&&item>=0)||cached>input) continue;
+        seen.add(key);
+        totals.input+=input;totals.cached+=cached;totals.output+=output;totals.reportedTurns++;
+      }
+    }
+    return {observed:totals.reportedTurns?totals:null,sourceRows:Math.min(rows.length,20),truncated:rows.length>20||rows.some(row=>row.payload===null),cost:null};
+  }
+  async function overview(interval) {
+    const [tasks,github,workers,taskEvents,verifierEvents,integrationEvents,usage,currentIntegrations]=await Promise.all([
+      listTasks(),readGitHub(),
+      all('SELECT worker_id,seen_at,state FROM task_worker_liveness WHERE owner_id=? AND namespace=? AND seen_at>=? ORDER BY seen_at DESC LIMIT 81',now-86_400_000),
+      all("SELECT task_id,version,json_extract(event,'$.kind') AS kind,json_extract(event,'$.state') AS state,json_extract(event,'$.attempt_id') AS attempt_id,json_extract(event,'$.at') AS at FROM task_engine_events WHERE owner_id=? AND namespace=? AND json_extract(event,'$.at')>=? AND json_extract(event,'$.at')<? ORDER BY at DESC,task_id,version DESC LIMIT 601",interval.start,interval.end),
+      all("SELECT r.id,r.task_id,r.revision,r.state,e.kind,e.recorded_at FROM verifier_run_events e JOIN verifier_reviews r ON r.owner_id=e.owner_id AND r.namespace=e.namespace AND r.repository=e.repository AND r.id=e.review_id WHERE e.owner_id=? AND e.namespace=? AND e.repository=? AND e.kind IN ('finalized','execution_interrupted') AND e.recorded_at>=? AND e.recorded_at<? ORDER BY e.recorded_at DESC,r.id LIMIT 601",repository,Date.parse(interval.start),Date.parse(interval.end)),
+      all("SELECT r.id,r.task_id,r.pr_number,e.version,json_extract(e.event,'$.state') AS state,json_extract(e.event,'$.kind') AS kind,json_extract(e.event,'$.at') AS at,(SELECT json_extract(prior.event,'$.state') FROM integration_events prior WHERE prior.owner_id=e.owner_id AND prior.namespace=e.namespace AND prior.integration_id=e.integration_id AND prior.version=e.version-1) AS previous_state FROM integration_events e JOIN integration_runs r ON r.owner_id=e.owner_id AND r.namespace=e.namespace AND r.id=e.integration_id WHERE e.owner_id=? AND e.namespace=? AND json_extract(e.event,'$.at')>=? AND json_extract(e.event,'$.at')<? ORDER BY at DESC,r.id,e.version DESC LIMIT 601",interval.start,interval.end),
+      usageFor(interval),
+      all("SELECT id,task_id,pr_number,state,updated_at,record FROM integration_runs WHERE owner_id=? AND namespace=? AND state IN ('blocked','repairing') ORDER BY updated_at DESC,id LIMIT 601"),
+    ]);
+    const events=[];
+    const titles=new Map(tasks.map(task=>[task.id,task.title]));
+    function add(id,kind,subject,at,href,title) {
+      if (kind&&at) events.push({id,kind,subject,at,href,title});
+    }
+    for (const item of taskEvents.slice(0,eventLimit)) {
+      const kind=['lease_expired','attempt_time_limit_reached'].includes(item.kind)?'interrupted':
+        item.state==='completed'||item.state==='accepted'?'completed':item.state==='failed'?'failed':null;
+      add('task:'+item.task_id+':'+item.version,kind,item.task_id,item.at,taskHref(item.task_id),titles.get(item.task_id));
+    }
+    for (const item of verifierEvents.slice(0,eventLimit)) {
+      const kind=item.kind==='execution_interrupted'?'interrupted':item.state==='passed'?'verified':['repair-required','rejected'].includes(item.state)?'failed':null;
+      add('verify:'+item.id+':'+item.kind,kind,item.id,new Date(item.recorded_at).toISOString(),verifierRunHref(item.id,item.task_id),titles.get(item.task_id));
+    }
+    const arrived=new Set();
+    for (const item of visibleGitHub(github?.pulls)) {
+      if(!item.merged_at||!Number.isSafeInteger(item.number)) continue;
+      const key='pr:'+item.number;
+      add(key,'merged',key,safeTime(item.merged_at),activityHref('pulls',item.number),bounded(item.title??item.label));
+      arrived.add(key);
+    }
+    for (const item of integrationEvents.slice(0,eventLimit)) {
+      const key=item.pr_number?'pr:'+item.pr_number:item.id;
+      if (item.state==='merged'&&arrived.has(key)) continue;
+      const kind=item.state==='merged'?'merged':item.state==='repairing'?'repairing':
+        item.previous_state==='repairing'&&item.state==='merge_ready'?'recovered':null;
+      add('integration:'+item.id+':'+item.version,kind,key,item.at,mergeHref(item.task_id),titles.get(item.task_id));
+    }
+    const current=tasks.filter(task=>['running','pausing','cancelling','verifying','blocked','failed','completed'].includes(task.state)||
+      task.blockers.length>0).map(task=>({id:task.id,title:task.title,state:task.state,blockers:task.blockers,href:task.href}));
+    const liveDelivery=currentIntegrations.slice(0,eventLimit).map(row=>{
+      const run=safeJson(row.record), reason=run.evidence?.reason;
+      const review=run.source_repairs?.at(-1)?.status==='awaiting_review';
+      const kind=['identity','repository_or_credential'].includes(reason)?'security':
+        reason==='permission'?'authorization':reason==='policy'?'policy':review?'owner':row.state;
+      return {id:'current-delivery:'+row.id,subject:row.id,kind,href:mergeHref(row.task_id),at:row.updated_at,
+        title:titles.get(row.task_id)??(row.pr_number?'Pull request #'+row.pr_number:'Delivery record')};
+    });
+    const attention=groupAttention([
+      ...events.filter(item=>currentKinds.has(item.kind)),
+      ...liveDelivery,
+      ...current.filter(item=>item.state==='verifying'||item.state==='blocked'||item.blockers.length).map(item=>({
+        id:'current:'+item.id,subject:item.id,title:item.title,href:item.href,at:timestamp,
+        kind:item.blockers.length||item.state==='blocked'?'blocked':'owner',
+      })),
+    ]);
+    return {interval,usage,...summarizeEvents(events,interval),attention:attention.filter(item=>item.mandatory).concat(
+      attention.filter(item=>!item.mandatory).slice(0,16)),asOf:timestamp,
+      active:current.filter(item=>['running','pausing','cancelling'].includes(item.state)).length,
+      blocked:current.filter(item=>item.state==='blocked'||item.blockers.length).length,
+      workers:workers.slice(0,readLimit).map(worker=>({id:worker.worker_id,state:worker.state,
+        heartbeat:new Date(worker.seen_at).toISOString(),fresh:now-worker.seen_at<=60_000})),
+      coverage:{application:applicationId, repository,taskRegistry:tasks.length,
+        github:github?.pulls?.status??'unavailable',githubAt:github?.pulls?.observed_at??null,
+        truncated:[taskEvents,verifierEvents,integrationEvents,currentIntegrations].some(items=>items.length>eventLimit),
+        notes:['GitHub coverage is the recent repository snapshot. ECC merge events refer to recorded merge evidence.',
+          'Verifier rows reflect their last recorded outcome. Late evidence appears the next time this interval is read.',
+          'Usage covers reported token observations from recent synchronized traces. Cost is unavailable in this projection.']},
+    };
+  }
+  async function repositoryOverview() {
+    const github=await readGitHub();
+    if(!github) return null;
+    const runs=wideList(visibleGitHub(github.ci)).map(item=>({
+      id:item.id,name:bounded(item.workflow??item.label),state:item.state,revision:item.revision,attempt:item.attempt,
+      elapsedMs:item.created_at&&item.updated_at&&item.status==='completed'?Math.max(0,Date.parse(item.updated_at)-Date.parse(item.created_at)):null,
+      href:activityHref('runs',item.id),
+    }));
+    const longestRuns=runs.filter(run=>run.elapsedMs!=null).sort((a,b)=>b.elapsedMs-a.elapsedMs).slice(0,4);
+    return {main:github.main?.revision??null,observedAt:github.checked_at,longestRuns,
+      pullRequests:wideList(visibleGitHub(github.pulls)).map(item=>({id:item.number,title:bounded(item.title??item.label),state:item.state,href:activityHref('pulls',item.number)})),
+      runs,coverage:'Recent cached GitHub activity. Run elapsed time includes queue and execution.'};
+  }
+  const lookup={
+    overview:()=>overview({start:new Date(Date.parse(timestamp)-86_400_000).toISOString(),end:timestamp,timezone:'UTC'}),
+    briefing:subject=>overview(briefingWindow(subject)),
+    projects:async()=>{
+      const data=await listProjects();
+      return {projects:wideList(data.projects).map(item=>({id:item.id,name:item.name,state:item.status,version:item.version,
+        parent:item.parent_project_id,progress:item.progress,aggregateProgress:item.aggregate_progress,href:projectHref(item.id)})),
+        roots:data.projects.filter(item=>!item.parent_project_id).length,unassigned:data.unassigned_tasks,
+        coverage:'Current application only. Subproject totals are shown with their parent, and do not represent additional work.'};
+    },
+    project:({id})=>projectSummary(id),
+    task:async({id})=>(await listTasks()).find(item=>item.id===id)??null,
+    'task-search':async({question,taskId,projectId})=>{
+      const tasks=await listTasks();
+      const target=tasks.find(task=>task.id===taskId);
+      const terms=[question,target?.title,target?.objective].filter(Boolean).join(' ').toLowerCase();
+      const common=new Set(['what','which','task','tasks','show','work','with','this','that','when','related','should','currently','happened']);
+      const words=[...new Set(terms.match(/[a-z0-9_-]{4,}/g)??[])].filter(word=>!common.has(word)).slice(0,24);
+      return wideList(tasks.filter(task=>task.id!==target?.id).map(task=>{
+        const search=[task.title,task.objective,task.state,task.id].join(' ').toLowerCase();
+        const project=(target?.projectId??projectId)===task.projectId&&Boolean(task.projectId);
+        const category=Boolean(target?.category&&target.category===task.category);
+        const matched=words.filter(word=>search.includes(word)).slice(0,8);
+        const score=matched.length+Number(project)*2+Number(category);
+        return {task:{...task,relatedEvidence:{sharedProject:project,sharedCategory:category,matchedTerms:matched}},score};
+      }).filter(entry=>entry.score).sort((a,b)=>b.score-a.score).map(entry=>entry.task),8);
+    },
+    'verification-patterns':async()=>{
+      const rows=await all("SELECT id,task_id,revision,json_extract(report,'$.criteria') AS criteria FROM verifier_reviews WHERE owner_id=? AND namespace=? AND repository=? AND state IN ('repair-required','rejected') ORDER BY updated_at DESC LIMIT 40",repository);
+      const groups=new Map();
+      for (const row of rows) for (const item of (safeJson(row.criteria)??[]).filter(criterion=>criterion.status==='failed')) {
+        const criterion=bounded(item.id,80);
+        if(!criterion) continue;
+        const group=groups.get(criterion)??{criterion,reviews:[],tasks:new Set()};
+        if(!group.reviews.some(review=>review.id===row.id))group.reviews.push({id:row.id,task_id:row.task_id,revision:row.revision});
+        group.tasks.add(row.task_id);
+        groups.set(criterion,group);
+      }
+      return [...groups.values()].filter(group=>group.reviews.length>1).sort((a,b)=>b.reviews.length-a.reviews.length)
+        .slice(0,4).map(group=>({criterion:group.criterion,reviews:group.reviews.slice(0,3),outcomes:group.reviews.length,
+          distinctTasks:group.tasks.size,coverage:'Shared failed criterion among up to 40 recent exact reviews.'}));
+    },
+    verification:async({id})=>(await verification(id)).map(row=>({...row,href:verifierRunHref(row.id,row.task_id)})),
+    delivery:({id})=>delivery(id),
+    repository:()=>repositoryOverview(),
+    run:async({id})=>(await changes?.read('run',{id}))??(await repositoryOverview())?.runs.find(run=>String(run.id)===id)??null,
+    pull:subject=>changes?.read('pull',subject)??null,
+    commit:subject=>changes?.read('commit',subject)??null,
+    range:subject=>changes?.read('range',subject)??null,
+    memory:async({question,taskId,projectId})=>{
+      if (!memorySearch) return null;
+      const target=taskId?(await listTasks()).find(task=>task.id===taskId):null;
+      const query=[question,target?.title,target?.attempts[0]?.failureKind].filter(Boolean).join(' ').slice(0,240);
+      const args={db,scope:{...scope,application_id:applicationId},query,match:{project_id:target?.projectId??projectId},limit:6,now};
+      const result=await memorySearch(args);
+      const historical=!result.lessons.length&&await memorySearch({...args,browse:true,status:'corroborated'});
+      return (historical?historical.lessons:result.lessons).map(item=>({id:item.id,version:item.version,signature:bounded(item.signature),
+        symptoms:(item.symptoms??[]).slice(0,3).map(symptom=>bounded(symptom,150)),resolution:bounded(item.resolution,240),
+        applicability:historical?'Historical evidence. Confirm applicability against the current environment.':item.applicability_note,
+        confidence:item.confidence,href:'#memory/'+encodeURIComponent(item.id)}));
+    },
+  };
+  return {read:(kind,subject={})=>Object.hasOwn(lookup,kind)?lookup[kind](subject):null};
+}

@@ -3,6 +3,8 @@ import { resolvePriceCard } from './intelligence/pricing.mjs';
 import { createOpenAIProvider } from './intelligence/provider.mjs';
 import { intelligenceRoute } from './intelligence/routes.mjs';
 import { createIntelligenceService } from './intelligence/service.mjs';
+import { registerCommandIntelligence } from './command-intelligence.mjs';
+import { searchEngineeringLessons } from './engineering-memory.mjs';
 import { createIntelligenceStore } from './intelligence/store.mjs';
 import { registerExecutionCapabilities } from './intelligence/execution.mjs';
 import { createExecutionRuntime } from './execution-runtime.mjs';
@@ -64,6 +66,7 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
   if (!Array.isArray(applications) || !applications.length || !applicationId.test(portfolio.id)) throw Error('Invalid portfolio');
   const registry = createCapabilityRegistry();
   registerTaskIntelligence(registry);
+  registerCommandIntelligence(registry,{readOptions:()=>({memorySearch:searchEngineeringLessons})});
   registerVerifierIntelligence(registry);
   registerExecutionCapabilities(registry);
   for (const register of intelligenceRegistrars) register(registry);
