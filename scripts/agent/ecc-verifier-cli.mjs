@@ -4,7 +4,7 @@ import {join,isAbsolute,relative,sep,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {openCommandCoreStageConnector} from './command-core-stage-connector.mjs';
 import {atomicWriteFile} from './ecc-cloud-worker-fs.mjs';
-import {runVerifierCycle,retryVerifierPoll,verifierFailureClass} from './ecc-verifier-worker.mjs';
+import {runVerifierCycle,retryVerifierPoll,verifierDiscoveryAdmission,verifierFailureClass} from './ecc-verifier-worker.mjs';
 import {prepareVerifierCustody,verifierCustodyBudget} from './ecc-verifier-custody.mjs';
 import {isolatedVerifierScratch} from './ecc-verifier-scratch.mjs';
 
@@ -55,8 +55,15 @@ export async function runOnce(env=process.env) {
       throw Error('Verifier worker identity is invalid');
     }
     const connector=openCommandCoreStageConnector({endpoint:url,application:app,workerKey:key,siteServiceToken:token});
-    try {await retryVerifierPoll('discover',()=>connector.ready());}
-    catch(error){throw Object.assign(error,{verifierStage:'discovery'});}
+    const discoveryPath=join(directory,app+'-discovery-recovery.json');
+    let admission;
+    try {
+      admission=await verifierDiscoveryAdmission(()=>retryVerifierPoll('discover',()=>connector.ready()),{
+        load:async()=>{try{return JSON.parse(await readFile(discoveryPath,'utf8'));}catch(e){if(e.code==='ENOENT')return 0;throw e;}},
+        save:value=>atomicWriteFile(discoveryPath,JSON.stringify(value)+'\n'),
+      });
+    } catch(error){throw Object.assign(error,{verifierStage:'discovery'});}
+    if(!admission.ready) return {status:'discovery_deferred',...admission};
     const result=await runVerifierCycle({
       workerId,
       store:{

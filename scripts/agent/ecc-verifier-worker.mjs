@@ -8,14 +8,22 @@ const transientVerifierStatuses=new Set([408,425,429,500,502,503,504]);
 const verifierTransportCodes=new Map([
   ['ECONNRESET','transport_reset'],['ECONNREFUSED','transport_unavailable'],['ETIMEDOUT','transport_timeout'],
   ['EAI_AGAIN','transport_dns_retry'],['UND_ERR_CONNECT_TIMEOUT','transport_timeout'],
-  ['UND_ERR_HEADERS_TIMEOUT','transport_timeout'],['UND_ERR_SOCKET','transport_reset'],
+  ['UND_ERR_HEADERS_TIMEOUT','transport_timeout'],['UND_ERR_BODY_TIMEOUT','transport_timeout'],
+  ['UND_ERR_SOCKET','transport_reset'],['ENETUNREACH','transport_unavailable'],
+  ['EHOSTUNREACH','transport_unavailable'],['ENETDOWN','transport_unavailable'],
 ]);
 export function verifierFailureClass(error) {
   if(Number.isInteger(error?.status)&&error.status>=400&&error.status<=599)return 'http_'+error.status;
   if(error?.name==='TimeoutError')return 'transport_timeout';
   if(error?.code==='ecc_invalid_rpc_envelope')return 'gateway_envelope';
   if(error?.code==='ecc_rpc_denied')return 'rpc_denied';
-  return verifierTransportCodes.get(error?.cause?.code??error?.code)??'unclassified';
+  if(error?.code==='ecc_protocol_unsupported')return 'protocol_unsupported';
+  const leaves=error?.cause?.errors;
+  if(Array.isArray(leaves)&&leaves.length>0&&leaves.length<=8&&
+      leaves.every(leaf=>verifierTransportCodes.has(leaf?.code))) return 'transport_unavailable';
+  const code=error?.cause?.code??error?.code;
+  if(typeof code==='string'&&/^(CERT_|ERR_TLS_|ERR_SSL_|DEPTH_ZERO_|SELF_SIGNED_|UNABLE_TO_VERIFY_|UNABLE_TO_GET_)/.test(code)) return 'tls_rejected';
+  return verifierTransportCodes.get(code)??'unclassified';
 }
 
 // Discovery has no side effect, and each claim retry uses the caller's
@@ -29,6 +37,33 @@ export async function retryVerifierPoll(operation,run,{pause=delay}={}) {
       await pause(backoff[attempt]);
     }
   }
+}
+
+// Only a read-only handshake may consume this persisted outage budget. A missed
+// cycle never polls for a claim or writes a review. Authorization, negotiated
+// incompatibility, and TLS failures still stop immediately. This counter is
+// separate from the review store and stays durable across supervised cycles.
+const maxDiscoveryFailures=3;
+export async function verifierDiscoveryAdmission(discover,store) {
+  const previous=await store.load();
+  if(!Number.isSafeInteger(previous)||previous<0||previous>maxDiscoveryFailures)
+    throw Error('Verifier discovery recovery state invalid');
+  if(previous===maxDiscoveryFailures)
+    throw Error('Verifier discovery recovery budget exhausted');
+  try {
+    await discover();
+  } catch(error) {
+    const reason=verifierFailureClass(error);
+    const tolerated=reason==='unclassified'||reason==='gateway_envelope'||reason.startsWith('transport_')||
+      transientVerifierStatuses.has(error?.status);
+    if(!tolerated)throw error;
+    const consecutive_failures=previous+1;
+    await store.save(consecutive_failures);
+    if(consecutive_failures===maxDiscoveryFailures)throw error;
+    return {ready:false,reason,consecutive_failures};
+  }
+  if(previous>0)await store.save(0);
+  return {ready:true};
 }
 
 const sha = /^[a-f0-9]{40}$/;

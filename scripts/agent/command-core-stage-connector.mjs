@@ -32,7 +32,14 @@ export function openCommandCoreStageConnector({ endpoint, application, workerKey
     close() {},
     async ready(signal) {
       const discovery = await rpc('server/discover', {}, signal);
-      if (!discovery.supportedVersions?.includes('2026-07-28')) throw Error('Staged worker protocol is unavailable');
+      const versions=discovery.supportedVersions;
+      if(!Array.isArray(versions)||versions.length===0||versions.length>32||
+         versions.some(v=>typeof v!=='string'||!/^\d{4}-\d{2}-\d{2}$/.test(v))) {
+        throw Object.assign(Error('Invalid staged worker version advertisement'),{code:'ecc_invalid_rpc_envelope'});
+      }
+      if(!versions.includes('2026-07-28')) {
+        throw Object.assign(Error('Staged worker protocol is unavailable'),{code:'ecc_protocol_unsupported'});
+      }
     },
     async call(args, tool, { signal } = {}) {
       const { worker_key: _workerKey, ...parameters } = args;
