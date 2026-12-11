@@ -187,8 +187,10 @@ test('shared service rejects missing and foreign refs and marks amended Project 
     calls++;
     assert.match(instruction,/untrusted data/);
     assert.equal(JSON.stringify(input).includes('sk-proj-123456789abcdefghijk'),false);
-    return {output:{data:{observations:['A synthetic Project is active.'],interpretation:[],suggestedActions:[],
-      missingEvidence:[],uncertainty:'Synthetic evidence.'},refs:mode==='valid'?[sources[0]]:mode==='forged'?['other-app']:[]}};
+    const data=input.question?{title:'Active Project',answer:'A synthetic Project is active.',keyPoints:[],
+      metricIds:mode==='forgedMetric'?['s1.active']:[],nextStep:'',limitation:'Synthetic evidence.'}:
+      {observations:['A synthetic Project is active.'],interpretation:[],suggestedActions:[],missingEvidence:[],uncertainty:'Synthetic evidence.'};
+    return {output:{data,refs:mode==='forged'?['other-app']:mode==='missing'?[]:[sources[0]]}};
   });
   const stage=await startStage(part,{intelligenceProvider:provider});
   t.after(()=>stage.close());
@@ -207,11 +209,13 @@ test('shared service rejects missing and foreign refs and marks amended Project 
   assert.equal((await ask('Summarize this project and preserve source')).body.state,'INVALID_OUTPUT');
   mode='missing';
   assert.equal((await ask('Show this project state')).body.state,'INVALID_OUTPUT');
+  mode='forgedMetric';
+  assert.equal((await ask('Show the metric for this project')).body.state,'INVALID_OUTPUT');
   mode='valid';
   const good=(await stage.run(path,{op:'analyze',capability:'INT-05',subject:{id:projectId}})).body;
   assert.equal(good.state,'READY');
   assert.equal((await stage.run('/api/projects',{op:'update',id:projectId,expected_version:1,fields:{name:'Synthetic amended Project'}})).status,200);
   const stale=(await stage.run(path,{op:'get_result',capability:'INT-05',subject:{id:projectId},resultId:good.id})).body;
   assert.equal(stale.state,'STALE');
-  assert.equal(calls,4);
+  assert.equal(calls,5);
 });

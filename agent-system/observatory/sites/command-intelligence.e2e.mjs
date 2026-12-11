@@ -24,11 +24,18 @@ test('Command Center navigation and owner Memory controls work through a real de
   const browser=await chromium.launch({headless:true,executablePath:process.env.OBSERVATORY_BROWSER_EXECUTABLE});
   t.after(()=>browser.close());
   let generated=0;
-  const provider=createMockProvider(({sources,input})=>{
+  const provider=createMockProvider(async ({sources,input})=>{
     generated++;
     assert.equal(input.evidence[0].type,'project');
-    return {output:{data:{observations:['Synthetic delivery is in the current application.'],interpretation:[],
-      suggestedActions:['Open the scoped Project record.'],missingEvidence:[],uncertainty:'Coverage applies to this application.'},refs:[sources[0]]}};
+    await new Promise(resolve=>setTimeout(resolve,400));
+    const followUp=input.question==='Which one should I open first?';
+    if(followUp) {
+      assert.equal(input.history.at(-1).question,'Show projects');
+      assert.match(input.history.at(-1).reply,/Synthetic delivery/);
+    }
+    return {output:{data:{title:followUp?'Start with Synthetic delivery':'Project found',
+      answer:followUp?'Open Synthetic delivery first to see its tracked dependencies.':'Synthetic delivery is in the current application.',
+      keyPoints:[],metricIds:[],nextStep:'Open the scoped Project record.',limitation:''},refs:[sources[0]]}};
   });
   const older='a'.repeat(40),tip='b'.repeat(40);
   const commit={sha:tip,commit:{message:'fix: restore receipt readback',committer:{date:new Date().toISOString()}},
@@ -123,11 +130,13 @@ test('Command Center navigation and owner Memory controls work through a real de
   assert.equal(await strip.getByRole('button',{name:'Ask ECC',exact:true}).count(),0);
   assert.equal(await askTrigger.locator('canvas').count(),0);
   await page.emulateMedia({reducedMotion:'no-preference'});
-  await askTrigger.hover();
-  await askTrigger.locator('canvas').waitFor();
-  await capture('ask-ecc-cursor-wave');
-  await askTrigger.locator('canvas').waitFor({state:'detached'});
+  const canRenderAura=await page.evaluate(()=>Boolean(document.createElement('canvas').getContext('webgl2')));
+  if(canRenderAura) {
+    await askTrigger.locator('canvas').waitFor();
+    await capture('ask-ecc-aura');
+  }
   await page.emulateMedia({reducedMotion:'reduce'});
+  await askTrigger.locator('canvas').waitFor({state:'detached'});
   await capture('overview-desktop');
   assert.equal(inference,0);
   await strip.getByRole('button',{name:'Overnight recap',exact:true}).click();
@@ -137,8 +146,21 @@ test('Command Center navigation and owner Memory controls work through a real de
   assert.equal(inference,0);
 
   const dialog=page.getByRole('dialog',{name:'Ask ECC'});
+  await page.emulateMedia({reducedMotion:'no-preference'});
   await askTrigger.click();
   await dialog.waitFor();
+  await dialog.locator('.ecc-chat-aperture .preloader-circle').waitFor({state:'attached'});
+
+  await dialog.locator('.ecc-chat-aperture .preloader-circle').waitFor({state:'detached'});
+  if(canRenderAura) {
+    await dialog.locator('.ecc-chat-cloud canvas').waitFor();
+    await dialog.locator('.ecc-chat-synaptic canvas').waitFor();
+    assert.equal(await askTrigger.locator('canvas').count(),0);
+    await capture('ask-ecc-cloud');
+  }
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await dialog.locator('.ecc-chat-cloud canvas').waitFor({state:'detached'});
+  await dialog.locator('.ecc-chat-synaptic canvas').waitFor({state:'detached'});
   assert.equal(await dialog.evaluate(node=>{
     const rect=node.getBoundingClientRect();
     return window.innerWidth-rect.right<36&&window.innerHeight-rect.bottom<110;
@@ -177,15 +199,26 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.keyboard.press('Alt+k');
   await page.getByLabel('Engineering question').fill('Show projects');
   await dialog.getByRole('button',{name:'Ask',exact:true}).click();
-  await dialog.getByText('Synthetic delivery is in the current application.',{exact:true}).waitFor();
-  await dialog.getByText('Sources (1)',{exact:true}).click();
-  assert.ok(await dialog.getByRole('link',{name:/project/}).isVisible());
-  assert.equal(generated,1);
+
+
+  await dialog.getByRole('status',{name:'Thinking',exact:true}).waitFor();
+  await capture('ask-ecc-thinking');
+  const firstReply=dialog.getByRole('article',{name:'Synthetic answer',exact:true}).first();
+  await firstReply.getByRole('heading',{name:'Project found',exact:true}).waitFor();
+  await firstReply.getByText('Sources (1)',{exact:true}).click();
+  assert.ok(await firstReply.getByRole('link',{name:'Synthetic delivery',exact:true}).isVisible());
+  await page.getByLabel('Engineering question').fill('Which one should I open first?');
+  await page.getByLabel('Engineering question').press('Enter');
+  await dialog.getByRole('heading',{name:'Start with Synthetic delivery',exact:true}).waitFor();
+  assert.equal(await dialog.getByRole('article',{name:'Synthetic answer',exact:true}).count(),2);
+
+  assert.equal(generated,2);
+  await capture('ask-ecc-thread');
   await page.keyboard.press('Escape');
 
   await page.setViewportSize({width:390,height:844});
-  await askTrigger.tap().catch(async ()=>askTrigger.click());
-  await dialog.waitFor();
+  await askTrigger.click();
+  await dialog.getByRole('heading',{name:'Start with Synthetic delivery',exact:true}).waitFor();
   assert.equal(await dialog.evaluate(node=>{
     const rect=node.getBoundingClientRect();
     return rect.left>=0&&rect.right<=window.innerWidth&&rect.top>=0&&rect.bottom<=window.innerHeight;

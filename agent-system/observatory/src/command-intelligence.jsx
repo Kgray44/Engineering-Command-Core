@@ -1,9 +1,10 @@
 import React, {useEffect,useId,useRef,useState} from 'react';
-import {ArrowUpRight,BellDot,BookOpen,X} from 'lucide-react';
+import {ArrowUpRight,AudioLines,BellDot,BookOpen,ChevronRight} from 'lucide-react';
 import {activityHref} from './github-activity.mjs';
 import {taskHref} from './task-workspace.mjs';
 import {verifierRunHref} from './verifier-routes.mjs';
 import {AskLauncher} from './ask-launcher.jsx';
+import {AskChatPanel} from './ask-chat.jsx';
 import './command-intelligence.css';
 
 const commandPath='/api/command-intelligence/v1';
@@ -12,6 +13,9 @@ const textStates={
   NOT_CONFIGURED:'Connect OpenAI in Intelligence settings to generate an interpretation.',
   DISABLED:'This capability is disabled in Intelligence settings.',
   UNAVAILABLE:'Intelligence is temporarily unavailable.',
+  INVALID_OUTPUT:'The answer couldn’t be verified against the current records.',
+  TIMEOUT:'OpenAI took too long to respond.',
+  DATA_RESTRICTED:'The current Intelligence settings don’t allow this context to be sent.',
   SOURCE_UNAVAILABLE:'Current evidence is unavailable for this request.',
   STALE:'The source changed. Review the latest record and try again.',
   BUDGET_EXHAUSTED:'The configured Intelligence budget has been reached.',
@@ -68,12 +72,13 @@ function sourceDescription(record) {
 }
 function SourceList({result,projection,onNavigate,max=12}) {
   const byId=new Map((projection?.input?.evidence??[]).map(evidence=>[evidence.id,evidence.record]));
+  const titles=new Map((result?.presentation?.sources??[]).map(source=>[source.id,source.title]));
   if(!result?.sources?.length) return null;
   return <details className="ecc-command-sources" open={!result.value||undefined}><summary>Sources ({result.sources.length})</summary>
     <ul>{result.sources.slice(0,max).map(source=>{
       const record=byId.get(source.id)??{};
       const {subject,detail}=sourceDescription(record);
-      const label=subject??(source.type==='overview'?'Engineering briefing':source.type+' '+(source.type==='commit'?short(source.canonicalId):source.canonicalId));
+      const label=subject??titles.get(source.id)??(source.type==='overview'?'Engineering briefing':source.type+' '+(source.type==='commit'?short(source.canonicalId):source.canonicalId));
       const href=sourceLink(source,record);
       return <li key={source.id+source.canonicalId}>{href?<a href={href} onClick={onNavigate}>{label}</a>:<strong>{label}</strong>}
         {detail&&<small>{detail}</small>}</li>;
@@ -141,24 +146,27 @@ function exposeIntelligenceAction(id,activate=false) {
 
 export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
   const [question,setQuestion]=useState('');
-  const [answer,setAnswer]=useState(null);
+  const [turns,setTurns]=useState([]);
   const [busy,setBusy]=useState(false);
+  const [shortcutStatus,setShortcutStatus]=useState('');
+  const [expanded,setExpanded]=useState(false);
   const dialog=useRef(null);
   const input=useRef(null);
   const trigger=useRef(null);
   const opener=useRef(null);
   const pending=useRef(null);
-  const [shortcutStatus,setShortcutStatus]=useState('');
-  const [expanded,setExpanded]=useState(false);
+  const threadScope=useRef(null);
   const id=useId();
-  function open(preset,origin) {
+
+  function preset(text) {
+    setQuestion(text);
+    input.current?.focus();
+  }
+  function open(text,origin) {
     if (dialog.current?.open) return;
     opener.current=origin??trigger.current;
     setShortcutStatus('');
-    if (preset) {
-      setQuestion(preset);
-      setAnswer(null);
-    }
+    if(text) setQuestion(text);
     dialog.current?.showModal();
     setExpanded(true);
     input.current?.focus();
@@ -175,9 +183,8 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
   }
   function close(){
     setExpanded(false);
-    pending.current?.abort();
-    setBusy(false);
-    opener.current?.focus();
+    const target=opener.current?.isConnected?opener.current:trigger.current;
+    target?.focus();
   }
   useEffect(()=>{
     function key(event) {
@@ -190,62 +197,79 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
     window.addEventListener('keydown',key);
     return ()=>{window.removeEventListener('keydown',key);pending.current?.abort();};
   },[]);
-  async function submit(event) {
-    event.preventDefault();
-    if(demo||!question.trim()||busy) return;
-    const subject={question:question.trim(),...(currentTaskId&&taskId.test(currentTaskId)?{taskId:currentTaskId}:{}),...(projectId&&uuid.test(projectId)?{projectId}:{})};
+
+  function newChat() {
+    pending.current?.abort();
+    pending.current=null;
+    threadScope.current=null;
+    setTurns([]);
+    setQuestion('');
+    setBusy(false);
+    input.current?.focus();
+  }
+  async function send(text,retryId) {
+    if(demo||!text||pending.current) return;
+    if(!threadScope.current) threadScope.current={
+      ...(currentTaskId&&taskId.test(currentTaskId)?{taskId:currentTaskId}:{}),
+      ...(projectId&&uuid.test(projectId)?{projectId}:{}),
+    };
+    const prior=retryId?turns.slice(0,turns.findIndex(turn=>turn.id===retryId)):turns;
+    const history=prior.filter(turn=>turn.analysis?.state==='READY'||turn.projection?.state==='READY').slice(-3).map(turn=>({
+      question:[...turn.question].slice(0,420).join(''),
+      reply:[...(turn.analysis?.value?.answer??'')].slice(0,380).join(''),
+    }));
+    const subject={question:text,history,...threadScope.current};
+    const turnId=retryId??crypto.randomUUID();
     const controller=new AbortController();
     pending.current=controller;
+    function updateTurn(values) {
+      setTurns(current=>current.map(turn=>turn.id===turnId?{...turn,...values}:turn));
+    }
+    if(retryId) updateTurn({analysis:null,projection:null});
+    else {
+      setTurns(current=>[...current,{id:turnId,question:text}].slice(-40));
+      setQuestion('');
+    }
     setBusy(true);
-    setAnswer(null);
+    input.current?.focus();
     try {
       const analysis=await analyze('INT-08',subject,headers,controller.signal).catch(()=>({state:'UNAVAILABLE'}));
       const projection=analysis.state==='READY'||controller.signal.aborted?null:
         await request(commandPath,headers,{body:subject,signal:controller.signal}).catch(()=>null);
-      if (!controller.signal.aborted) setAnswer({projection,analysis});
+      if(!controller.signal.aborted) updateTurn({analysis,projection,status:textStates[analysis.state]??'An answer couldn’t be generated. Try again.'});
+      else updateTurn({analysis:{state:'CANCELLED'},projection:null,status:'Response stopped.'});
     } finally {
-      if(!controller.signal.aborted)setBusy(false);
+      if(pending.current===controller) {
+        pending.current=null;
+        setBusy(false);
+      }
     }
   }
+  function renderSources(analysis,projection) {
+    return <SourceList result={projection??analysis} projection={projection} onNavigate={()=>dialog.current.close()}/>;
+  }
+  async function helpful(resultId) {
+    const reply=await fetch(intelligencePath,{method:'POST',headers:{...headers,'content-type':'application/json'},
+      body:JSON.stringify({op:'feedback',resultId,value:'helpful'})}).catch(()=>null);
+    return reply?.ok===true;
+  }
+
   return <>
     <AskLauncher buttonRef={trigger} dialogId={id+'-dialog'} expanded={expanded} onOpen={()=>open()}/>
     {(actions.length>0||shortcutStatus)&&<section className="ecc-intelligence-strip" aria-label="ECC Intelligence">
-      <span className="ecc-intelligence-label">ECC Intelligence</span>
+      <span className="ecc-intelligence-label"><AudioLines size={15} aria-hidden="true"/> ECC Intelligence</span>
       {actions.length>0&&<div className="ecc-intelligence-actions">
         {actions.map(action=>action.href
-          ? <a key={action.label} className="quiet-button" href={action.href}>{action.label}</a>
-          : <button key={action.label} className="quiet-button" type="button" onClick={event=>reveal(action,event.currentTarget)}>{action.label}</button>)}
+          ? <a key={action.label} href={action.href}>{action.label}<ArrowUpRight size={12} aria-hidden="true"/></a>
+          : <button key={action.label} type="button" onClick={event=>reveal(action,event.currentTarget)}>{action.label}<ChevronRight size={13} aria-hidden="true"/></button>)}
       </div>}
       {shortcutStatus&&<p role="status" className="ecc-intelligence-status">{shortcutStatus}</p>}
     </section>}
-    <dialog className="ecc-ask-dialog" id={id+'-dialog'} ref={dialog} aria-labelledby={id} onClose={close}
-      onClick={event=>{
-        if(event.target!==event.currentTarget)return;
-        const {left,right,top,bottom}=event.currentTarget.getBoundingClientRect();
-        if(event.clientX<left||event.clientX>right||event.clientY<top||event.clientY>bottom)event.currentTarget.close();
-      }}>
-      <header><div><h2 id={id}>Ask ECC</h2><p>Search engineering records for this application.</p></div>
-        <button type="button" className="icon-button" aria-label="Close Ask ECC" onClick={()=>dialog.current.close()}><X size={18}/></button></header>
-      {demo?<p className="notice">Switch to Live mode to search engineering records.</p>:<form onSubmit={submit}>
-        <label htmlFor={id+'-query'}>Engineering question</label>
-        <div className="ecc-command-row"><input id={id+'-query'} ref={input} value={question} maxLength={800}
-          onChange={event=>setQuestion(event.target.value)} autoComplete="off" placeholder="What is blocking delivery?"/>
-          <button className="primary-button" type="submit" disabled={busy||!question.trim()}>{busy?'Searching…':'Ask'}</button></div>
-        {!answer&&!busy&&<div className="ecc-command-row ecc-command-wrap">{recentQuestions.map(text=><button type="button" key={text}
-          className="quiet-button" onClick={()=>{setQuestion(text);input.current.focus();}}>{text}</button>)}</div>}
-        {busy&&<p role="status">Looking up engineering evidence…</p>}
-        {answer&&<div aria-live="polite">
-          {answer.analysis.state!=='READY'&&<>
-            <h3>Observed records</h3>
-            {answer.projection?.state==='READY'?<><p className="low">{answer.projection.coverage}</p>
-              <SourceList result={answer.projection} projection={answer.projection} onNavigate={()=>dialog.current.close()}/></>
-              :<p>No matching records were available for this question.</p>}
-          </>}
-          <AnalysisResult result={answer.analysis} projection={answer.projection} headers={headers} onNavigate={()=>dialog.current.close()}/>
-          <button type="button" className="quiet-button" onClick={()=>{setQuestion('');setAnswer(null);input.current.focus();}}>Clear question</button>
-        </div>}
-      </form>}
-    </dialog>
+    <AskChatPanel id={id} dialog={dialog} input={input} expanded={expanded} onClose={close}
+      close={()=>dialog.current.close()} demo={demo} question={question} onChange={setQuestion}
+      onSubmit={()=>send(question.trim())} onPreset={preset} onNew={newChat} onStop={()=>pending.current?.abort()}
+      onRetry={turn=>send(turn.question,turn.id)} onHelpful={helpful} renderSources={renderSources}
+      starters={recentQuestions} turns={turns} busy={busy}/>
   </>;
 }
 
