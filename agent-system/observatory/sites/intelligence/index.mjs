@@ -34,26 +34,32 @@ function freezeSchema(schema) {
 
 export function createCapabilityRegistry() {
   const capabilities = new Map();
+  function compile(definition) {
+    const { id, label, group, tier, prompt, promptVersion, schemaVersion, subjectSchema, outputSchema, prepare } = definition;
+    if (!/^INT-\d{2}$/.test(id) || !label || !/^[a-z][a-z-]+$/.test(group) || !MODEL_TIERS.includes(tier) ||
+        typeof prompt !== 'string' || !prompt.trim() || ![promptVersion, schemaVersion].every(n => Number.isSafeInteger(n) && n > 0) ||
+        typeof prepare !== 'function' || outputSchema?.type !== 'object' || subjectSchema?.type !== 'object') {
+      throw new TypeError('Invalid intelligence capability');
+    }
+    const envelope = freezeSchema({
+      type: 'object', additionalProperties: false, required: ['data', 'refs'], properties: {
+        data: structuredClone(outputSchema),
+        refs: { type: 'array', maxItems: 40, items: { type: 'string', minLength: 1, maxLength: 250 } },
+      },
+    });
+    return Object.freeze({
+      ...definition, outputSchema: envelope, validateOutput: compileSchema(envelope, true),
+      validateSubject: compileSchema(structuredClone(subjectSchema)),
+    });
+  }
   return Object.freeze({
     register(definition) {
-      const { id, label, group, tier, prompt, promptVersion, schemaVersion, subjectSchema, outputSchema, prepare } = definition;
-      if (!/^INT-\d{2}$/.test(id) || !label || !/^[a-z][a-z-]+$/.test(group) || !MODEL_TIERS.includes(tier) ||
-          typeof prompt !== 'string' || !prompt.trim() || ![promptVersion, schemaVersion].every(n => Number.isSafeInteger(n) && n > 0) ||
-          typeof prepare !== 'function' || outputSchema?.type !== 'object' || subjectSchema?.type !== 'object') {
-        throw new TypeError('Invalid intelligence capability');
-      }
-      if (capabilities.has(id)) throw new Error('Duplicate intelligence capability: ' + id);
-      const envelope = freezeSchema({
-        type: 'object', additionalProperties: false, required: ['data', 'refs'], properties: {
-          data: structuredClone(outputSchema),
-          refs: { type: 'array', maxItems: 40, items: { type: 'string', minLength: 1, maxLength: 250 } },
-        },
-      });
-      const registered = Object.freeze({
-        ...definition, outputSchema: envelope, validateOutput: compileSchema(envelope, true),
-        validateSubject: compileSchema(structuredClone(subjectSchema)),
-      });
-      capabilities.set(id, registered);
+      if (capabilities.has(definition.id)) throw new Error('Duplicate intelligence capability: ' + definition.id);
+      const { planner, ...answer } = definition;
+      const registered = compile({ ...answer, ...(planner && { planner: compile({ ...planner,
+        id: answer.id, label: answer.label, group: answer.group, subjectSchema: answer.subjectSchema, stage: 'plan',
+      }) }) });
+      capabilities.set(registered.id, registered);
       return registered;
     },
     get: id => capabilities.get(id),
@@ -86,7 +92,7 @@ export async function invokeCapability({ definition, prepared, model, provider, 
   try {
     reply = await provider.generate({
       instruction: definition.prompt, input: prepared.input, images: prepared.images,
-      sources: prepared.sources.map(ref => ref.id), schemaName: definition.id.replace('-', '_'),
+      sources: prepared.sources.map(ref => ref.id), schemaName: definition.id.replace('-', '_') + (definition.stage === 'plan' ? '_plan' : ''),
       schema: definition.outputSchema, model, signal,
     });
   } catch {

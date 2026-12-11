@@ -24,9 +24,21 @@ test('Command Center navigation and owner Memory controls work through a real de
   const browser=await chromium.launch({headless:true,executablePath:process.env.OBSERVATORY_BROWSER_EXECUTABLE});
   t.after(()=>browser.close());
   let generated=0;
+  let planned=0;
   const handoffGate=Promise.withResolvers();
-  const provider=createMockProvider(async ({sources,input})=>{
+  const provider=createMockProvider(async ({sources,input,schemaName})=>{
+    if(schemaName==='INT_08_plan') {
+      planned++;
+      assert.equal(input.evidence,undefined);
+      const clarification=input.question==='Is that breakdown something we have seen before?'?'failure':'none';
+      const depth=input.question==='Walk me through this initiative and the work it covers.'?'detailed':'brief';
+      const view=input.question==='Find memory about the replacement runner receipt'?'memory':input.context.project?'project':'projects';
+      const reads=clarification==='none'?[{view,scope:'context',project:'',target:'',phase:0,query:''}]:[];
+      return {output:{data:{depth,cards:false,clarification,reads},refs:[]}};
+    }
     generated++;
+    if(input.clarification) return {output:{data:{title:'',answer:input.clarification,
+      keyPoints:[],sections:[],metricIds:[],nextStep:'',limitation:''},refs:[]}};
     if(!input.question) {
       const authorization=input.evidence.find(({record})=>record.kind==='authorization');
       assert.ok(authorization);
@@ -271,6 +283,7 @@ test('Command Center navigation and owner Memory controls work through a real de
   await capture('project-desktop');
   assert.equal(inference,1);
   assert.equal(generated,0);
+  assert.equal(planned,0);
   const policy=await stage.run('/api/intelligence',{op:'update_settings',revision:0,settings:{...DEFAULT_SETTINGS,
     enabled:true,consent:true,enabledGroups:{command:true},enabledCapabilities:{'INT-08':true,'INT-09':true}}});
   assert.equal(policy.status,200,JSON.stringify(policy.body));
@@ -326,6 +339,7 @@ test('Command Center navigation and owner Memory controls work through a real de
   assert.equal(await dialog.getByRole('article',{name:'Synthetic answer',exact:true}).count(),2);
 
   assert.equal(generated,2);
+  assert.equal(planned,2);
 
   await capture('ask-ecc-thread');
   await page.keyboard.press('Escape');
@@ -436,12 +450,12 @@ test('Command Center navigation and owner Memory controls work through a real de
 
   await askTrigger.click();
   const openingCount=generated;
-  await page.getByLabel('Engineering question').fill('Have we encountered this failure before?');
+  await page.getByLabel('Engineering question').fill('Is that breakdown something we have seen before?');
   await page.getByLabel('Engineering question').press('Enter');
-  const clarification=dialog.getByRole('article',{name:'Recorded answer'});
+  const clarification=dialog.getByRole('article',{name:'Synthetic answer'}).last();
   await clarification.getByRole('heading',{name:'Which failure?',exact:true}).waitFor();
   assert.equal(await clarification.locator('a').count(),0);
-  assert.equal(generated,openingCount);
+  assert.equal(generated,openingCount+1);
   await capture('ask-failure-clarification');
   await dialog.getByRole('button',{name:'Close Ask ECC',exact:true}).click();
   await dialog.waitFor({state:'hidden'});
@@ -452,7 +466,7 @@ test('Command Center navigation and owner Memory controls work through a real de
   const reset=dialog.getByRole('button',{name:'New chat',exact:true});
   if(await reset.isVisible()) await reset.click();
   const input=page.getByLabel('Engineering question');
-  await input.fill('Give me all the details on this project');
+  await input.fill('Walk me through this initiative and the work it covers.');
   await input.press('Enter');
   const detail=dialog.getByRole('article',{name:'Synthetic answer'}).last();
   await detail.getByRole('heading',{name:'Current scope',exact:true}).waitFor();

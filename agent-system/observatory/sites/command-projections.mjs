@@ -19,6 +19,32 @@ const visibleGitHub=group=>['available','stale'].includes(group?.status)?group.i
 const currentKinds=new Set(['blocked','failed','owner','repairing','security','authorization','policy']);
 const wideList=(list,count=MAX_RECORDS)=>list.slice(0,count);
 const safeJson=value=>JSON.parse(value??'null');
+const projectWords=value=>' '+String(value??'').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim()+' ';
+const taskPriority={blocked:5,verifying:4,running:3,failed:2,ready:1};
+
+function matchingProject(catalog,question) {
+  const words=projectWords(question);
+  const matches=catalog.flatMap(project=>{
+    const name=projectWords(project.name);
+    const alias=name.replace(/^ project /,' ');
+    const match=[name,alias].find(candidate=>candidate.trim().length>=3&&words.includes(candidate));
+    return match?[{id:project.id,match}]:[];
+  });
+  const exact=matches.filter(candidate=>!matches.some(other=>other.id!==candidate.id&&other.match!==candidate.match&&other.match.includes(candidate.match)));
+  return exact.length===1?exact[0].id:null;
+}
+
+function scopedProjectTasks(groups) {
+  const labels=new Map(groups.flatMap(group=>group.tasks.map(task=>[task.id,task.title])));
+  return groups.flatMap(group=>{
+    const gates=new Map(group.dependencies.map(gate=>[gate.milestone_id,gate]));
+    return group.tasks.map(task=>({...task,projectName:group.name,blockers:task.blockers.map(blocker=>{
+      const gate=blocker.type==='milestone'?gates.get(blocker.id):null;
+      return gate?{...blocker,name:gate.name,href:projectHref(gate.project_id)}:
+        blocker.type==='task'&&labels.has(blocker.id)?{...blocker,name:labels.get(blocker.id)}:blocker;
+    })}));
+  });
+}
 
 export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.now()}) {
   const {owner,namespace,repository,applicationId}=scope;
@@ -52,9 +78,18 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
     if (['rejected','missing','unverified'].includes(snapshot.api?.authentication)) return null;
     return snapshot;
   });
-  function listProjects(id) {
-    return readOnce('project:'+String(id??''),async()=>{
-      const response=await projectOperation({db,owner,namespace,application,body:id?{op:'get',id}:{op:'list'}});
+  const projectCatalog=()=>readOnce('project-catalog',()=>all(
+    "SELECT id, json_extract(metadata, '$.name') AS name FROM projects WHERE owner_id=? AND namespace=? ORDER BY id"));
+  async function namedProject(question) {
+    return matchingProject(await projectCatalog(),question);
+  }
+  async function resolveProject(selector) {
+    const catalog=await projectCatalog();
+    return catalog.find(project=>project.id===selector)?.id??matchingProject(catalog,selector);
+  }
+  function listProjects(id,includeSubtree=false) {
+    return readOnce('project:'+String(id??'')+':'+includeSubtree,async()=>{
+      const response=await projectOperation({db,owner,namespace,application,body:id?{op:'get',id}:{op:'list'},includeSubtree});
       return response.status===200?response.body:null;
     });
   }
@@ -69,15 +104,11 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
         logFacts:wideList(item?.log_diagnostics?.facts??[],8).map(fact=>({kind:bounded(fact.kind,40),code:typeof fact.code==='number'?fact.code:bounded(fact.code,80)})),
         href:mergeHref(task)};
     });
-  const projectSummary=async id=>{
-    const data=await listProjects(id);
+  const projectSummary=async (id,includeSubtree)=>{
+    const data=await listProjects(id,includeSubtree);
     if(!data) return null;
     const {project,tasks:linkedTasks,milestones,integrations,progress,aggregate_progress,history,telemetry,dependencies}=data;
-    const gates=new Map(dependencies.map(gate=>[gate.milestone_id,gate]));
-    const tasks=linkedTasks.map(task=>({...task,blockers:task.blockers.map(blocker=>{
-      const gate=blocker.type==='milestone'?gates.get(blocker.id):null;
-      return gate?{...blocker,name:gate.name,href:projectHref(gate.project_id)}:blocker;
-    })}));
+    const tasks=scopedProjectTasks(data.subtree??[{name:project.name,tasks:linkedTasks,dependencies}]);
     const dependencyCounts=new Map();
     for (const task of tasks) for (const blocker of task.blockers) {
       const key=blocker.type+':'+blocker.id;
@@ -87,28 +118,31 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
     const sharedDependencies=[...dependencyCounts.values()].filter(item=>item.count>1)
       .sort((a,b)=>b.count-a.count).slice(0,6);
     return {sharedDependencies,project:{id,name:project.name,version:project.version,updatedAt:project.updated_at,
-      state:project.status,objective:bounded(project.objective,450),href:projectHref(id)},
+      state:project.status,objective:bounded(project.objective,450),technicalState:bounded(project.technical_state),
+      ownerReview:bounded(project.owner_review),href:projectHref(id)},
       progress,aggregateProgress:aggregate_progress,telemetry,
-      tasks:wideList(tasks.slice().sort((a,b)=>Number(Boolean(b.blockers.length))-Number(Boolean(a.blockers.length)))),
+      tasks:wideList(tasks.slice().sort((a,b)=>(taskPriority[b.state]??0)-(taskPriority[a.state]??0))),
       milestones:wideList(milestones).map(({id,name,status,version})=>({id,name,status,version})),
       integrations:wideList(integrations).map(item=>({...item,href:mergeHref(item.task_id)})),
       history:wideList(history.slice().reverse(),6),
       recommendations:projectRecommendations({project,tasks,milestones}),
-      coverage:'Direct records and canonical subtree totals. Detailed Task rows describe direct Project membership.',
+      coverage:includeSubtree?'Project and subproject records. Detailed Task rows prioritize blocked and verifying work.':
+        'Direct records and canonical subtree totals. Detailed Task rows describe direct Project membership.',
     };
   };
   async function blockers(projectId) {
-    const detail=projectId?await listProjects(projectId):null;
+    const detail=projectId?await listProjects(projectId,true):null;
     if(projectId&&!detail) return null;
-    const tasks=detail?.tasks??await listTasks();
+    const tasks=detail?scopedProjectTasks(detail.subtree):await listTasks();
     const names=new Map(tasks.map(task=>[task.id,task.title]));
-    const milestones=new Map((detail?.dependencies??[]).map(item=>[item.milestone_id,item.name]));
     const blocked=tasks.filter(task=>task.state==='blocked'||task.blockers.length>0);
     return {project:detail?{id:detail.project.id,name:detail.project.name,version:detail.project.version}:null,
+      taskCount:tasks.length,subprojectCount:detail?detail.subtree.length-1:0,
+      unacceptedIntegrated:detail?.subtree.flatMap(group=>group.milestones).filter(milestone=>milestone.status==='integrated').length??0,
       total:blocked.length,tasks:wideList(blocked,8).map(task=>({
-        id:task.id,title:bounded(task.title),state:task.state,version:task.version,
+        id:task.id,title:bounded(task.title),...(task.projectName?{projectName:task.projectName}:{}),state:task.state,version:task.version,
         blockers:wideList(task.blockers,5).map(blocker=>({...blocker,
-          name:bounded(blocker.type==='task'?names.get(blocker.id):blocker.type==='milestone'?milestones.get(blocker.id):null)})),
+          name:bounded(blocker.name??(blocker.type==='task'?names.get(blocker.id):null))})),
       }))};
   }
   const recentInterval=()=>({start:new Date(Date.parse(timestamp)-86_400_000).toISOString(),end:timestamp,timezone:'UTC'});
@@ -228,7 +262,7 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
         roots:data.projects.filter(item=>!item.parent_project_id).length,unassigned:data.unassigned_tasks,
         coverage:'Current application only. Subproject totals are shown with their parent, and do not represent additional work.'};
     },
-    project:({id})=>projectSummary(id),
+    project:({id,question})=>projectSummary(id,Boolean(question)),
     task:async({id})=>(await listTasks()).find(item=>item.id===id)??null,
     'task-search':async({question,taskId,projectId})=>{
       const tasks=await listTasks();
@@ -263,20 +297,20 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
     verification:async({id})=>(await verification(id)).map(row=>({...row,href:verifierRunHref(row.id,row.task_id)})),
     delivery:({id})=>delivery(id),
     repository:()=>repositoryOverview(),
-    'planning-docs':async({question,priorPlanningQuestion,projectId,taskId})=>{
+    'planning-docs':async({question,priorPlanningQuestion,projectId,taskId,phase,planned})=>{
       if(repository.toLowerCase()!==planningRepository.toLowerCase()||!changes) return null;
-      const [detail,task]=await Promise.all([
-        projectId?listProjects(projectId):null,
+      const [project,task]=await Promise.all([
+        projectId?projectCatalog().then(projects=>projects.find(item=>item.id===projectId)):null,
         taskId?listTasks().then(tasks=>tasks.find(item=>item.id===taskId)):null,
       ]);
-      return changes.read('planning-docs',{question,priorPlanningQuestion,labels:[task?.title,detail?.project?.name]});
+      return changes.read('planning-docs',{question,priorPlanningQuestion,phase,planned,labels:[project?.name,task?.title]});
     },
-    'recent-pulls':async({question,withChecks})=>{
+    'recent-pulls':async({question,withChecks,planned,mergedOnly=undefined})=>{
       const github=await readGitHub();
-      const mergedOnly=/\b(?:latest|recent|recently|last)\s+merged\b|\bwhat\s+(?:was\s+)?merged\b/i.test(question);
+      const onlyMerged=planned?mergedOnly:/\b(?:latest|recent|recently|last)\s+merged\b|\bwhat\s+(?:was\s+)?merged\b/i.test(question);
       const runs=withChecks?visibleGitHub(github?.ci):[];
-      return visibleGitHub(github?.pulls).filter(item=>Number.isSafeInteger(item.number)&&(!mergedOnly||item.merged))
-        .sort((a,b)=>(mergedOnly?Date.parse(b.merged_at??0)-Date.parse(a.merged_at??0):0)||b.number-a.number)
+      return visibleGitHub(github?.pulls).filter(item=>Number.isSafeInteger(item.number)&&(!onlyMerged||item.merged))
+        .sort((a,b)=>(onlyMerged?Date.parse(b.merged_at??0)-Date.parse(a.merged_at??0):0)||b.number-a.number)
         .slice(0,5).map(item=>({
           id:item.number, title:bounded(item.title??item.label),
           state:item.merged?'merged':item.draft&&item.state==='open'?'draft':item.state,
@@ -304,5 +338,5 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
         confidence:item.confidence,href:'#memory/'+encodeURIComponent(item.id)}));
     },
   };
-  return {read:(kind,subject={})=>Object.hasOwn(lookup,kind)?lookup[kind](subject):null};
+  return {namedProject,resolveProject,read:(kind,subject={})=>Object.hasOwn(lookup,kind)?lookup[kind](subject):null};
 }
