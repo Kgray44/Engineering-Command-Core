@@ -13,6 +13,8 @@ const verifierTransportCodes=new Map([
 export function verifierFailureClass(error) {
   if(Number.isInteger(error?.status)&&error.status>=400&&error.status<=599)return 'http_'+error.status;
   if(error?.name==='TimeoutError')return 'transport_timeout';
+  if(error?.code==='ecc_invalid_rpc_envelope')return 'gateway_envelope';
+  if(error?.code==='ecc_rpc_denied')return 'rpc_denied';
   return verifierTransportCodes.get(error?.cause?.code??error?.code)??'unclassified';
 }
 
@@ -22,7 +24,7 @@ export async function retryVerifierPoll(operation,run,{pause=delay}={}) {
   const backoff=[1_000,4_000,12_000];
   for(let attempt=0;;attempt++){
     try{return await run();}catch(error){
-      const retryable=transientVerifierStatuses.has(error?.status)||verifierFailureClass(error).startsWith('transport_');
+      const retryable=transientVerifierStatuses.has(error?.status)||verifierFailureClass(error).startsWith('transport_')||error?.code==='ecc_invalid_rpc_envelope';
       if(!['discover','claim'].includes(operation)||!retryable||attempt===backoff.length)throw error;
       await pause(backoff[attempt]);
     }

@@ -55,7 +55,8 @@ export async function runOnce(env=process.env) {
       throw Error('Verifier worker identity is invalid');
     }
     const connector=openCommandCoreStageConnector({endpoint:url,application:app,workerKey:key,siteServiceToken:token});
-    await retryVerifierPoll('discover',()=>connector.ready());
+    try {await retryVerifierPoll('discover',()=>connector.ready());}
+    catch(error){throw Object.assign(error,{verifierStage:'discovery'});}
     const result=await runVerifierCycle({
       workerId,
       store:{
@@ -100,7 +101,7 @@ if(process.argv[1]&&fileURLToPath(import.meta.url)===process.argv[1]){
       console.error('Verifier custody interrupted during '+stage+'. Partial custody was not reused or removed.');
     } else if(error?.code==='custody_reconciliation_required') {
       console.error('Verifier custody has an unsealed prior attempt. Reconcile it before another transfer.');
-    } else console.error('Verifier invocation did not complete ('+verifierFailureClass(error)+'). Reconcile the private supervisor state before retrying.');
+    } else console.error('Verifier '+(error?.verifierStage==='discovery'?'discovery':'invocation')+' did not complete ('+verifierFailureClass(error)+'). Reconcile the private supervisor state before retrying.');
     process.exitCode=1;
   });
 }

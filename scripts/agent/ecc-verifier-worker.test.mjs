@@ -225,3 +225,36 @@ test('Verifier never retries auth, policy, cancellation or an uncertain mutation
   assert.equal(verifierFailureClass(Object.assign(Error('secret'),{cause:{code:'ECONNRESET'}})),'transport_reset');
   assert.equal(verifierFailureClass(Error('secret')),'unclassified');
 });
+
+test('Verifier recovers from unusable gateway framing without accepting a mismatched reply', async()=>{
+  const {openCommandCoreStageConnector}=await import('./command-core-stage-connector.mjs');
+  const seen=[];
+  const connector=openCommandCoreStageConnector({
+    endpoint:'https://ecc.example.chatgpt.site/worker/mcp',application:'aetherwake',workerKey:'fixture-key',siteServiceToken:'fixture-token',
+    fetcher:async (_url,req)=>{
+      const request=JSON.parse(req.body);seen.push(request.id);
+      if(seen.length===1)return new Response('<html>gateway</html>',{status:200});
+      if(seen.length===2)return Response.json({jsonrpc:'2.0',id:request.id+1,result:{supportedVersions:['2026-07-28']}});
+      return Response.json({jsonrpc:'2.0',id:request.id,result:{supportedVersions:['2026-07-28']}});
+    },
+  });
+  const waits=[];
+  await retryVerifierPoll('discover',()=>connector.ready(),{pause:async ms=>waits.push(ms)});
+  assert.deepEqual(seen,[1,2,3]);
+  assert.deepEqual(waits,[1_000,4_000]);
+  assert.equal(verifierFailureClass(Object.assign(Error('sensitive text'),{code:'ecc_invalid_rpc_envelope'})),'gateway_envelope');
+});
+test('Verifier does not treat a correctly correlated RPC rejection as a transient gateway frame',async()=>{
+  const {openCommandCoreStageConnector}=await import('./command-core-stage-connector.mjs');
+  let sends=0;
+  const connector=openCommandCoreStageConnector({
+    endpoint:'https://ecc.example.chatgpt.site/worker/mcp',application:'aetherwake',workerKey:'fixture-key',siteServiceToken:'fixture-token',
+    fetcher:async (_url,req)=>{
+      sends++;
+      return Response.json({jsonrpc:'2.0',id:JSON.parse(req.body).id,error:{code:-32000,message:'policy rejection'}});
+    },
+  });
+  await assert.rejects(()=>retryVerifierPoll('discover',()=>connector.ready(),{pause:async()=>assert.fail('should not retry')}),
+    {code:'ecc_rpc_denied'});
+  assert.equal(sends,1);
+});
