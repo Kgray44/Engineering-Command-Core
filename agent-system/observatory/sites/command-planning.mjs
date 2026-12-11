@@ -1,0 +1,158 @@
+import { documentSegment, planningDocumentPath, planningRepository } from '../src/planning-source.mjs';
+import { isRevision } from './github.mjs';
+import { redactText } from './intelligence/security.mjs';
+
+const root='Development_Docs';
+const collections=['Projects','Programs'];
+const maxFileBytes=192*1024;
+const ignoreWords=new Set(['project','projects','program','phase','planning','plan','roadmap','documents','document','give','all','details',
+  'about','what','next','whats','should','current','the','this','with','for','from','that','show','tell','task','work','voyagewright','repo']);
+const words=value=>(String(value??'').toLowerCase().match(/[a-z0-9]+/g)??[]).filter(word=>word.length>=3&&!ignoreWords.has(word));
+const namedPhases=['zero','one','two','three','four','five','six','seven','eight','nine','ten'];
+function phaseNumber(value) {
+  const phase=/(?:^|[^a-z0-9])phase[\s_-]+([0-9]{1,3}|zero|one|two|three|four|five|six|seven|eight|nine|ten)(?=$|[^a-z0-9])/i.exec(value)?.[1];
+  return phase?(Number.isNaN(Number(phase))?String(namedPhases.indexOf(phase.toLowerCase())):String(Number(phase))):null;
+}
+const byScore=(a,b)=>b.score-a.score||a.path.localeCompare(b.path);
+const safeBytes=size=>Number.isSafeInteger(size)&&size>0&&size<=maxFileBytes;
+const route=path=>path.split('/').map(encodeURIComponent).join('/');
+
+function matchingFolders(entries,query) {
+  const requested=new Set(words(query));
+  const rawWords=new Set(String(query).toLowerCase().match(/[a-z0-9]+/g)??[]);
+  return entries.flatMap(entry=>{
+    const tokens=words(entry.name);
+    if(!tokens.length||!tokens.every(token=>requested.has(token))) return [];
+    const prefix=entry.path.startsWith(root+'/Projects/')?'project':'program';
+    return [{...entry,score:tokens.length*10+Number(rawWords.has(prefix))*3}];
+  }).sort(byScore).slice(0,2);
+}
+
+function candidates(entries,query,phase) {
+  const queryWords=new Set(words(query));
+  return entries.flatMap(entry=>{
+    if(!planningDocumentPath(entry.path)||!isRevision(entry.sha)||!safeBytes(entry.size)) return [];
+    const file=entry.path.split('/').at(-1);
+    if (/\b(?:credentials?|secrets?|private[_ -]keys?|api[_ -]keys?|local[_ -]openai[_ -]configuration|openai[_ -]request[_ -]response[_ -]examples)\b/i.test(file.replaceAll('_',' '))) return [];
+    const filePhase=phaseNumber(entry.path);
+    if(phase&&filePhase&&phase!==filePhase) return [];
+    const planning=/\b(?:scope|plan(?:ning)?|roadmap|governing|design|requirements|sequence|acceptance|phase|readme|index|current[\s_]state|status)\b/i
+      .test(file.replaceAll('_',' '));
+    const explicit=query.toLowerCase().includes(file.toLowerCase());
+    if(!planning&&!explicit) return [];
+    const filenameWords=new Set(words(file));
+    const overlap=[...filenameWords].filter(word=>queryWords.has(word)).length;
+    const authority=/(?:phase[_ -]+\d+[_ -]+plan|roadmap|governing|current[_ -]state)/i.test(file)||/\b(?:plan|roadmap|governing)\b/i.test(file.replaceAll('_',' '));
+    const score=(explicit?100:0)+(phase&&phase===filePhase?40:0)+(authority?14:0)+overlap*3;
+    return [{...entry,score}];
+  }).sort(byScore).slice(0,3);
+}
+
+function excerpt(markdown,path,query,phase) {
+  const lines=markdown.split(/\r?\n/);
+  const heading=/^#{1,6}\s+(.+?)\s*#*$/;
+  const title=lines.find(line=>/^#\s/.test(line))?.match(heading)?.[1]??path.split('/').at(-1).replace(/[.]md$/i,'').replaceAll('_',' ');
+  const queryWords=new Set(words(query));
+  const sections=[];
+  let first=0;
+  let sectionPhase=phaseNumber(title);
+  const otherPhaseStarts=[];
+  for (let index=1;index<=lines.length;index++) {
+    if(index!==lines.length&&!heading.test(lines[index])) continue;
+    const name=lines[first].match(heading)?.[1]??title;
+    const headingPhase=phaseNumber(name);
+    if(headingPhase) {
+      sectionPhase=headingPhase;
+      if(phase&&headingPhase!==phase) otherPhaseStarts.push(first);
+    }
+    const section=lines.slice(first,index).join('\n').trim();
+    if(section.length>=55&&(!phase||!sectionPhase||phase===sectionPhase)) {
+      const textWords=new Set(words(section.slice(0,3500)));
+      const overlap=[...queryWords].filter(word=>textWords.has(word)).length;
+      const goal=/scope|next|order|requirements|acceptance|dependency|milestone|gate|intended/i.test(name);
+      sections.push({name,first,score:overlap+Number(goal)*5+Number(Boolean(phase&&sectionPhase===phase))*8});
+    }
+    first=index;
+  }
+  const best=sections.sort((a,b)=>b.score-a.score||a.first-b.first)[0];
+  if(!best) return null;
+  const take=[];
+  let length=0;
+  const previousBoundary=otherPhaseStarts.findLast(index=>index<best.first)??-1;
+  const previous=sections.reduce((nearest,section)=>{
+    return section.first>nearest&&section.first<best.first?section.first:nearest;
+  },previousBoundary);
+  const start=previous>previousBoundary&&lines.slice(previous,best.first).join('\n').length<700?previous:best.first;
+  const end=otherPhaseStarts.find(index=>index>best.first)??lines.length;
+  for(const line of lines.slice(start,end)) {
+    if(length+line.length+1>3000) break;
+    take.push(line);
+    length+=line.length+1;
+  }
+  if(!take.length) return null;
+  return {title:redactText(title).slice(0,130),heading:redactText(best.name).slice(0,100),
+    excerpt:redactText(take.join('\n').trim()),start:start+1,end:start+take.length};
+}
+
+async function readTextDocument(reader,entry,query,phase,commit) {
+  const {data}=await reader.get('/git/blobs/'+entry.sha,288*1024);
+  if(data?.sha!==entry.sha||data.encoding!=='base64'||data.size!==entry.size||typeof data.content!=='string') return null;
+  const bytes=atob(data.content.replace(/\s/g,''));
+  if(bytes.length!==entry.size) return null;
+  const markdown=new TextDecoder('utf-8',{fatal:true}).decode(Uint8Array.from(bytes,char=>char.charCodeAt(0)));
+  const projection=excerpt(markdown,entry.path,query,phase);
+  return projection&&{...projection,commit,path:entry.path,revision:entry.sha};
+}
+
+async function selectDocuments(reader,question,priorPlanningQuestion,labels,commit) {
+  const roots=await Promise.all(collections.map(async name=>{
+    const base=root+'/'+name;
+    const {data}=await reader.get('/contents/'+route(base)+'?ref='+commit,160*1024).catch(()=>({data:null}));
+    return Array.isArray(data)?data.filter(entry=>entry.type==='dir'&&documentSegment(entry.name)&&
+      entry.path===base+'/'+entry.name&&isRevision(entry.sha)):[];
+  }));
+  const entriesByFolder=roots.flat();
+  let folders=[],context='';
+  for(const candidate of [question,priorPlanningQuestion,...labels].filter(Boolean)) {
+    folders=matchingFolders(entriesByFolder,candidate);
+    if(folders.length) {
+      if(candidate!==question) context=candidate;
+      break;
+    }
+  }
+  const query=[question,context].filter(Boolean).join(' ').slice(0,2400);
+  const phase=phaseNumber(query);
+  const entries=(await Promise.all(folders.map(async folder=>{
+    const {data}=await reader.get('/git/trees/'+folder.sha+'?recursive=1',384*1024).catch(()=>({data:null}));
+    return data?.sha===folder.sha&&!data.truncated&&Array.isArray(data.tree)?data.tree
+      .filter(file=>file.type==='blob'&&/^100(?:644|755)$/.test(file.mode)).map(file=>({...file,path:folder.path+'/'+file.path})):[];
+  }))).flat();
+  if(folders.length&&/\b(?:scope|plan|planning|roadmap|governing|phase|next)\b/i.test(query)) {
+    const {data}=await reader.get('/contents/'+root+'/Governing?ref='+commit,192*1024).catch(()=>({data:null}));
+    if(Array.isArray(data)) entries.push(...data.filter(entry=>{
+      if(entry.type!=='file') return false;
+      const fileWords=new Set(words(entry.name));
+      return folders.some(folder=>words(folder.name).every(word=>fileWords.has(word)));
+    }));
+  }
+  // For explicit requests for the repository's docs index, use the navigation entry point.
+  if(!folders.length&&/\b(?:where|index|directory|find|navigate|overview)\b/i.test(query)&&/\b(?:docs?|documents?|documentation)\b/i.test(query)) {
+    const {data}=await reader.get('/contents/'+root+'?ref='+commit,160*1024);
+    const readme=Array.isArray(data)&&data.find(entry=>entry.type==='file'&&entry.path===root+'/README.md');
+    if(readme) entries.push(readme);
+  }
+  const matched=candidates(entries,query,phase);
+  const outcomes=await Promise.allSettled(matched.map(entry=>readTextDocument(reader,entry,query,phase,commit)));
+  return outcomes.flatMap(outcome=>outcome.status==='fulfilled'&&outcome.value?[outcome.value]:[]);
+}
+
+export async function readPlanningDocuments({reader,scope,token,question,priorPlanningQuestion,labels=[],memo}) {
+  if(scope.namespace!=='live'||scope.repository.toLowerCase()!==planningRepository.toLowerCase()||!token) return null;
+  const {data:main}=await reader.get('/git/ref/heads/main',64*1024);
+  const commit=main?.object?.sha;
+  if(main?.ref!=='refs/heads/main'||main.object?.type!=='commit'||!isRevision(commit)) return null;
+  const key=JSON.stringify([commit,question,priorPlanningQuestion,labels]);
+  if(!memo) return selectDocuments(reader,question,priorPlanningQuestion,labels,commit);
+  if(!memo.has(key)) memo.set(key,selectDocuments(reader,question,priorPlanningQuestion,labels,commit));
+  return memo.get(key);
+}

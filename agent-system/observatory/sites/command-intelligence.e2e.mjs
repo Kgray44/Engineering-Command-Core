@@ -24,6 +24,7 @@ test('Command Center navigation and owner Memory controls work through a real de
   const browser=await chromium.launch({headless:true,executablePath:process.env.OBSERVATORY_BROWSER_EXECUTABLE});
   t.after(()=>browser.close());
   let generated=0;
+  const handoffGate=Promise.withResolvers();
   const provider=createMockProvider(async ({sources,input})=>{
     generated++;
     if(!input.question) {
@@ -37,18 +38,23 @@ test('Command Center navigation and owner Memory controls work through a real de
       const ref=input.evidence.find(source=>source.type==='memory');
       assert.ok(ref);
       return {output:{data:{title:'Related engineering lesson',answer:'Engineering Memory contains the recorded lesson.',
-        keyPoints:[],metricIds:[],nextStep:'',limitation:''},refs:[ref.id]}};
+        keyPoints:[],sections:[],metricIds:[],nextStep:'',limitation:''},refs:[ref.id]}};
     }
     assert.equal(input.evidence[0].type,'project');
-    await new Promise(resolve=>setTimeout(resolve,400));
+    if(input.question==='Show projects') await handoffGate.promise;
+    else await new Promise(resolve=>setTimeout(resolve,400));
     const followUp=input.question==='Which one should I open first?';
+    const sections=input.responseDepth==='detailed'?[
+      {heading:'Current scope',body:'Synthetic delivery has a tracked rollout Task.',points:[]},
+      {heading:'What to verify next',body:'Check the signed release receipt and the rollout gate.',points:[]}
+    ]:[];
     if(followUp) {
       assert.equal(input.history.at(-1).question,'Show projects');
       assert.equal(input.history.at(-1).reply,'Synthetic delivery is in the current application.');
     }
     return {output:{data:{title:followUp?'Start with Synthetic delivery':'Project found ['+sources[0]+']',
       answer:followUp?'Open Synthetic delivery first to see its tracked dependencies.':'Synthetic delivery is in the current application ['+sources[0]+'].',
-      keyPoints:[],metricIds:[],nextStep:'Open the scoped Project record.',limitation:''},refs:[sources[0]]}};
+      keyPoints:[],sections,metricIds:[],nextStep:'Open the scoped Project record.',limitation:''},refs:[sources[0]]}};
   });
   const older='a'.repeat(40),tip='b'.repeat(40);
   const commit={sha:tip,commit:{message:'fix: restore receipt readback',committer:{date:new Date().toISOString()}},
@@ -269,12 +275,46 @@ test('Command Center navigation and owner Memory controls work through a real de
     enabled:true,consent:true,enabledGroups:{command:true},enabledCapabilities:{'INT-08':true,'INT-09':true}}});
   assert.equal(policy.status,200,JSON.stringify(policy.body));
   await page.keyboard.press('Alt+k');
+  await page.emulateMedia({reducedMotion:'no-preference'});
   await page.getByLabel('Engineering question').fill('Show projects');
   await dialog.getByRole('button',{name:'Ask',exact:true}).click();
 
 
   await dialog.getByRole('status',{name:'Thinking',exact:true}).waitFor();
-  await capture('ask-ecc-thinking');
+  const replyCard=dialog.locator('.ecc-chat-turn-reply').last();
+  await replyCard.evaluate(card=>{
+    const bounds=()=>({height:card.getBoundingClientRect().height,width:parseFloat(getComputedStyle(card,'::before').width),
+      opacity:Number(getComputedStyle(card.querySelector('.ecc-chat-response')??card).opacity)});
+    const thinking=bounds();
+    card.handoffWitness=new Promise(resolve=>{
+      const observer=new MutationObserver(()=>{
+        if(card.dataset.reply!=='answer') return;
+        observer.disconnect();
+        // Seek the rendered CSS timeline so a slow software renderer cannot skip intermediate frames.
+        bounds();
+        const pendingLayer=card.querySelector('.ecc-chat-thinking-layer');
+        const transitions=card.getAnimations({subtree:true}).filter(animation=>
+          ['grid-template-rows','inline-size','width'].includes(animation.transitionProperty)||animation.animationName==='ecc-chat-answer-in');
+        for(const animation of transitions) animation.pause();
+        const frames=[thinking,...[90,165,255,390].map(time=>{
+          for(const animation of transitions) animation.currentTime=time;
+          return bounds();
+        })];
+        for(const animation of transitions) animation.finish();
+        resolve({frames,connected:card.isConnected,thinkingWasPresent:Boolean(pendingLayer)});
+      });
+      observer.observe(card,{attributes:true,attributeFilter:['data-reply']});
+    });
+  });
+  handoffGate.resolve();
+  const handoff=await replyCard.evaluate(card=>card.handoffWitness);
+  assert.ok(handoff.thinkingWasPresent,'thinking remains visible during the start of the answer');
+  assert.ok(handoff.connected,'the reply grows from the same thinking card');
+  const {frames}=handoff, pendingFrame=frames[0], finalFrame=frames.at(-1);
+  assert.ok(frames.some(frame=>frame.height>pendingFrame.height+4&&frame.height<finalFrame.height-4),'card grows over several frames: '+JSON.stringify(frames));
+  assert.ok(frames.some(frame=>frame.width>pendingFrame.width+4&&frame.width<finalFrame.width-4),'shell opens outward without a hard swap: '+JSON.stringify(frames));
+  assert.ok(frames.some(frame=>frame.opacity>0&&frame.opacity<.96),'answer fades in while the shell opens');
+  await capture('ask-ecc-response-handoff');
   const firstReply=dialog.getByRole('article',{name:'Synthetic answer',exact:true}).first();
   await firstReply.getByRole('heading',{name:'Project found',exact:true}).waitFor();
   await firstReply.getByText('Synthetic delivery is in the current application.',{exact:true}).waitFor();
@@ -403,4 +443,26 @@ test('Command Center navigation and owner Memory controls work through a real de
   assert.equal(await clarification.locator('a').count(),0);
   assert.equal(generated,openingCount);
   await capture('ask-failure-clarification');
+  await dialog.getByRole('button',{name:'Close Ask ECC',exact:true}).click();
+  await dialog.waitFor({state:'hidden'});
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await page.goto(stage.origin+'/#projects/'+projectId);
+  await page.getByRole('heading',{name:'Synthetic delivery',exact:true}).waitFor();
+  await askTrigger.click();
+  const reset=dialog.getByRole('button',{name:'New chat',exact:true});
+  if(await reset.isVisible()) await reset.click();
+  const input=page.getByLabel('Engineering question');
+  await input.fill('Give me all the details on this project');
+  await input.press('Enter');
+  const detail=dialog.getByRole('article',{name:'Synthetic answer'}).last();
+  await detail.getByRole('heading',{name:'Current scope',exact:true}).waitFor();
+  await detail.getByRole('heading',{name:'What to verify next',exact:true}).waitFor();
+  assert.equal(await detail.locator('..').evaluate(response=>getComputedStyle(response).animationName),'none');
+  await capture('ask-detailed-desktop');
+  await input.fill('In one sentence, which project is this?');
+  await input.press('Enter');
+  await dialog.getByRole('article',{name:'Synthetic answer'}).nth(1).waitFor();
+  assert.equal(await dialog.getByRole('article',{name:'Synthetic answer'}).last().locator('.ecc-chat-sections').count(),0);
+  assert.equal(await dialog.getByRole('article',{name:'Synthetic answer'}).last().getByText('Open the scoped Project record.',{exact:true}).count(),0);
+  await capture('ask-brief-desktop');
 });

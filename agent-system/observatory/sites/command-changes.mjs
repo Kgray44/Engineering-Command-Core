@@ -1,5 +1,6 @@
 import { githubReader, isRevision } from './github.mjs';
 import { fetchGitHubDetail } from './github-detail.mjs';
+import { readPlanningDocuments } from './command-planning.mjs';
 
 const pageLimit=30;
 const readLimit=768*1024;
@@ -20,7 +21,7 @@ export function validateMergedRange(range,landed,start,end) {
   return revisions.every(isRevision)&&new Set(revisions).size===revisions.length?revisions:null;
 }
 
-export function createChangeReader({ db,scope,fetcher,token,signal=AbortSignal.timeout(8000) }) {
+export function createChangeReader({ db,scope,fetcher,token,planningMemo,signal=AbortSignal.timeout(8000) }) {
   const repository=scope.repository;
   const github='https://github.com/'+repository;
   const reader=githubReader(fetcher,signal,token,Date.now,null,0,repository);
@@ -104,6 +105,10 @@ export function createChangeReader({ db,scope,fetcher,token,signal=AbortSignal.t
     async read(kind,subject) {
       if (scope.namespace!=='live') return null;
       try {
+        if (kind==='planning-docs') {
+          const documents=githubReader(fetcher,AbortSignal.any([signal,AbortSignal.timeout(5500)]),token,Date.now,null,0,repository);
+          return await readPlanningDocuments({reader:documents,scope,token,memo:planningMemo,...subject});
+        }
         if (kind==='commit') return await commit(subject);
         if (kind==='pull') return await pull(subject.number,subject.head,subject.base);
         if (kind==='run') return await run(subject.id);

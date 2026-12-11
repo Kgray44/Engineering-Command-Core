@@ -2,10 +2,10 @@ import { uuid } from './application-config.mjs';
 import { isRevision, readBounded } from './github.mjs';
 import { createChangeReader, pullNumber } from './command-changes.mjs';
 import { commandReads } from './command-projections.mjs';
-import { briefingWindow, isWorkspaceOverview } from './command-facts.mjs';
+import { answerDepth, briefingWindow, isWorkspaceOverview } from './command-facts.mjs';
 import { compileSchema } from './intelligence/schema.mjs';
 import { redactText } from './intelligence/security.mjs';
-import { acceptChat, chatHistory, chatMetrics, chatOutput, chatPrompt, needsFailureContext, presentChat, pullChatHeading, safeChatHistory, selectChatReads, summarizeRecentPulls, visibleChatText } from './ask-chat.mjs';
+import { acceptChat, chatHistory, chatMetrics, chatOutput, chatPrompt, needsFailureContext, presentChat, presentChatSources, pullChatHeading, safeChatHistory, selectChatReads, summarizeRecentPulls, visibleChatText } from './ask-chat.mjs';
 import { sha256 } from './task-telemetry.mjs';
 
 export const commandPath='/api/command-intelligence/v1';
@@ -108,6 +108,10 @@ const sourceItems=(kind,data,subject)=> {
     {...review,criterion:group.criterion,outcomes:group.outcomes,distinctTasks:group.distinctTasks,coverage:group.coverage})));
   if (kind==='delivery') return data.map(entry=>item('delivery',entry.task_id,entry.id+':'+entry.version,entry));
   if (kind==='task-search') return data.map(task=>item('task',task.id,task.version,task));
+  if (kind==='planning-docs') return data.map(({path,revision,title,heading,excerpt,commit,start,end})=>({
+    ...item('planning-document',path,revision,{title,heading,excerpt,path}),
+    location:{commit,start,end},
+  }));
   if (kind==='memory') return data.map(lesson=>item('memory',lesson.id,lesson.version,lesson));
   if (kind==='run') return [item('ci-run',data.id,data.revision+':'+data.attempt,data)];
   if (kind==='commit') return [item('commit',data.sha,data.sha,data)];
@@ -150,6 +154,7 @@ export async function prepareCommand({kind,reads,subject}) {
 
   const chat=kind==='ask';
   const conversation=chat?{question:redactText(subject.question),history:safeChatHistory(subject.history)}:null;
+  const responseDepth=chat?answerDepth(conversation.question):null;
   const operations=chat?selectChatReads({...subject,...conversation}):[{kind,...subject}];
   const packets=await Promise.all(operations.map(async operation=>{
     const {kind,searchQuestion,...selection}=operation;
@@ -160,6 +165,7 @@ export async function prepareCommand({kind,reads,subject}) {
   const sources=[];
   const evidence=[];
   const ids=new Set();
+  const documentLocations={};
   const encoder=new TextEncoder();
   const limit=chat?17_800-encoder.encode(JSON.stringify(conversation)).length:19_000;
   let size=0;
@@ -173,6 +179,7 @@ export async function prepareCommand({kind,reads,subject}) {
     const {type,canonicalId,revision}=record;
     sources.push({id,type,canonicalId,revision:revision+':'+(await sha256(message)).slice(0,16)});
     evidence.push({id,type,record:JSON.parse(message)});
+    if(record.location) documentLocations[id]=record.location;
     size+=bytes;
   }
   const missing=packets.filter(packet=>!packet.sources.length).map(packet=>packet.kind);
@@ -180,27 +187,31 @@ export async function prepareCommand({kind,reads,subject}) {
   const recentPulls=packets.some(packet=>packet.kind==='recent-pulls'&&packet.sources.length>0);
   const pullSummary=recentPulls?summarizeRecentPulls(conversation.question,evidence):null;
   const workspaceOverview=chat&&isWorkspaceOverview(conversation.question);
+  const hasPlanningDocs=Object.keys(documentLocations).length>0;
   const summary=pullSummary??(workspaceOverview?workspaceSummary(evidence):null);
   const blockers=packets.find(packet=>packet.kind==='blockers')?.data;
   const recordedReply=blockers?blockerReply(blockers):null;
-  return {input:{ ...(chat?{...conversation,metrics:chatMetrics(evidence)}:{}), evidence, missing,
+  return {input:{ ...(chat?{...conversation,responseDepth,metrics:chatMetrics(evidence)}:{}), evidence, missing,
       ...(blockers?{blockerScope:blockers.project?'selected project, direct Tasks':'workspace, no project selected'}:{}),
       ...(pullSummary?{pullRequestCounts:pullSummary.counts}:{}) },
     ...(recordedReply?{heading:recordedReply.heading,recordedReply}:{}),
     ...(workspaceOverview?{heading:'Workspace overview'}:{}),
     ...(recentPulls?{heading:pullChatHeading(conversation.question)}:{}),
     ...(summary?{summary}:{}),
+    ...(hasPlanningDocs?{documentLocations}:{}),
     coverage:kind==='attention'?'Current Needs attention records in this workspace.'
       :missing.length?'Partial application coverage. Missing '+missing.join(', ')+'.'
       :recentPulls?'Up to five pull requests from the scoped GitHub list. Changes are represented by PR titles. Requested checks cover only linked runs in the snapshot.'
+      :hasPlanningDocs?'Scoped application records and committed GitHub planning excerpts.'
       :'Scoped application records. Coverage and limits are in the observations.',
     sources};
 }
 
 export function registerCommandIntelligence(registry,{readOptions=()=>({})}={}) {
+  const planningByRequest=new WeakMap();
   for(const [id,[label,tier,kind,subjectSchema,prompt]] of Object.entries(definitions)) {
     const chat=id==='INT-08';
-    registry.register({id,label,tier,group:'command',promptVersion:chat?6:id==='INT-09'?2:1,schemaVersion:chat?3:1,subjectSchema,
+    registry.register({id,label,tier,group:'command',promptVersion:chat?7:id==='INT-09'?2:1,schemaVersion:chat?4:1,subjectSchema,
       prompt:factsPrompt+' '+prompt,outputSchema:chat?chatOutput:id==='INT-17'?changelog:advice,
       acceptOutput(value,prepared,refs) {return Array.isArray(refs)&&refs.length>0&&(!chat||acceptChat(value,prepared,refs));},
       ...(chat?{present:presentChat,referenceIds:(_value,prepared)=>prepared.summary?.refs??[]}:{}),
@@ -213,6 +224,10 @@ export function registerCommandIntelligence(registry,{readOptions=()=>({})}={}) 
         }
         const options={...context.readContext,...readOptions(context)};
         options.token=options.readToken;
+        if(chat&&context.readContext) {
+          if(!planningByRequest.has(context.readContext)) planningByRequest.set(context.readContext,new Map());
+          options.planningMemo=planningByRequest.get(context.readContext);
+        }
 
         return prepareCommand({kind,subject,reads:commandReads({db,scope,...options,
           // Read the same interval twice, while still fetching fresh records for revalidation.
@@ -251,7 +266,7 @@ export async function commandReadRoute({request,url,db,scope,fetcher,readToken,m
     const reads=commandReads({db,scope,readToken,memorySearch,changes:createChangeReader({db,scope,fetcher,token:readToken})});
     const result=await prepareCommand({kind:'ask',reads,subject:ask});
     return {status:200,body:result?{state:'READY',sources:result.sources,coverage:result.coverage,
-      ...(result.recordedReply?{presentation:result.recordedReply}:{}),
+      ...(result.recordedReply||result.documentLocations?{presentation:{...result.recordedReply,sources:presentChatSources(result)}}:{}),
       input:{evidence:result.input.evidence,metrics:result.input.metrics}}:{state:'SOURCE_UNAVAILABLE'}};
   }
   if(request.method!=='GET') return {status:405,body:{state:'INVALID_REQUEST'}};
