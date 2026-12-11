@@ -131,7 +131,10 @@ test('Command Center navigation and owner Memory controls work through a real de
   await capture('ask-ecc-desktop');
   await page.keyboard.press('Escape');
   await dialog.waitFor({state:'hidden'});
-  assert.equal(await page.getByRole('button',{name:/Ask ECC/}).evaluate(node=>document.activeElement===node),true);
+  // Waiting for the dialog to hide can finish before its queued close event.
+  const returnFocus=page.getByRole('button',{name:/Ask ECC/});
+  await returnFocus.and(page.locator(':focus')).waitFor({timeout:3000});
+  assert.equal(await returnFocus.evaluate(node=>document.activeElement===node),true);
   await page.keyboard.press('Alt+k');
   await dialog.getByRole('link',{name:'Synthetic delivery'}).click();
   await page.getByRole('heading',{name:'Project intelligence',exact:true}).waitFor();
