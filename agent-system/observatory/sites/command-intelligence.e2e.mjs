@@ -1,0 +1,157 @@
+import assert from 'node:assert/strict';
+import {mkdir,readdir,readFile} from 'node:fs/promises';
+import {join} from 'node:path';
+import test from 'node:test';
+import {chromium} from 'playwright';
+import {applyMigrations,openPartition} from './sqlite-runtime.mjs';
+import {startStage} from './staging-fixture.mjs';
+
+const firstLesson='lesson_'+'a'.repeat(32);
+const nextLesson='lesson_'+'b'.repeat(32);
+const verifierId='11111111-1111-4111-8111-111111111111';
+const projectId='11111111-1111-4111-8111-111111111121';
+
+test('Command Center navigation and owner Memory controls work through a real desktop and mobile browser',async t=>{
+  const part=openPartition(':memory:');
+  t.after(()=>part.sqlite.close());
+  applyMigrations(part.sqlite);
+  part.sqlite.prepare('INSERT INTO application_partition VALUES (1,?,?,?)').run('aetherwake','synthetic/observatory','engineering');
+  const dist=new URL('../dist/',import.meta.url);
+  const assets={'/':{type:'text/html',content:await readFile(new URL('index.html',dist),'utf8')}};
+  for(const file of await readdir(new URL('assets/',dist))){
+    assets['/assets/'+file]={type:file.endsWith('.css')?'text/css':'text/javascript',content:await readFile(new URL('assets/'+file,dist),'utf8')};
+  }
+  const browser=await chromium.launch({headless:true,executablePath:process.env.OBSERVATORY_BROWSER_EXECUTABLE});
+  t.after(()=>browser.close());
+  const stage=await startStage(part,{assets});
+  t.after(()=>stage.close());
+  const created=await stage.run('/api/projects',{op:'create',id:projectId,fields:{name:'Synthetic delivery',objective:'Prove scoped command center evidence'}});
+  assert.equal(created.status,201);
+  const milestoneId=crypto.randomUUID();
+  const dependencyProject=crypto.randomUUID();
+  assert.equal((await stage.run('/api/projects',{op:'create',id:dependencyProject,fields:{name:'Evidence services',objective:'Provide independently verified receipts'}})).status,201);
+  assert.equal((await stage.run('/api/projects',{op:'milestone',id:dependencyProject,milestone_id:milestoneId,status:'integrated',
+    name:'Signed release receipt',acceptance:'Independent evidence recorded'})).status,201);
+  const registration=await stage.run('/api/projects',{op:'register_task',id:projectId,operation_id:crypto.randomUUID(),
+    fields:{title:'Synthetic protected rollout',objective:'Follow verified rollout gates',primary:'backend',profile_id:'backend',criteria:['Observe the receipt']}});
+  assert.equal(registration.status,201,JSON.stringify(registration.body));
+  const taskId=registration.body.task.id;
+  assert.equal((await stage.run('/api/projects',{op:'milestone_gate',id:projectId,task_id:taskId,milestone_id:milestoneId})).status,200);
+  assert.equal((await stage.run('/api/task-engine/v1',{op:'command',task_id:taskId,operation_id:crypto.randomUUID(),
+    expected_version:1,action:{type:'admit',executor:'codex'}})).status,200);
+  const at=new Date(Date.now()-120_000).toISOString();
+  part.sqlite.prepare("INSERT INTO integration_runs VALUES ('synthetic-staging-owner','live',?,?,?,? ,45,'blocked',1,?,?,?)")
+    .run(crypto.randomUUID(),taskId,crypto.randomUUID(),'a'.repeat(40),at,
+      JSON.stringify({evidence:{reason:'permission'}}),JSON.stringify({operation_id:crypto.randomUUID(),at,kind:'inspect',state:'blocked'}));
+  part.sqlite.prepare("INSERT INTO integration_runs VALUES ('synthetic-staging-owner','live',?,?,?,? ,46,'merged',1,?,?,?)")
+    .run(crypto.randomUUID(),taskId,crypto.randomUUID(),'b'.repeat(40),at,
+      JSON.stringify({evidence:{merged_sha:'c'.repeat(40)}}),JSON.stringify({operation_id:crypto.randomUUID(),at,kind:'inspect',state:'merged'}));
+  const page=await browser.newPage({viewport:{width:1330,height:950},reducedMotion:'reduce',extraHTTPHeaders:{authorization:'Bearer '+stage.proof}});
+  page.setDefaultTimeout(8000);
+  const artifactPath=process.env.ECC_COMMAND_CAPTURE;
+  if(artifactPath)await mkdir(artifactPath,{recursive:true});
+  async function capture(name) {if(artifactPath)await page.screenshot({path:join(artifactPath,name+'.png'),animations:'disabled'});}
+  const pageErrors=[];
+  page.on('pageerror',error=>pageErrors.push(error.message));
+  let inference=0;
+  await page.route('**/api/intelligence',route=>{
+    inference++;
+    return route.fulfill({json:{state:'NOT_CONFIGURED'}});
+  });
+  const mutations=[];
+  const lessons=[
+    {id:firstLesson,version:1,status:'proposed',repository:'synthetic/observatory',signature:'CI runner expired',
+      symptoms:['Synthetic runner lost its lease'],resolution:'A replacement runner was started',confidence:'unverified',
+      created_at:'2026-12-10T20:00:00Z',applicability:{component:'CI runner'},contraindications:[],
+      evidence:[{id:verifierId,kind:'failure',href:'#verifier/run/'+verifierId,revision:'a'.repeat(40)}]},
+    {id:nextLesson,version:1,status:'corroborated',repository:'synthetic/observatory',signature:'CI runner expired',
+      symptoms:['Replacement runner recorded a pass'],confidence:'resolution_observed',created_at:'2026-12-10T20:00:00Z',
+      last_validated_at:'2026-12-10T21:00:00Z'},
+  ];
+  // Contract fixture for the peer Memory package. Owner and project requests above use the actual Worker.
+  await page.route('**/api/engineering-memory/v1**',async route=>{
+    const request=route.request(),params=new URL(request.url()).searchParams;
+    if(request.method()==='POST'){
+      const body=request.postDataJSON();
+      mutations.push(body);
+      const lesson=lessons.find(item=>item.id===body.id);
+      if(!lesson||lesson.version!==body.expected_version)return route.fulfill({status:409,json:{}});
+      if(body.op==='review_lesson'){
+        lesson.version++;
+        lesson.applicability=body.applicability;
+      }
+      if(body.op==='revoke_lesson'){
+        lesson.version++;
+        lesson.status='revoked';
+      }
+      return route.fulfill({json:{lesson}});
+    }
+    if(params.has('id'))return route.fulfill({json:{lesson:lessons.find(item=>item.id===params.get('id'))}});
+    return route.fulfill({json:{lessons:lessons.filter(lesson=>(!params.get('status')||lesson.status===params.get('status'))&&
+      (!params.get('q')||lesson.signature.toLowerCase().includes(params.get('q').toLowerCase()))),coverage:{truncated:false}}});
+  });
+  await page.goto(stage.origin);
+  const briefing=page.getByRole('region').filter({has:page.getByRole('heading',{name:'Engineering briefing'})});
+  await page.getByRole('heading',{name:'Engineering briefing',exact:true}).waitFor();
+  await page.getByText('Needs attention',{exact:true}).waitFor();
+  await page.getByText('Authorization',{exact:true}).waitFor();
+  await capture('overview-desktop');
+  assert.equal(inference,0);
+  await page.getByText('Overnight recap',{exact:true}).click();
+  await page.getByRole('button',{name:'Read selected interval',exact:true}).click();
+  await page.getByRole('button',{name:'Explain outcomes',exact:true}).waitFor();
+  assert.equal(inference,0);
+
+  await page.keyboard.press('Alt+k');
+  const dialog=page.getByRole('dialog',{name:'Ask ECC'});
+  await dialog.waitFor();
+  assert.equal(await page.getByLabel('Engineering question').evaluate(node=>document.activeElement===node),true);
+  await page.getByLabel('Engineering question').fill('Show projects');
+  await dialog.getByRole('button',{name:'Ask',exact:true}).click();
+  await dialog.getByText('Observed records',{exact:true}).waitFor();
+  await dialog.getByRole('link',{name:'Synthetic delivery'}).waitFor();
+  await capture('ask-ecc-desktop');
+  await page.keyboard.press('Escape');
+  await dialog.waitFor({state:'hidden'});
+  assert.equal(await page.getByRole('button',{name:/Ask ECC/}).evaluate(node=>document.activeElement===node),true);
+  await page.keyboard.press('Alt+k');
+  await dialog.getByRole('link',{name:'Synthetic delivery'}).click();
+  await page.getByRole('heading',{name:'Project intelligence',exact:true}).waitFor();
+  await page.getByRole('button',{name:'Suggest next actions',exact:true}).waitFor();
+  await page.getByText('Synthetic protected rollout has prerequisites to clear.',{exact:true}).waitFor();
+  assert.equal(await page.getByRole('link',{name:'Signed release receipt',exact:true}).getAttribute('href'),'#projects/'+dependencyProject);
+  await page.getByRole('heading',{name:'Synthetic delivery',exact:true}).scrollIntoViewIfNeeded();
+  await capture('project-desktop');
+  assert.equal(inference,1);
+
+  await page.setViewportSize({width:390,height:844});
+  await page.getByRole('button',{name:'Engineering Memory',exact:true}).click();
+  await page.getByRole('heading',{name:'Engineering lessons',exact:true}).waitFor();
+  await page.getByLabel('Search lessons').fill('CI runner');
+  await page.getByRole('button',{name:'Search',exact:true}).click();
+  await page.getByText('Corroborated',{exact:true}).last().waitFor();
+  await page.getByRole('heading',{name:'Engineering lessons',exact:true}).scrollIntoViewIfNeeded();
+  await capture('memory-search-mobile');
+  await page.getByRole('link',{name:/Synthetic runner lost its lease/}).click();
+  await page.getByRole('heading',{name:'Original symptoms'}).waitFor();
+  await page.getByRole('heading',{name:'Synthetic runner lost its lease',exact:true}).scrollIntoViewIfNeeded();
+  await capture('memory-lesson-mobile');
+  await page.getByRole('link',{name:'Open Verifier receipt'}).waitFor();
+  await page.getByText('Review applicability and retention',{exact:true}).click();
+  await page.getByLabel('Runtime',{exact:true}).fill('Node 22');
+  await page.getByRole('button',{name:'Save lesson review',exact:true}).click();
+  await page.getByText('Lesson updated.',{exact:true}).waitFor();
+  assert.equal(mutations.at(-1).expected_version,1);
+  assert.equal(mutations.at(-1).applicability.runtime,'Node 22');
+  await page.getByRole('button',{name:'Revoke lesson',exact:true}).click();
+  await page.getByRole('button',{name:'Confirm',exact:true}).scrollIntoViewIfNeeded();
+  await capture('memory-confirm-mobile');
+  await page.getByRole('button',{name:'Confirm',exact:true}).click();
+  await page.getByText('Revoked',{exact:true}).waitFor();
+  assert.equal(mutations.at(-1).expected_version,2);
+  await capture('memory-mobile');
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
+  assert.deepEqual(pageErrors,[]);
+  assert.equal(await briefing.count(),0);
+});
+

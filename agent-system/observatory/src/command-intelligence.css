@@ -1,0 +1,161 @@
+.ecc-ask-trigger,
+.ecc-command-row,
+.ecc-memory-detail-heading {
+  display: flex;
+  align-items: center;
+  gap: .6rem;
+}
+.ecc-ask-trigger kbd {
+  border: 1px solid rgba(145, 190, 208, .3);
+  border-radius: .28rem;
+  padding: .1rem .3rem;
+  font: inherit;
+  font-size: .7rem;
+  white-space: nowrap;
+}
+.ecc-ask-dialog {
+  width: min(44rem, calc(100% - 2rem));
+  max-height: min(82dvh, 48rem);
+  overflow: auto;
+  border: 1px solid rgba(140, 199, 218, .34);
+  border-radius: 1rem;
+  padding: clamp(.9rem, 3vw, 1.65rem);
+  color: inherit;
+  background: #10202d;
+  box-shadow: 0 25px 75px rgba(0,0,0,.55);
+}
+.ecc-ask-dialog::backdrop { background: rgba(2, 9, 15, .76); }
+.ecc-ask-dialog header {
+  display: flex;
+  justify-content: space-between;
+  align-items: start;
+  gap: 1rem;
+  margin-bottom: 1rem;
+}
+.ecc-ask-dialog h2,
+.ecc-ask-dialog header p { margin: 0 0 .35rem; }
+.ecc-ask-dialog form label { display: block; margin-bottom: .35rem; }
+.ecc-ask-dialog input { flex: 1; min-width: 0; }
+.ecc-command-wrap { flex-wrap: wrap; }
+.ecc-ask-dialog .ecc-command-wrap { margin-top: .8rem; }
+.ecc-command-fields {
+  display: flex;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: .65rem;
+  margin: .7rem 0;
+}
+.ecc-command-fields label,
+.ecc-command-editor,
+.ecc-memory-form label {
+  display: grid;
+  gap: .3rem;
+  min-width: 0;
+}
+.ecc-command-fields label { flex: 1 1 9rem; }
+.ecc-ask-dialog input,
+.ecc-command-fields input,
+.ecc-command-fields select,
+.ecc-command-editor textarea,
+.ecc-memory-form input,
+.ecc-memory-form textarea {
+  color: inherit;
+  border: 1px solid rgba(140, 199, 218, .3);
+  border-radius: .45rem;
+  min-height: 2.35rem;
+  padding: .5rem .65rem;
+  background: rgba(4, 13, 22, .72);
+  font: inherit;
+  color-scheme: dark;
+  width: 100%;
+}
+.ecc-command-editor { margin: .8rem 0; }
+.ecc-command-editor textarea { resize: vertical; }
+.ecc-command-analysis,
+.ecc-command-sources,
+.ecc-engineering-term {
+  margin: .75rem 0;
+  color: inherit;
+  overflow-wrap: anywhere;
+}
+.ecc-command-sources summary,
+.ecc-engineering-term summary {
+  cursor: pointer;
+  color: #a6deee;
+  width: fit-content;
+  max-width: 100%;
+}
+.ecc-command-sources ul,
+.ecc-command-analysis ul,
+.ecc-memory-workspace ul {
+  padding-left: 1.1rem;
+}
+.ecc-command-sources li,
+.ecc-command-analysis li { margin: .35rem 0; }
+.ecc-command-sources li small,
+.ecc-command-analysis small { display: block; color: #a6bbc7; }
+.ecc-command-counters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit,minmax(7rem,1fr));
+  margin: .55rem 0;
+  gap: .4rem;
+}
+.ecc-command-counters div {
+  min-width: 0;
+  border-inline-start: 2px solid rgba(123,199,213,.36);
+  padding: .35rem .55rem;
+}
+.ecc-command-counters dt { font-size: .78rem; color: #a6bbc7; }
+.ecc-command-counters dd { margin: 0; font-size: 1.3rem; }
+.ecc-briefing-layout {
+  display: grid;
+  grid-template-columns: minmax(0,2fr) minmax(0,1fr);
+  gap: 1.3rem;
+}
+.ecc-command-outcomes,
+.ecc-memory-evidence,
+.ecc-memory-lessons {
+  list-style: none;
+  padding: 0 !important;
+}
+.ecc-command-outcomes li,
+.ecc-memory-evidence li,
+.ecc-memory-lessons li {
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid rgba(145, 190, 208, .17);
+  padding: .5rem 0;
+}
+.ecc-command-outcomes li { display: flex; flex-wrap: wrap; gap: .35rem .6rem; }
+.ecc-command-outcomes li > span { color: #a6bbc7; font-size: .88rem; }
+.ecc-command-control { min-width: 0; }
+.ecc-memory-workspace { display: grid; gap: .8rem; }
+.ecc-memory-workspace .panel h2 { overflow-wrap: anywhere; }
+.ecc-memory-detail-heading { flex-wrap: wrap; color: #a6bbc7; font-size: .88rem; }
+.ecc-memory-lessons a,
+.ecc-memory-evidence li { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem .75rem; }
+.ecc-memory-lessons small { display: block; margin-top: .25rem; color: #a6bbc7; }
+.ecc-lesson-state {
+  padding: .15rem .45rem;
+  border-radius: .3rem;
+  border: 1px solid rgba(145, 190, 208, .35);
+  color: #c3d9e2;
+  font-size: .76rem;
+}
+.ecc-lesson-corroborated { color: #a8e1bd; border-color: #507e60; }
+.ecc-lesson-proposed { color: #edd2a2; border-color: #8a7147; }
+.ecc-lesson-revoked,.ecc-lesson-deleted { color: #efbeaf; border-color: #956e65; }
+.ecc-memory-form { display: grid; gap: .65rem; margin-top: .55rem; }
+.ecc-memory-form button { justify-self: start; }
+.ecc-memory-properties { display: flex; flex-wrap: wrap; gap: .5rem 1rem; }
+.ecc-memory-properties dd { margin: 0; }
+.ecc-memory-properties dt { color: #a6bbc7; text-transform: capitalize; }
+.ecc-memory-confirm { flex-wrap: wrap; }
+
+@media (max-width: 650px) {
+  .ecc-ask-trigger kbd { display: none; }
+  .ecc-briefing-layout { grid-template-columns: minmax(0,1fr); gap: .55rem; }
+  .ecc-command-fields label { flex-basis: 8rem; }
+}
+
+.ecc-ask-dialog a, .ecc-command-outcomes a, .ecc-command-sources a, .ecc-memory-workspace .panel a { color: #a6deee; }
+.ecc-briefing-layout a { color: #a6deee; }

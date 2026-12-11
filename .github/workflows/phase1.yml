@@ -28,6 +28,7 @@ jobs:
         run: |
           npm test
           npm run test:sites
+          node --test sites/command-intelligence.test.mjs
           node --test ../../tests/agent-journal-export.test.mjs ../../scripts/agent/codex-cloud-modern-adapter.test.mjs ../../scripts/agent/ecc-cloud-worker.test.mjs ../../scripts/agent/ecc-verifier-worker.test.mjs ../../scripts/agent/ecc-verifier-custody.test.mjs ../../scripts/agent/observatory-task-title.test.mjs ../../scripts/agent/observatory-task-worker-sparse.test.mjs
       - name: Build configured shared Worker and React assets
         env:
@@ -39,4 +40,4 @@ jobs:
       - name: Exercise Task, Merge, Projects and Verifier workspaces
         env:
           OBSERVATORY_ENGINE_E2E: '1'
-        run: node --test task-workspace.e2e.mjs sites/staging-browser.e2e.mjs verifier-workspace.e2e.mjs verifier-run-profile.e2e.mjs sites/verifier-operations.e2e.mjs delivery-settings.e2e.mjs
+        run: node --test task-workspace.e2e.mjs sites/staging-browser.e2e.mjs verifier-workspace.e2e.mjs verifier-run-profile.e2e.mjs sites/verifier-operations.e2e.mjs delivery-settings.e2e.mjs sites/command-intelligence.e2e.mjs

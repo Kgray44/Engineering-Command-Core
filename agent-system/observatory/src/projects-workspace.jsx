@@ -15,6 +15,8 @@ const milestoneStages = ['planned', 'verified', 'integrated', 'accepted'];
 const number = value => value === null || value === undefined ? 'Unavailable' : value.toLocaleString();
 const object = form => Object.fromEntries(new FormData(form));
 
+import {ProjectInsight} from './command-intelligence.jsx';
+
 export async function projectRequest(body, headers = {}, { id, signal } = {}) {
   const response = await fetch('/api/projects' + (id ? '/' + id : ''), {
     method: body ? 'POST' : 'GET', cache: 'no-store',
@@ -459,6 +461,7 @@ export function ProjectsWorkspace({ projectId, headers, Panel, Status, Metric, D
           </Panel>
         </StickySectionAside>
       </div>
+      <ProjectInsight detail={project} headers={headers} Panel={Panel} refreshVersion={refreshVersion}/>
       <Panel id="project-subprojects" title="Subprojects" right={project.status !== 'archived' &&
         <button className="quiet-button" type="button" aria-expanded={addingSubproject} onClick={() => setAddingSubproject(!addingSubproject)}>
           {addingSubproject ? 'Close subproject form' : 'New subproject'}

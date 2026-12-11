@@ -1,0 +1,92 @@
+const taskPattern = 'task_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}';
+const zoneTime = /^[0-2]\d:[0-5]\d$/;
+const eventKinds = ['completed','verified','merged','repairing','recovered','failed','interrupted','blocked','owner','security','authorization','policy'];
+const priority = { security:0, authorization:1, policy:2, owner:3, blocked:4, failed:5, interrupted:6, repairing:7, recovered:8, verified:9, merged:10, completed:11 };
+
+export function briefingWindow({date,start,end,timezone}) {
+  if (!/^\d{4}-\d\d-\d\d$/.test(date) || !Number.isFinite(Date.parse(date)) ||
+      new Date(date).toISOString().slice(0,10)!==date || ![start,end].every(v=>zoneTime.test(v) && v.slice(0,2)<'24') ||
+      typeof timezone!=='string' || timezone.length>80) throw new RangeError('Enter a valid date, time and timezone.');
+  const clock = new Intl.DateTimeFormat('en-CA',{timeZone:timezone,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',hourCycle:'h23'});
+  const midnight = Date.parse(date);
+  function wallTime(ms) {
+    const parts = Object.fromEntries(clock.formatToParts(ms).map(({type,value})=>[type,value]));
+    return Date.parse(parts.year+'-'+parts.month+'-'+parts.day+'T'+parts.hour+':'+parts.minute+':00Z');
+  }
+  function resolve(day, time, isEnd) {
+    const target = Date.parse(new Date(day).toISOString().slice(0,10)+'T'+time+':00Z');
+    const offsets = new Set([-36,-12,0,12,36].map(hour=>{
+      const stamp=target+hour*3_600_000;
+      return wallTime(stamp)-stamp;
+    }));
+    const matches = [...offsets].map(offset=>target-offset).filter(ms=>wallTime(ms)===target).sort((a,b)=>a-b);
+    if (!matches.length) throw new RangeError('The selected local time does not occur on this date.');
+    return new Date(isEnd?matches.at(-1):matches[0]).toISOString();
+  }
+  return {start:resolve(midnight,start,false),end:resolve(midnight+(end<=start?86_400_000:0),end,true),timezone:clock.resolvedOptions().timeZone};
+}
+
+export function summarizeEvents(events, interval) {
+  const unique = new Map();
+  for (const item of events) {
+    if (!eventKinds.includes(item.kind) || item.at<interval.start || item.at>=interval.end) continue;
+    const key = item.kind+'|'+item.subject;
+    if (!unique.has(key) || unique.get(key).at<item.at) unique.set(key,item);
+  }
+  const sorted = [...unique.values()].sort((a,b)=>b.at.localeCompare(a.at)||a.id.localeCompare(b.id));
+  return {
+    counts:Object.fromEntries(eventKinds.map(kind=>[kind,sorted.filter(item=>item.kind===kind).length])),
+    events:sorted.slice(0,36),
+    truncated:sorted.length>36,
+  };
+}
+
+export function groupAttention(events) {
+  const groups = new Map();
+  for (const item of new Map(events.filter(event=>Object.hasOwn(priority,event.kind)).map(event=>[event.id,event])).values()) {
+    const mandatory = priority[item.kind]<=3;
+    const key = mandatory ? item.id : item.kind+'|'+item.subject;
+    const prior = groups.get(key);
+    const latest = !prior || prior.at<item.at ? item : prior;
+    groups.set(key,{...latest,groupId:key,mandatory,count:(prior?.count??0)+1});
+  }
+  return [...groups.values()].sort((a,b)=>priority[a.kind]-priority[b.kind]||b.at.localeCompare(a.at)||a.id.localeCompare(b.id));
+}
+
+export function projectRecommendations({project,tasks=[],milestones=[]}) {
+  const planned = new Set(['planned','admitted','queued','scheduled','pending','proposed','paused']);
+  const result = [];
+  for (const task of tasks) {
+    if (task.blockers?.length || task.state==='blocked') result.push({ kind:'prerequisite', text:(task.title??task.id)+' has prerequisites to clear.', taskId:task.id, blockers:task.blockers??[] });
+  }
+  for (const task of tasks) {
+    if (task.blockers?.length) continue;
+    if (project.status==='active' && task.state==='ready') result.push({ kind:'ready', text:(task.title??task.id)+' is ready in the current plan.', taskId:task.id });
+    else if (planned.has(task.state)) result.push({ kind:'planned',text:(task.title??task.id)+' is already tracked in the plan.',taskId:task.id });
+  }
+  for (const item of milestones.filter(item=>item.status==='verified'||item.status==='integrated')) {
+    result.push({kind:'owner',text:item.name+' has reached '+item.status+'; inspect its acceptance requirements.',milestoneId:item.id});
+  }
+  return result.slice(0,12);
+}
+
+export function selectAskOperations(question, context={}) {
+  const result=[];
+  const add=(kind,id)=>{ if(!result.some(item=>item.kind===kind&&item.id===id)) result.push(id?{kind,id}:{kind}); };
+  const tasks = [...new Set(question.toLowerCase().match(new RegExp('\\b'+taskPattern+'\\b','g'))??[])].slice(0,2);
+  if (!tasks.length && new RegExp('^'+taskPattern+'$').test(context.taskId??'')) tasks.push(context.taskId);
+  for (const task of tasks) for (const kind of ['task','verification','delivery']) add(kind,task);
+  if (context.projectId) add('project',context.projectId);
+  const exactRun = /\b(?:ci\s+run|run)\s+#?([1-9]\d{0,14})\b/i.exec(question)?.[1];
+  if (exactRun) add('run',exactRun);
+  const exactPull = /\b(?:pr|pull request)\s+#?([1-9]\d{0,14})\b/i.exec(question)?.[1];
+  if (exactPull) add('pull',exactPull);
+  if (/\b(memory|before|recurr\w*|repeat\w*|lessons?|encounter\w*)\b/i.test(question)) add('memory');
+  if (/\b(projects?|subproject|portfolio|milestone|dependencies|blocking)\b/i.test(question)) add('projects');
+  if (/\b(overnight|completed|recent|merged|worker\w*|active|approval|investigate|recover\w*|since)\b/i.test(question)) add('overview');
+  if (/\b(ci|commit\w*|pull request\w*|changed|runs?|performance)\b/i.test(question)) add('repository');
+  if (!tasks.length && /\b(task\w*|related|failure\w*|block\w*)\b/i.test(question)) add('task-search');
+  if (!result.length) { add('task-search'); add('overview'); }
+  return result.slice(0,8);
+}
+

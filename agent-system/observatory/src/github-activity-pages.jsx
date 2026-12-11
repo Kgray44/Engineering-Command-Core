@@ -26,6 +26,8 @@ function duration(start, end) {
   return minutes ? `${minutes}m ${seconds % 60}s` : `${seconds}s`;
 }
 
+import {EngineeringTerm,PullIntelligence} from './command-intelligence.jsx';
+
 export function GitHubActivityList({ kind, group, filters, setFilters, ui, ci }) {
   const { Metric, Panel, Rise, Status } = ui;
   const items = group?.items ?? EMPTY;
@@ -125,7 +127,7 @@ function PullDetails({ detail, Panel, Rise, Status }) {
         ['Closed', stamp(detail.closed_at)], ['Merged', stamp(detail.merged_at)],
         ['Base branch', branch(detail.base)], ['Base revision', sha(detail.base)],
         ['Head branch', branch(detail.head)], ['Head revision', sha(detail.head)],
-        ['Merge revision', detail.merge_commit_sha ? <code>{detail.merge_commit_sha}</code> : 'Unavailable'],
+        ['Merge revision', detail.merge_commit_sha ? <a className="mono" href={'#commits/'+detail.merge_commit_sha}>{detail.merge_commit_sha}</a> : 'Unavailable'],
         ['Assignees', names(detail.assignees)], ['Requested reviewers', names(detail.requested_reviewers)],
         ['Requested teams', names(detail.requested_teams)], ['Labels', names(detail.labels)],
         ['Milestone', text(detail.milestone?.title ?? detail.milestone)],
@@ -136,6 +138,10 @@ function PullDetails({ detail, Panel, Rise, Status }) {
       ['Changed files', detail.changed_files], ['Additions', detail.additions], ['Deletions', detail.deletions],
       ['Commits', detail.commits], ['Comments', detail.comments], ['Review comments', detail.review_comments]
     ]}/></Panel></Rise>
+    {detail.commit_items?.length>0&&<Rise><Panel title="Commits">
+      <SectionCoverage status={detail.commits_status} observedAt={detail.commits_observed_at} reason={detail.commits_reason}/>
+      <ul className="github-meta-list">{detail.commit_items.map(item=><li key={item.revision}><a className="mono" href={'#commits/'+item.revision}>{item.revision}</a><small>{stamp(item.committed_at)}</small></li>)}</ul>
+    </Panel></Rise>}
     {detail.body && <Rise><Panel title="Description"><p className="github-description">{detail.body}</p>
       {detail.body_truncated && <p className="low">Full description available on GitHub.</p>}</Panel></Rise>}
     {(Array.isArray(detail.files) || detail.files_status) && <Rise><Panel title="Changed files">
@@ -241,6 +247,9 @@ function ActivityDetails({ kind, id, group, headers, live, ui, investigation }) 
         : <>{response.status === 'stale' ? 'Cached · ' : ''}{response.observed_at ? 'Last successful refresh ' + stamp(response.observed_at) : ''}{response.reason && ' ' + response.reason}</>}</p>
       {live && response && <button className="quiet-button" type="button" onClick={() => setRefresh(value => value + 1)}>Refresh details</button>}
     </Panel></Rise>
+    {detail?.kind === 'pull' && <PullIntelligence detail={detail} headers={headers} Panel={Panel}
+      isCurrent={response?.status==='available'||response?.status==='partial'}/>}
+    {detail?.kind === 'run' && <EngineeringTerm value={detail.conclusion}/>}
     {detail?.kind === 'pull' && <PullDetails detail={detail} Panel={Panel} Rise={Rise} Status={Status}/>}
     {detail?.kind === 'run' && <RunDetails detail={detail} Panel={Panel} Rise={Rise} Status={Status}
       controls={<CIControls key={detail.id + ':' + detail.attempt} run={detail}

@@ -12,7 +12,7 @@ function metric(event, name, source, unit) {
     Number.isSafeInteger(row.value) && row.value >= 0 ? row.value : null;
 }
 
-function readTurn(event) {
+export function readObservedTurnUsage(event) {
   const tokens = suffix => metric(event, 'provider_' + suffix, TURN_SOURCE, 'tokens');
   const inputTokens = tokens('input_tokens');
   const outputTokens = tokens('output_tokens');
@@ -30,7 +30,7 @@ function readTurn(event) {
 }
 
 function observed(turns) {
-  const totals = Object.fromEntries(Object.keys(readTurn({})).map(key => [key, null]));
+  const totals = Object.fromEntries(Object.keys(readObservedTurnUsage({})).map(key => [key, null]));
   const samples = Object.fromEntries(Object.keys(totals).map(key => [key, 0]));
   for (const turn of turns) {
     for (const [key, value] of Object.entries(turn)) {
@@ -120,7 +120,7 @@ export function accountEngineeringTokens({ tasks, attempts, events, days, cutoff
       span.requested ||= metric(event, 'provider_stream_requested', STREAM_SOURCE, 'boolean') === 1;
     }
     if (event.kind === 'span_end') span.ends.push({at,event});
-    if (isTurn) span.turns.push({at,values:readTurn(event)});
+    if (isTurn) span.turns.push({at,values:readObservedTurnUsage(event)});
   }
 
   const allTurns = [], taskGroups = new Map(), modelGroups = new Map(), dayGroups = new Map();
