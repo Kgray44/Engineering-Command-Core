@@ -1,5 +1,5 @@
 const evidencePath='/api/verifier/v1/intelligence';
-const analysisPath='/api/intelligence/v1';
+const analysisPath='/api/intelligence';
 
 export const evidenceUrl = ({runId,taskId,compareTo,imageId}) => {
   const params=new URLSearchParams();

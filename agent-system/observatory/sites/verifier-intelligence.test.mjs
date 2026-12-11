@@ -64,5 +64,7 @@ test('completion only credits canonical, exact-revision delivery and owner facts
   assert.equal(recap.delivery.merge.revision,'f'.repeat(40));
   assert.equal(recap.delivery.deployment,null);
   assert.equal(recap.ownerAcceptance.state,'accepted');
-  assert.equal(domain.completionFacts({...review, current:false},state).ownerAcceptance.state,'unavailable');
+  assert.equal(domain.completionFacts({...review,current:false},state).ownerAcceptance.state,'accepted');
+  state.engine.attempts.push({id:'attempt-2',candidate_revision:'0'.repeat(40)});
+  assert.equal(domain.completionFacts(review,state).ownerAcceptance.state,'unavailable');
 });

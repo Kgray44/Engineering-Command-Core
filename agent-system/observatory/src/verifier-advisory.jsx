@@ -1,4 +1,4 @@
-import React, {useEffect,useState} from 'react';
+import React, {useEffect,useRef,useState} from 'react';
 import {Copy} from 'lucide-react';
 import {readIntelligenceSettings,requestVerificationAnalysis} from './verifier-intelligence-client.mjs';
 
@@ -58,11 +58,12 @@ function AdvisoryValue({result}) {
   </>;
 }
 
-export function VerifierAdvisory({capability, subject, headers, action, onReady, onInspect, enabled=true}) {
+export function VerifierAdvisory({capability, subject, headers, action, onReady, onInspect, enabled=true, requiresMock=false, beforeAction}) {
   const [state,setState]=useState({status:'checking'});
   const [busy,setBusy]=useState(false);
   const [message,setMessage]=useState('');
   const [feedback,setFeedback]=useState('');
+  const actionRequest=useRef(null);
   const selection=JSON.stringify(subject);
   const cacheKey='ecc.verifier-result:'+(headers?.['x-observatory-verification']??'live')+':'+capability+':'+selection;
   useEffect(()=>{
@@ -76,6 +77,10 @@ export function VerifierAdvisory({capability, subject, headers, action, onReady,
       if (controller.signal.aborted) return;
       if (!value?.capabilities?.some(item=>item.id===capability) || !value.configured) {
         setState({status:'off',message:messages.NOT_CONFIGURED});
+        return;
+      }
+      if (requiresMock && !value.synthetic) {
+        setState({status:'off',message:'Synthetic screenshots are available for local inspection and mock analysis.'});
         return;
       }
       if (!value.settings?.enabled || !value.settings.consent ||
@@ -103,14 +108,17 @@ export function VerifierAdvisory({capability, subject, headers, action, onReady,
     }).catch(()=>{
       if (!controller.signal.aborted) setState({status:'off',message:'Intelligence is temporarily unavailable.'});
     });
-    return ()=>controller.abort();
-  },[capability,cacheKey,headers]); // The cache key changes with the exact evidence selection.
+    return ()=>{controller.abort();actionRequest.current?.abort();};
+  },[capability,cacheKey,headers,requiresMock]); // The cache key changes with the exact evidence selection.
 
   async function analyze(regenerate) {
+    const controller=new AbortController();
+    actionRequest.current=controller;
     setBusy(true); setMessage(''); setFeedback('');
     try {
       const result=await requestVerificationAnalysis({op:'analyze',capability,subject,
-        ...(regenerate?{operationId:crypto.randomUUID()}:{})},headers);
+        ...(regenerate?{operationId:crypto.randomUUID()}:{})},headers,controller.signal);
+      if (controller.signal.aborted) return;
       if (result.state==='READY') {
         remember(cacheKey,result.id);
         setState({status:'available',result});
@@ -123,8 +131,8 @@ export function VerifierAdvisory({capability, subject, headers, action, onReady,
           onReady?.(null);
         }
       }
-    } catch { setMessage('Could not load the analysis. Try again.'); }
-    finally { setBusy(false); }
+    } catch { if (!controller.signal.aborted) setMessage('Could not load the analysis. Try again.'); }
+    finally { if (!controller.signal.aborted) setBusy(false); }
   }
 
   async function copy() {
@@ -144,6 +152,7 @@ export function VerifierAdvisory({capability, subject, headers, action, onReady,
 
   const result=state.result;
   return <div className="vi-advisory">
+    {state.status==='available' && beforeAction}
     <div className="vi-actions">
       {state.status==='available' && <button type="button" className="quiet-button"
         disabled={busy||!subject||!enabled} onClick={()=>analyze(Boolean(result))}>

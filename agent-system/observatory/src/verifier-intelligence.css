@@ -25,6 +25,10 @@
 .vi-selection, .vi-form { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,14rem),1fr)); gap: .65rem; }
 .vi-selection label, .vi-form label { min-width: 0; display: grid; gap: .3rem; }
 .vi-form :is(input,select), .vi-selection select { min-width: 0; max-width: 100%; }
+.vi-panel select, .vi-form input:not([type="checkbox"]) {
+  min-height: 2.6rem; padding: .5rem .65rem; color: var(--ink);
+  border: 1px solid var(--border); border-radius: .45rem; background: var(--panel2);
+}
 .vi-form .vi-check, .vi-check { display: flex; gap: .55rem; align-items: baseline; }
 .vi-check input { flex: none; inline-size: auto; }
 .vi-wide { grid-column: 1 / -1; }

@@ -1,4 +1,5 @@
 import { isRevision } from './github.mjs';
+import { readLandedCIReceipts } from './landed-ci-receipts.mjs';
 import { operationId } from './proposal-controls.mjs';
 import { verifierQuery } from './verifier-queries.mjs';
 import { compareVerificationRuns, completionFacts, verificationCoverage, verificationIdentity } from './verifier-intelligence-data.mjs';
@@ -10,6 +11,9 @@ export const queryScope = scope => [scope.owner,scope.namespace,scope.repository
 
 export async function readVerificationRun(db, scope, id) {
   if (!validReviewId(id)) return null;
+  const binding=await db.prepare('SELECT 1 AS bound FROM application_partition WHERE singleton=1 AND application_id=? AND repository=?')
+    .bind(scope.applicationId,scope.repository).first();
+  if (!binding) return null;
   const params = new URLSearchParams({run_id:id});
   const result = await verifierQuery({db,...scope,params,dispatch:false});
   const review = result.status===200 ? result.body.review : null;
@@ -18,7 +22,7 @@ export async function readVerificationRun(db, scope, id) {
 
 export async function readCompletionState(db, scope, review) {
   const [proposal,delivery] = await Promise.all([
-    db.prepare(`SELECT record,engine FROM proposals WHERE owner_id=? AND namespace=? AND task_id=?
+    db.prepare(`SELECT task_id,record,engine FROM proposals WHERE owner_id=? AND namespace=? AND task_id=?
       AND json_extract(record,'$.repository')=?`).bind(scope.owner,scope.namespace,review.task_id,scope.repository).first(),
     db.prepare(`SELECT id,task_attempt_id,head_sha,state,pr_number,record FROM integration_runs WHERE
       owner_id=? AND namespace=? AND task_id=? AND task_attempt_id=? AND head_sha=?`)
@@ -27,7 +31,9 @@ export async function readCompletionState(db, scope, review) {
   if (!proposal) return null;
   const record = delivery ? JSON.parse(delivery.record) : null;
   const scopedDelivery = record?.repository===scope.repository ? [{...record,...delivery}] : [];
-  return completionFacts(review,{task:JSON.parse(proposal.record),engine:JSON.parse(proposal.engine),deliveries:scopedDelivery});
+  const landed=await readLandedCIReceipts({db,...scope,taskRows:[proposal]});
+  return completionFacts(review,{task:JSON.parse(proposal.record),engine:JSON.parse(proposal.engine),
+    deliveries:scopedDelivery,landedCI:landed.get(review.task_id)});
 }
 
 export async function readVerifierIntelligence(db, scope, {runId, taskId:task, compareTo}) {

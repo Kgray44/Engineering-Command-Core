@@ -80,7 +80,7 @@ function comparableTests(run) {
     const key = JSON.stringify([item.suite,item.criterion_id ?? item.objective_id ?? null,
       item.command ?? item.label ?? null]);
     const result = {id:item.id, suite:item.suite, status:item.status ?? item.outcome ?? null,
-      exit_code:item.exit_code ?? null, duration_ms:measured(item.duration_ms)};
+      exit_code:item.exit_code ?? null, duration_ms:measured(item.duration_ms), counts:item.counts ?? null};
     tests.set(key,tests.has(key) ? null : result);
   }
   return tests;
@@ -88,8 +88,8 @@ function comparableTests(run) {
 
 export function compareVerificationRuns(before, after) {
   if (!before || !after || before.id === after.id || before.repository !== after.repository ||
-      before.task_id !== after.task_id || !isRevision(before.revision) || !isRevision(after.revision)) {
-    return {compatible:false, reason:'Select two distinct verification runs from the same Task and repository.'};
+      before.task_id !== after.task_id || (before.requested_at != null && after.requested_at != null && before.requested_at > after.requested_at) || !isRevision(before.revision) || !isRevision(after.revision)) {
+    return {compatible:false, reason:'Select an earlier verification run from the same Task and repository.'};
   }
   const oldCriteria = byId(before.criteria), newCriteria = byId(after.criteria);
   const oldFindings = byId(before.findings), newFindings = byId(after.findings);
@@ -115,7 +115,8 @@ export function compareVerificationRuns(before, after) {
     const change = !old ? (sameScope && priorPass && next.status === 'failed' ? 'potential-regression' : 'new-finding') :
       !next ? resolution ? 'resolved' : 'not-reproduced' :
       !sameScope ? 'incomparable' : old.status === next.status ? 'persisting' : 'status-changed';
-    return {id, objective, change, before:old ?? null, after:next ?? null};
+    return {id, objective, change, before:old ?? null, after:next ?? null,
+      earlierObjective:oldCriteria.get(objective)?.status ?? null, selectedObjective:newCriteria.get(objective)?.status ?? null};
   });
   const oldTests = comparableTests(before), nextTests = comparableTests(after);
   const tests = unique([...oldTests.keys(),...nextTests.keys()]).sort(compareId).map(key=>{
@@ -131,32 +132,38 @@ export function compareVerificationRuns(before, after) {
     findings, criteria, tests, evidence};
 }
 
-export function completionFacts(review, {task,engine,deliveries = []} = {}) {
+export function completionFacts(review, {task,engine,deliveries = [],landedCI} = {}) {
   const latest = list(engine?.attempts).at(-1);
   const exact = attempt => attempt?.id===review.attempt_id && attempt.candidate_revision===review.revision;
   const attempt = list(engine?.attempts).find(exact);
   const run = deliveries.find(item=>item.task_attempt_id===review.attempt_id && item.head_sha===review.revision);
   const merged = run && ['merged','deployed'].includes(run.state) && isRevision(run.evidence?.merged_sha);
-  const accepted = exact(latest) && review.current === true;
+  const currentCandidate = exact(latest);
+  const deploymentRefs = list(engine?.links).filter(item=>item.kind==='deployment' && typeof item.uri==='string' &&
+    (item.revision===review.revision || (merged && item.revision===run.evidence.merged_sha)))
+    .slice(0,10).map(({uri,revision})=>({uri,revision}));
+  const workflowEvidence = run?.evidence?.observed_head===review.revision ? list(run.evidence.workflows) : [];
   const repairs = list(engine?.verifier_repairs).slice(-20).map(item=>({
     review_id:item.review_id, revision:item.revision, recorded_at:item.recorded_at ?? null,
   }));
   return {
     taskState:engine?.state ?? null,
-    candidate:{revision:review.revision, recorded:Boolean(attempt), state:attempt?.state ?? null,
+    candidate:{revision:review.revision, recorded:Boolean(attempt), current:currentCandidate, state:attempt?.state ?? null,
       changedPaths:list(attempt?.changed_paths).slice(0,ceiling)},
     independent:{review_id:review.id, outcome:review.outcome, coverage:verificationCoverage(review)},
+    deploymentRefs,
     repairHistory:repairs,
     delivery:run ? {
       id:run.id, state:run.state, pr_number:run.pr_number ?? null, revision:run.head_sha,
-      candidateCI:list(run.evidence?.workflows).slice(0,ceiling).map(item=>({
-        id:item.id, name:plain(item.name), status:plain(item.status), conclusion:plain(item.conclusion),
+      publication:run.publication?.status ?? null,
+      candidateCI:workflowEvidence.filter(item=>item.head_sha===review.revision).slice(0,ceiling).map(item=>({
+        id:item.run_id, attempt:item.attempt ?? null, name:plain(item.name), status:plain(item.status), conclusion:plain(item.conclusion),
       })),
-      landedCI:run.landed_ci ? {state:run.landed_ci.state, revision:run.landed_ci.revision ?? run.landed_ci.merge_sha ?? null} : null,
+      landedCI:landedCI?.integration_id===run.id ? {state:landedCI.state, revision:landedCI.head} : null,
       merge:merged ? {revision:run.evidence.merged_sha, at:run.evidence.merged_at ?? null} : null,
       deployment:merged && run.state === 'deployed' ? {state:run.state, revision:run.evidence.merged_sha} : null,
     } : null,
-    ownerAcceptance:{state:accepted ? task?.owner_acceptance ?? 'unavailable' : 'unavailable',
-      at:accepted && task?.owner_acceptance==='accepted' ? engine.accepted_at ?? null : null},
+    ownerAcceptance:{state:currentCandidate ? task?.owner_acceptance ?? 'unavailable' : 'unavailable',
+      at:currentCandidate && task?.owner_acceptance==='accepted' ? engine.accepted_at ?? null : null},
   };
 }

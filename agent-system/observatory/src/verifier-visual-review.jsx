@@ -32,7 +32,7 @@ function Screenshot({runId,image,headers,title}) {
     <figcaption><strong>{title}</strong>{m.synthetic?' · Synthetic fixture':''}
       <small><code>{image.revision}</code></small>
       <small>{labelOf(image)} · {m.profile} · {m.state} · {m.scale}×</small>
-      <small>{new Date(m.capturedAt).toLocaleString()} · <code>{image.artifactPath}</code></small>
+      <small>Owner-attached copy · {new Date(m.capturedAt).toLocaleString()} · <code>{image.artifactPath}</code></small>
     </figcaption>
     {preview ? <img src={preview} alt={title+' of '+m.route+' in '+m.state+' state'} onError={()=>{setPreview(null);setFailed(true);}}/> :
       <p role="status">{failed?'Screenshot bytes are unavailable.':'Loading private screenshot…'}</p>}
@@ -70,7 +70,7 @@ function AttachmentForm({data,headers,onChange}) {
         metadata:{route:fields.get('route').trim(),profile:fields.get('profile').trim(),theme:fields.get('theme').trim(),
           state:fields.get('state').trim(),width:size('width'),height:size('height'),scale:size('scale'),
           capturedAt:new Date(millis).toISOString(),synthetic:fields.get('synthetic')==='on',
-          acceptedBaseline:fields.get('baseline')==='on'}},headers);
+          acceptedBaseline:fields.get('baseline')==='on',designReference:fields.get('reference')==='on'}},headers);
       form.reset();
       setStatus('Screenshot attached to this verification run.');
       onChange();
@@ -91,8 +91,9 @@ function AttachmentForm({data,headers,onChange}) {
       <label>Capture time (local)<input name="capturedAt" type="datetime-local" step="1" required/></label>
       <label className="vi-check"><input name="synthetic" type="checkbox"/>Synthetic fixture</label>
       {identity.outcome==='passed' && <label className="vi-check"><input name="baseline" type="checkbox"/>Approve as a visual baseline</label>}
+      <label className="vi-check"><input name="reference" type="checkbox"/>Approve as a design reference</label>
       <label className="vi-check vi-wide"><input name="approved" type="checkbox" required/>
-        I checked this PNG matches the cited artifact, candidate revision, and capture metadata. Store it in this private application.
+        I checked the PNG against the cited artifact and its capture metadata. Store the copy in this private application.
       </label>
       <div className="vi-actions vi-wide"><button type="submit" className="quiet-button" disabled={working}>
         {working?'Attaching…':'Attach screenshot'}</button><span role="status">{status}</span></div>
@@ -103,17 +104,22 @@ function AttachmentForm({data,headers,onChange}) {
 export function VerifierVisualReview({data,related,compareTo,onCompare,headers,refresh}) {
   const [candidateId,setCandidateId]=useState('');
   const [baselineId,setBaselineId]=useState('');
+  const [referenceId,setReferenceId]=useState('');
   const [consent,setConsent]=useState(false);
   const [message,setMessage]=useState('');
   const [busy,setBusy]=useState(false);
   const {identity,attachments,priorAttachments,comparisonIdentity}=data;
-  const candidate=attachments.find(item=>item.id===candidateId)??attachments[0];
-  const baselines=priorAttachments.filter(item=>item.metadata.acceptedBaseline);
+  const candidates=attachments.filter(item=>!item.metadata.designReference);
+  const references=attachments.filter(item=>item.metadata.designReference);
+  const candidate=candidates.find(item=>item.id===candidateId)??candidates[0];
+  const reference=references.find(item=>item.id===referenceId);
+  const baselines=comparisonIdentity?.run===compareTo ? priorAttachments.filter(item=>item.metadata.acceptedBaseline) : [];
   const baseline=baselines.find(item=>item.id===baselineId)??baselines[0];
   const differences=candidate&&baseline ? mismatches(candidate,baseline) : [];
-  const eligible=Boolean(candidate && !candidate.metadata.synthetic && (!compareTo || baseline && !differences.length));
+  const referenceDifferences=candidate&&reference ? mismatches(candidate,reference) : [];
+  const eligible=Boolean(candidate && (!compareTo || baseline && !differences.length) && !referenceDifferences.length);
   const subject=eligible&&analysisSubject(identity,{imageId:candidate.id,approveTransmission:true,
-    ...(baseline?{baselineId:baseline.id,baselineRun:comparisonIdentity.run}:{})});
+    ...(baseline?{baselineId:baseline.id,baselineRun:comparisonIdentity.run}:{}),...(reference?{referenceId:reference.id}:{})});
 
   async function remove() {
     setBusy(true);setConsent(false);setMessage('');
@@ -129,7 +135,7 @@ export function VerifierVisualReview({data,related,compareTo,onCompare,headers,r
     {candidate ? <>
       <div className="vi-selection">
         <label>Candidate screenshot<select value={candidate.id} onChange={event=>{setCandidateId(event.target.value);setConsent(false);}}>
-          {attachments.map(item=><option key={item.id} value={item.id}>{labelOf(item)}</option>)}
+          {candidates.map(item=><option key={item.id} value={item.id}>{labelOf(item)}</option>)}
         </select></label>
         <label>Baseline run<select value={compareTo} onChange={event=>{onCompare(event.target.value);setBaselineId('');setConsent(false);}}>
           <option value="">Candidate only</option>
@@ -139,12 +145,19 @@ export function VerifierVisualReview({data,related,compareTo,onCompare,headers,r
           onChange={event=>{setBaselineId(event.target.value);setConsent(false);}}>
           {baselines.map(image=><option key={image.id} value={image.id}>{labelOf(image)}</option>)}
         </select></label>}
+        {references.length>0 && <label>Design reference<select value={referenceId}
+          onChange={event=>{setReferenceId(event.target.value);setConsent(false);}}>
+          <option value="">No design reference</option>
+          {references.map(image=><option key={image.id} value={image.id}>{labelOf(image)}</option>)}
+        </select></label>}
       </div>
       {compareTo && !baseline && <p className="vi-muted" role="status">The selected run has no approved baseline screenshot.</p>}
       {differences.length>0 && <p className="notice">These captures are incomparable for model review. Different {differences.join(', ')}.</p>}
-      <div className={baseline?'vi-images vi-pair':'vi-images'}>
+      {referenceDifferences.length>0 && <p className="notice">The design reference uses different {referenceDifferences.join(', ')}.</p>}
+      <div className={(baseline||reference)?'vi-images vi-pair':'vi-images'}>
         <Screenshot key={candidate.id} runId={identity.run} image={candidate} headers={headers} title="Candidate"/>
         {baseline && <Screenshot key={baseline.id} runId={comparisonIdentity.run} image={baseline} headers={headers} title="Accepted baseline"/>}
+        {reference && <Screenshot key={reference.id} runId={identity.run} image={reference} headers={headers} title="Approved design reference"/>}
       </div>
       {candidate.metadata.synthetic && <p className="vi-muted">The synthetic image is available for inspection.</p>}
       <details className="vi-disclosure"><summary>Manage attachment</summary>
@@ -155,13 +168,13 @@ export function VerifierVisualReview({data,related,compareTo,onCompare,headers,r
       'No screenshot artifact was cited by the independent Verifier for this run.'}</p>}
     {message && <p role="status">{message}</p>}
     <AttachmentForm data={data} headers={headers} onChange={refresh}/>
-    {eligible && <>
-      <label className="vi-check vi-transmit"><input type="checkbox" checked={consent} onChange={event=>setConsent(event.target.checked)}/>
-        I reviewed the selected {baseline?'images':'image'} and approve sending them to OpenAI.
-      </label>
-      <VerifierAdvisory key={JSON.stringify(subject)} capability="INT-10" subject={subject} action="Review visual evidence"
-        headers={headers} enabled={consent}/>
-    </>}
+    {eligible && <VerifierAdvisory key={JSON.stringify(subject)} capability="INT-10" subject={subject}
+      action="Review visual evidence" headers={headers} enabled={consent} requiresMock={candidate.metadata.synthetic}
+      beforeAction={<label className="vi-check vi-transmit"><input type="checkbox" checked={consent}
+        onChange={event=>setConsent(event.target.checked)}/>
+        {candidate.metadata.synthetic ? 'Run mock analysis on the selected synthetic images.' :
+          'I reviewed the selected '+(baseline||reference?'images':'image')+' and approve sending them to OpenAI.'}
+      </label>}/>}
     <details className="vi-disclosure"><summary><Images size={15} aria-hidden="true"/> What a screenshot can show</summary>
       <p>A static image can support visual observations. Animation, focus, keyboard navigation, interaction, performance,
         semantic accessibility, authorization, backend behavior and full responsive coverage require other evidence.</p>

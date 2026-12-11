@@ -71,23 +71,25 @@ function artifactWasCited(review,path) {
 export async function prepareVisualAttachment(review, body, now=Date.now()) {
   const {artifactPath,revision,report,metadata:m,encoded,approvedForStorage} = body;
   const earliest=review.candidate_ready_at ?? review.requested_at;
+  const designReference=m?.designReference===true;
   if (approvedForStorage!==true || !isRevision(revision) || revision!==review.revision ||
-      !review.report_digest || report!==review.report_digest || !text(artifactPath,250) ||
+      !review.report_digest || report!==review.report_digest || !text(artifactPath,250) || !/\.png$/i.test(artifactPath) ||
       !artifactWasCited(review,artifactPath)) return null;
   const captured = utc(m?.capturedAt);
-  if (!m || !Number.isFinite(captured) || captured>now || !Number.isFinite(earliest) || captured<earliest ||
+  if (!m || !Number.isFinite(captured) || captured>now || (!designReference && (!Number.isFinite(earliest) || captured<earliest)) ||
       !text(m.route,150) || !text(m.profile,70) || !text(m.theme,60) || !text(m.state,140) ||
       !Number.isInteger(m.width) || !Number.isInteger(m.height) ||
       !Number.isInteger(m.scale) || m.scale<1 || m.scale>3 ||
       typeof m.synthetic!=='boolean' || typeof m.acceptedBaseline!=='boolean' ||
-      (m.acceptedBaseline && (review.outcome!=='passed' || m.synthetic || review.diagnostic))) return null;
+      (m.designReference!==undefined && typeof m.designReference!=='boolean') || (designReference && m.acceptedBaseline) ||
+      (m.acceptedBaseline && (review.outcome!=='passed' || review.diagnostic))) return null;
   const png = decodePng(encoded);
   if (!png || png.width!==m.width*m.scale || png.height!==m.height*m.scale) return null;
   const digest = await crypto.subtle.digest('SHA-256',png.bytes);
   const sha256=Array.from(new Uint8Array(digest),n=>n.toString(16).padStart(2,'0')).join('');
   const {route,profile,theme,state,width,height,scale,synthetic,acceptedBaseline}=m;
   return {artifactPath,revision,report,sha256,encoded:encodeBytes(png.bytes),metadata:{
-    route,profile,theme,state,width,height,scale,synthetic,acceptedBaseline,capturedAt:new Date(captured).toISOString(),
+    route,profile,theme,state,width,height,scale,synthetic,acceptedBaseline,designReference,capturedAt:new Date(captured).toISOString(),
   }};
 }
 
@@ -135,10 +137,11 @@ export async function removeVisualAttachment(db,scope,review,id) {
     .bind(...imageScope(scope,review),id).first());
 }
 
-export function visualCompatibility(candidate, baseline) {
+export function visualCompatibility(candidate, baseline, role='baseline') {
   if (!candidate?.metadata || !baseline?.metadata) return {comparable:false, differences:['missing capture metadata']};
   const unequal=['route','width','height','scale','profile','theme','state','synthetic']
     .filter(key=>candidate.metadata[key]!==baseline.metadata[key]);
-  if (!baseline.metadata.acceptedBaseline) unequal.push('baseline approval');
+  if (role==='baseline' && !baseline.metadata.acceptedBaseline) unequal.push('baseline approval');
+  if (role==='reference' && !baseline.metadata.designReference) unequal.push('reference approval');
   return {comparable:unequal.length===0,differences:unequal};
 }
