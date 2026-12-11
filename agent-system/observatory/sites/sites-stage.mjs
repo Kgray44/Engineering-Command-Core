@@ -99,7 +99,7 @@ export function createSitesStage({ role, applications, portfolio = { id: 'engine
     trustedWorkerIngress: (_request, _env, context) => context?.worker === true,
   }) : null;
 
-  return { async fetch(request, env) {
+  return { async fetch(request, env, context) {
     const url = new URL(request.url);
     const user = request.headers.get(identityHeader);
     const visitor = Boolean(user && user === env.ECC_SITE_OWNER_ID);
@@ -147,7 +147,7 @@ export function createSitesStage({ role, applications, portfolio = { id: 'engine
         [aetherwake.binding + '_OBSERVATORY_TASK_ENGINE_OWNER_ID']: owner,
         [voyagewright.binding + '_OBSERVATORY_TASK_ENGINE_OWNER_ID']: owner,
       };
-      return await core.fetch(effective, scoped, identity);
+      return await core.fetch(effective, scoped, {...identity,waitUntil:context?.waitUntil?.bind(context)});
     } catch {
       return reject('Staging service unavailable. Read current state before retrying writes.', 503);
     }

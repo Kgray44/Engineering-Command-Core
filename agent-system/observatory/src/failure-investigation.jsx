@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { activityHref, githubItemHref } from './github-activity.mjs';
+import { CIExecutionIntelligence } from './execution-intelligence.jsx';
 import { failedAttempts, failedRun, investigateAttempt, investigateRun, selectPulls, selectRunHistory } from './failure-investigation.mjs';
 
 const milliseconds = new Intl.NumberFormat(undefined, { maximumFractionDigits: 2 });
@@ -96,6 +97,7 @@ export function RunFailureInvestigation({ run, records, events, github, headers,
         {job.steps.length > 0 && <ul>{job.steps.map(([number, name]) => <li key={number}>Step {number} · {name}</li>)}</ul>}
         {job.stepsTruncated && <span className="low">Additional steps are available in GitHub.</span>}
       </li>)}</ul>}
+    <CIExecutionIntelligence key={run.id+':'+run.attempt+':'+run.head?.sha} run={run} headers={headers}/>
     <h3>Comparable run history</h3>
     {historyEnabled && historyFeed === null && <p role="status">Reading the previous runs for this workflow…</p>}
     {(historyFeed === false || historyFeed?.status === 'unavailable') &&

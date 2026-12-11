@@ -1,4 +1,5 @@
 import { REPO, isRevision } from './github.mjs';
+import { buildLogExcerpts } from './execution-ci-evidence.mjs';
 
 const byteLimit = 64 * 1024;
 const factLimit = 12;
@@ -69,7 +70,20 @@ async function readSample(stream) {
   }
 }
 
-export async function githubStepLog({ fetcher, token, signal, apiVersion, job, step, paths, repository = REPO }) {
+function checkoutObservation(text) {
+  const lines = text.split('\n');
+  const revisions = new Set();
+  const withoutTimestamp = line => line.trim().replace(/^\d{4}-\d{2}-\d{2}T[\d:.]+Z\s+/, '');
+  for (let index = 0; index + 1 < lines.length; index++) {
+    const command = withoutTimestamp(lines[index]);
+    if (!/^(?:\[command\])?(?:\S+\/)?git (?:rev-parse HEAD|log -1 --format=%H)$/i.test(command)) continue;
+    const revision = withoutTimestamp(lines[index + 1]);
+    if (isRevision(revision)) revisions.add(revision);
+  }
+  return revisions.size === 1 ? [...revisions][0] : null;
+}
+
+export async function githubStepLog({ fetcher, token, signal, apiVersion, job, step, paths, repository = REPO, excerptOptions }) {
   const api = 'https://api.github.com/repos/' + repository;
   const identity = { head_sha:job.head_sha, workflow_id:job.workflow_id, run_id:job.run_id,
     run_attempt:job.attempt, job_id:job.job_id, step_number:step.number };
@@ -104,6 +118,10 @@ export async function githubStepLog({ fetcher, token, signal, apiVersion, job, s
     const newline = sample.text.indexOf('\n');
     const text = suffix ? newline < 0 ? '' : sample.text.slice(newline + 1) : sample.text;
     return { ...unavailable('observed'), bounded:sample.clipped || suffix,
-      facts:collectFacts(text, paths, sample.clipped) };
+      facts:collectFacts(text, paths, sample.clipped),
+      ...(excerptOptions ? {
+        excerpts:buildLogExcerpts(text,{...excerptOptions,suffix,clipped:sample.clipped}),
+        checkout_revision:excerptOptions.checkout ? checkoutObservation(text) : null,
+      } : {}) };
   } catch { return unavailable('unavailable'); }
 }

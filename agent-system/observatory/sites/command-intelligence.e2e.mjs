@@ -8,8 +8,6 @@ import {createMockProvider} from './intelligence/index.mjs';
 import {DEFAULT_SETTINGS} from './intelligence/store.mjs';
 import {startStage} from './staging-fixture.mjs';
 
-const firstLesson='lesson_'+'a'.repeat(32);
-const nextLesson='lesson_'+'b'.repeat(32);
 const verifierId='11111111-1111-4111-8111-111111111111';
 const projectId='11111111-1111-4111-8111-111111111121';
 
@@ -83,38 +81,29 @@ test('Command Center navigation and owner Memory controls work through a real de
   page.on('request',request=>{
     if(new URL(request.url()).pathname==='/api/intelligence'&&request.method()==='POST')inference++;
   });
-  const mutations=[];
-  const lessons=[
-    {id:firstLesson,version:1,status:'proposed',repository:'synthetic/observatory',signature:'CI runner expired',
-      symptoms:['Synthetic runner lost its lease'],resolution:'A replacement runner was started',confidence:'unverified',
-      created_at:'2026-12-10T20:00:00Z',applicability:{component:'CI runner'},contraindications:[],
-      evidence:[{id:verifierId,kind:'failure',href:'#verifier/run/'+verifierId,revision:'a'.repeat(40)}]},
-    {id:nextLesson,version:1,status:'corroborated',repository:'synthetic/observatory',signature:'CI runner expired',
-      symptoms:['Replacement runner recorded a pass'],confidence:'resolution_observed',created_at:'2026-12-10T20:00:00Z',
-      last_validated_at:'2026-12-10T21:00:00Z'},
-  ];
-  // Contract fixture for the peer Memory package. Owner and project requests above use the actual Worker.
-  await page.route('**/api/engineering-memory/v1**',async route=>{
-    const request=route.request(),params=new URL(request.url()).searchParams;
-    if(request.method()==='POST'){
-      const body=request.postDataJSON();
-      mutations.push(body);
-      const lesson=lessons.find(item=>item.id===body.id);
-      if(!lesson||lesson.version!==body.expected_version)return route.fulfill({status:409,json:{}});
-      if(body.op==='review_lesson'){
-        lesson.version++;
-        lesson.applicability=body.applicability;
-      }
-      if(body.op==='revoke_lesson'){
-        lesson.version++;
-        lesson.status='revoked';
-      }
-      return route.fulfill({json:{lesson}});
-    }
-    if(params.has('id'))return route.fulfill({json:{lesson:lessons.find(item=>item.id===params.get('id'))}});
-    return route.fulfill({json:{lessons:lessons.filter(lesson=>(!params.get('status')||lesson.status===params.get('status'))&&
-      (!params.get('q')||lesson.signature.toLowerCase().includes(params.get('q').toLowerCase()))),coverage:{truncated:false}}});
-  });
+  const owner='synthetic-staging-owner',repository='synthetic/observatory';
+  const insertReview=part.sqlite.prepare(
+    'INSERT INTO verifier_reviews (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,state,snapshot,report,report_digest,updated_at,requested_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)');
+  function review(id,state,letter,symptom,previous=null) {
+    const revision=letter.repeat(40);
+    const outcomes=[{id:'runner',status:state==='passed'?'passed':'failed',finding:symptom,repair:'Restart the synthetic CI runner and inspect the receipt'}];
+    insertReview.run(owner,'live',repository,id,taskId,1,crypto.randomUUID(),revision,state,
+      JSON.stringify({previous_review_id:previous,spec_version:1}),JSON.stringify({tree:revision,criteria:outcomes}),
+      'digest-'+id,Date.now(),Date.now());
+  }
+  review(verifierId,'repair-required','a','Synthetic runner lost its lease');
+  const failed=crypto.randomUUID(),passed=crypto.randomUUID();
+  review(failed,'repair-required','b','Replacement runner lacked a receipt');
+  review(passed,'passed','c','Replacement runner recorded a pass',failed);
+  const original=await stage.run('/api/engineering-memory/v1',{op:'propose_lesson',failure_review_id:verifierId});
+  assert.ok(original.status<300,JSON.stringify(original.body));
+  const corroborated=await stage.run('/api/engineering-memory/v1',{op:'propose_lesson',failure_review_id:failed,success_review_id:passed});
+  assert.ok(corroborated.status<300,JSON.stringify(corroborated.body));
+  assert.equal(corroborated.body.lesson.status,'corroborated');
+  const firstLesson=original.body.lesson.id;
+  const linkedLessons=await stage.run('/api/command-intelligence/v1',{question:'Find memory about the replacement runner receipt'});
+  assert.ok(linkedLessons.body.sources.some(source=>source.type==='memory'&&source.canonicalId===corroborated.body.lesson.id));
+
   await page.goto(stage.origin);
   const briefing=page.getByRole('region').filter({has:page.getByRole('heading',{name:'Engineering briefing'})});
   await page.getByRole('heading',{name:'Engineering briefing',exact:true}).waitFor();
@@ -164,7 +153,7 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.setViewportSize({width:390,height:844});
   await page.getByRole('button',{name:'Engineering Memory',exact:true}).click();
   await page.getByRole('heading',{name:'Engineering lessons',exact:true}).waitFor();
-  await page.getByLabel('Search lessons').fill('CI runner');
+  await page.getByLabel('Search lessons').fill('runner');
   await page.getByRole('button',{name:'Search',exact:true}).click();
   await page.getByText('Corroborated',{exact:true}).last().waitFor();
   await page.getByRole('heading',{name:'Engineering lessons',exact:true}).scrollIntoViewIfNeeded();
@@ -178,15 +167,34 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.getByLabel('Runtime',{exact:true}).fill('Node 22');
   await page.getByRole('button',{name:'Save lesson review',exact:true}).click();
   await page.getByText('Lesson updated.',{exact:true}).waitFor();
-  assert.equal(mutations.at(-1).expected_version,1);
-  assert.equal(mutations.at(-1).applicability.runtime,'Node 22');
+  const stored=await stage.run('/api/engineering-memory/v1?id='+firstLesson);
+  assert.equal(stored.body.lesson.version,2);
+  assert.equal(stored.body.lesson.applicability.runtime,'Node 22');
+  await page.getByText('Propose a correction',{exact:true}).click();
+  await page.getByLabel('Corrected resolution',{exact:true}).fill('Confirm the CI worker has released its previous lease.');
+  await page.getByRole('button',{name:'Propose correction',exact:true}).click();
+  await page.getByRole('link',{name:'Open original lesson',exact:true}).waitFor();
+  await capture('memory-correction-mobile');
+  const correctedId=new URL(page.url()).hash.split('/')[1];
+  const corrected=await stage.run('/api/engineering-memory/v1?id='+correctedId);
+  assert.equal(corrected.body.lesson.status,'proposed');
+  assert.equal(corrected.body.lesson.supersedes,firstLesson);
+  await page.getByRole('link',{name:'Open original lesson',exact:true}).click();
   await page.getByRole('button',{name:'Revoke lesson',exact:true}).click();
   await page.getByRole('button',{name:'Confirm',exact:true}).scrollIntoViewIfNeeded();
   await capture('memory-confirm-mobile');
   await page.getByRole('button',{name:'Confirm',exact:true}).click();
   await page.getByText('Revoked',{exact:true}).waitFor();
-  assert.equal(mutations.at(-1).expected_version,2);
+  const revoked=await stage.run('/api/engineering-memory/v1?id='+firstLesson);
+  assert.equal(revoked.body.lesson.status,'revoked');
+  assert.equal(revoked.body.lesson.version,3);
   await capture('memory-mobile');
+  await page.getByRole('button',{name:'Delete lesson content',exact:true}).click();
+  await page.getByRole('button',{name:'Confirm',exact:true}).click();
+  await page.getByText('Deleted',{exact:true}).waitFor();
+  const deleted=await stage.run('/api/engineering-memory/v1?id='+firstLesson);
+  assert.deepEqual(deleted.body.lesson.evidence,[]);
+
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
   assert.deepEqual(pageErrors,[]);
   assert.equal(await briefing.count(),0);
@@ -203,8 +211,7 @@ test('Command Center navigation and owner Memory controls work through a real de
   const draft=page.getByLabel('Editable changelog');
   await draft.waitFor();
   assert.match(await draft.inputValue(),/## Fixes/);
+  await capture('changelog-desktop');
   await draft.fill('Owner-edited release notes');
   assert.equal(await draft.inputValue(),'Owner-edited release notes');
-  await capture('changelog-desktop');
 });
-

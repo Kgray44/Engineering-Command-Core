@@ -159,4 +159,3 @@ export async function commandReadRoute({request,url,db,scope,fetcher,readToken,m
   const data=await reads.read(query.view,query.subject);
   return {status:data?200:404,body:data?{state:'READY',data}:{state:'SOURCE_UNAVAILABLE'}};
 }
-

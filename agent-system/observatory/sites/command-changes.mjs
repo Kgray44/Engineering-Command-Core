@@ -115,4 +115,3 @@ export function createChangeReader({ db,scope,fetcher,token,signal=AbortSignal.t
     },
   };
 }
-

@@ -12,6 +12,11 @@ export async function startStage(part, { assets = {}, revision = fixtureRevision
   trustedWorkerOwnsCI, cloudEnabled, selectorsEnabled, verifierKey, intelligenceProvider, intelligenceRegistrars } = {}) {
   let core;
   let origin;
+  const background=new Set();
+  const context={waitUntil(promise){
+    background.add(promise);
+    void promise.then(()=>background.delete(promise),()=>background.delete(promise));
+  }};
   const env = { FIRST: { DB: part.DB, OBSERVATORY_TASK_ENGINE_OWNER_ID: owner, OBSERVATORY_TASK_WORKER_KEY: workerKey, OBSERVATORY_VERIFIER_WORKER_KEY:verifierKey, GITHUB_READ_TOKEN: githubToken,
     OBSERVATORY_CODEX_CLOUD:cloudEnabled?'enabled':undefined, OBSERVATORY_CODEX_SELECTORS:selectorsEnabled?'enabled':undefined } };
   const server = createServer(async (incoming, outgoing) => {
@@ -20,7 +25,7 @@ export async function startStage(part, { assets = {}, revision = fixtureRevision
       const request = new Request(origin + incoming.url, {
         headers: incoming.headers, method, ...(method === 'POST' ? { body: incoming, duplex: 'half' } : {}),
       });
-      const response = await core.fetch(request, env);
+      const response = await core.fetch(request, env, context);
       outgoing.writeHead(response.status, Object.fromEntries(response.headers));
       outgoing.end(Buffer.from(await response.arrayBuffer()));
     } catch {
@@ -51,6 +56,7 @@ export async function startStage(part, { assets = {}, revision = fixtureRevision
   }
   return {
     origin, proof,
+    waitForBackground:()=>Promise.allSettled([...background]),
     verifier: (request,key=verifierKey) => workerTool('verifier_v1',request,key),
     taskWorker: request => workerTool('task_engine_v1',request,workerKey),
     close: () => new Promise((resolve, reject) => {

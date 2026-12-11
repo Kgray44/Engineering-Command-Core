@@ -90,4 +90,3 @@ export function selectAskOperations(question, context={}) {
   if (!result.length) { add('task-search'); add('overview'); }
   return result.slice(0,8);
 }
-

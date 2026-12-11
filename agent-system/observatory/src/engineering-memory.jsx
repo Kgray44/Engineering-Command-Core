@@ -132,8 +132,8 @@ function LessonDetails({lesson,related,submit,busy,status}) {
               ...(fields.cause.trim()?{cause:fields.cause.trim()}:{})});
           }}>
             <p>A correction starts as a separate proposal for review.</p>
-            <label>Corrected resolution<textarea name="resolution" rows={3} required maxLength={1200} defaultValue={lesson.resolution??''}/></label>
-            <label>Suspected cause (optional)<textarea name="cause" rows={2} maxLength={800} defaultValue={lesson.cause??''}/></label>
+            <label>Corrected resolution<textarea name="resolution" aria-label="Corrected resolution" rows={3} required maxLength={1200} defaultValue={lesson.resolution??''}/></label>
+            <label>Suspected cause (optional)<textarea name="cause" aria-label="Suspected cause (optional)" rows={2} maxLength={500} defaultValue={lesson.cause??''}/></label>
             <button type="submit" className="quiet-button" disabled={busy}>Propose correction</button>
           </form>
         </details>
@@ -256,4 +256,3 @@ export function EngineeringMemory({headers,lessonId,Panel,demo}) {
     </Panel>
   </div>;
 }
-

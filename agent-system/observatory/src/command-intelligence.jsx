@@ -421,4 +421,3 @@ export function EngineeringTerm({value}) {
   return <details className="ecc-engineering-term"><summary>Explain {value.replaceAll('_',' ')}</summary>
     <strong>{definition[0]}</strong><p>{definition[1]}</p></details>;
 }
-

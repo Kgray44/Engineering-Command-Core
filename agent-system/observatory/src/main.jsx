@@ -35,6 +35,7 @@ const IntelligenceSettings=lazy(()=>import('./intelligence-settings.jsx').then(m
 const loadTaskControls=()=>import('./task-engine-controls.jsx');
 const EngineeringMemory=lazy(()=>import('./engineering-memory.jsx').then(module=>({default:module.EngineeringMemory})));
 const TaskEngineControls=lazy(()=>loadTaskControls().then(module=>({default:module.TaskEngineControls})));
+const TaskCompletionRecap=lazy(()=>import('./verifier-intelligence.jsx').then(module=>({default:module.TaskCompletionRecap})));
 const TaskDeliveryEvidence=lazy(()=>import('./task-engine-controls.jsx').then(module=>({default:module.TaskDeliveryEvidence})));
 const loadTaskTelemetry=()=>import('./task-telemetry.jsx');
 const TaskTelemetry=lazy(()=>loadTaskTelemetry().then(module=>({default:module.TaskTelemetry})));
@@ -45,6 +46,7 @@ const TaskVerification=lazy(()=>import('./task-verification.jsx').then(m=>({defa
 const ProjectsWorkspace=lazy(()=>import('./projects-workspace.jsx').then(m=>({default:m.ProjectsWorkspace})));
 const EngineeringAnalyticsPage=lazy(()=>import('./engineering-analytics-page.jsx').then(m=>({default:m.EngineeringAnalyticsPage})));
 const TaskFailureInvestigation=lazy(()=>import('./failure-investigation.jsx').then(m=>({default:m.TaskFailureInvestigation})));
+const TaskExecutionIntelligence=lazy(()=>import('./execution-intelligence.jsx').then(m=>({default:m.TaskExecutionIntelligence})));
 const GitHubActivityDetails=lazy(()=>import('./github-activity-pages.jsx').then(m=>({default:m.GitHubActivityDetails})));
 const GitHubActivityList=lazy(()=>import('./github-activity-pages.jsx').then(m=>({default:m.GitHubActivityList})));
 
@@ -155,6 +157,7 @@ useEffect(()=>{
   };
 },[]);
 useEffect(()=>{
+  if(taskRoute?.eventId) return;
   if(githubView||taskRoute||projectRoute||verifierRoute||routeHash==="#intelligence") window.scrollTo(0,0);
   if(taskRoute||projectRoute||verifierRoute||routeHash==="#intelligence") heading.current?.focus({preventScroll:true});
   if(routeHash==='#intelligence'&&window.matchMedia('(max-width: 720px)').matches) {
@@ -503,7 +506,9 @@ return <div className="app-shell"><Ambient/><aside className="sidebar"><div clas
   {(proposalControls||canonical&&hasLiveFeed&&!publishedIntake)&&<button className="quiet-button" onClick={()=>jumpToSection('task-editor')}>Task editor</button>}
   <button className="quiet-button" onClick={()=>jumpToSection('task-attempts')}>Attempts</button>
   <button className="quiet-button" onClick={()=>jumpToSection('task-evidence')}>Evidence</button>
+  {!demo&&canonical&&<button className="quiet-button" onClick={()=>jumpToSection('task-delivery')}>Completion recap</button>}
   <button className="quiet-button" onClick={()=>jumpToSection('task-telemetry')}>Telemetry</button>
+  {canonical&&!demo&&hasLiveFeed&&<button className="quiet-button" onClick={()=>jumpToSection('task-execution-intelligence')}>Execution intelligence</button>}
 </nav>
 {detailState==='completed'&&<div className="task-completion" role="status"><CheckCircle2 size={24} aria-hidden="true"/><div><strong>Implementation complete</strong><small>Owner accepted the verified result.</small></div></div>}
 {!demo&&(canonical?.task??current).owner_acceptance==='accepted'&&
@@ -524,7 +529,7 @@ return <div className="app-shell"><Ambient/><aside className="sidebar"><div clas
 </Panel></Rise>}
 <Rise><Panel id="task-timeline" title="Task Timeline"><TaskTimeline key={current.id} task={canonical?.task??current} canonical={canonical} github={demo?null:github} telemetrySource={taskTelemetrySource} attempts={taskAttempts} events={taskEvents} audits={taskAudits}
   executorAttempt={canonical?.attempts.at(-1)} executorState={canonical?.lifecycle.state}
-  evidence={related(current.id,'evidence')} records={records} onOpenAttempt={id=>jumpToSection('task-attempt-'+id)}/></Panel></Rise>
+  evidence={related(current.id,'evidence')} records={records} requestedEvent={taskRoute?.eventId} onOpenAttempt={id=>jumpToSection('task-attempt-'+id)}/></Panel></Rise>
 <Rise><Panel id="task-development-notes" title="Development Notes"
   right={developmentNotes.length>0&&<small className="panel-meta" title="The provider includes these messages in turn-level usage. Separate note token counts are unavailable.">
     {developmentNotes.length} notes · {developmentNoteBytes(developmentNotes)} text bytes
@@ -561,8 +566,14 @@ return <div className="app-shell"><Ambient/><aside className="sidebar"><div clas
 {page==='detail'&&!demo&&current&&hasLiveFeed&&
   <Suspense fallback={<p role="status">Loading failure investigation…</p>}><TaskFailureInvestigation key={current.id} task={current} records={records}
     events={execution?.events ?? []} github={github} ui={githubUi}/></Suspense>}
-{page==='detail'&&canonical&&<Rise><Panel title="Execution and delivery"><Suspense fallback={<p role="status">Loading delivery records…</p>}>
+{page==='detail'&&canonical&&!demo&&hasLiveFeed&&<Rise><Panel title="Execution intelligence" id="task-execution-intelligence">
+  <Suspense fallback={<p role="status">Loading execution intelligence…</p>}><TaskExecutionIntelligence key={current.id}
+    taskId={current.id} headers={verificationHeaders}/></Suspense>
+</Panel></Rise>}
+{page==='detail'&&canonical&&<Rise><Panel id="task-delivery" title="Execution and delivery"><Suspense fallback={<p role="status">Loading delivery records…</p>}>
   <TaskDeliveryEvidence task={canonical.task} lifecycle={canonical.lifecycle} landedCI={canonical.landed_ci}/>
+  {!demo && <TaskCompletionRecap key={canonical.task.id} taskId={canonical.task.id} headers={verificationHeaders} runHref={verifierRunHref}
+    binding={JSON.stringify([canonical.version,canonical.landed_ci,integrationRuns.runs.map(run=>run.version),refreshId.current])}/>}
 </Suspense></Panel></Rise>}
 {page==='detail'&&current&&<Rise delay={.17}><Panel title="Full engineering record"><RawTaskRecord key={current.id} records={{task:current,attempts:related(current.id,'attempt'),evidence:related(current.id,'evidence'),telemetry:related(current.id,'telemetry'),context_snapshots:related(current.id,'context_snapshot'),verification_profiles:profiles.filter(p=>p.profile_id===current.acceptance?.profile_id)}}/></Panel></Rise>}
 {page==='intelligence'&&<Suspense fallback={<p>Loading Intelligence settings…</p>}><IntelligenceSettings headers={verificationHeaders} Panel={Panel}/></Suspense>}

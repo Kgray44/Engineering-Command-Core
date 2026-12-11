@@ -31,5 +31,4 @@ npm run build
 node --test sites/command-intelligence.e2e.mjs
 ```
 
-The browser fixture uses isolated SQLite, actual Command Core authorization and synthetic source records. The provider and peer Memory responses are represented by fixtures when testing the standalone branch. Hosted availability requires the shared Intelligence Core and Engineering Memory worker composition, current migrations, owner configuration and separate acceptance. Set `ECC_COMMAND_CAPTURE` to capture the browser views for review.
-
+The browser fixture uses isolated SQLite, actual Command Core authorization, the shared Intelligence Core, the landed Engineering Memory API, synthetic GitHub records and a mocked inference provider. The desktop and mobile journeys cover briefing, cited Ask ECC, Project prerequisites, precise repository revisions, changelog editing, Memory search, correction, revocation and deletion. Hosted use depends on deployment, current migrations and owner provider configuration. Product acceptance remains an owner decision. Set `ECC_COMMAND_CAPTURE` to capture the browser views for review.

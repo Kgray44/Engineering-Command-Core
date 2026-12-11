@@ -1,6 +1,7 @@
 import { isTaskWorkerKey, readTaskRows, taskAttemptRecord, taskEnginePath, taskOperation } from './task-engine.mjs';
 import { verifierOperation, verifierPath } from './verifier.mjs';
 import { verifierQuery } from './verifier-queries.mjs';
+import { verifierIntelligenceHttp, verifierIntelligencePath } from './verifier-intelligence-http.mjs';
 import { mcp } from './mcp.mjs';
 import { MAX_SYNC_BYTES, validateProjection, storeProjection } from './sync.mjs';
 import { proposedTask, TASK_REQUEST_MAX_BYTES } from '../intake.mjs';
@@ -16,6 +17,8 @@ import { readPublicCheckEvidence } from './public-check-evidence.mjs';
 import { combinedTelemetry, ingestTaskTelemetry, sha256, telemetryBaseline } from './task-telemetry.mjs';
 import { createOpenAIModelPricing } from './openai-pricing.mjs';
 import { telemetryTaskId } from '../telemetry-delta.mjs';
+import { engineeringMemoryPath, searchEngineeringLessons } from './engineering-memory.mjs';
+import { executionIntelligencePath, executionIntelligenceRoute, executionMemoryRoute, executionScope } from './execution-routes.mjs';
 
 const MAX_PROPOSALS = 500;
 const JSON_HEADERS = {
@@ -29,14 +32,14 @@ const CSP = "default-src 'self'; script-src 'self'; style-src 'self'; style-src-
 const json = (data, status = 200) => new Response(JSON.stringify(data), { status, headers: JSON_HEADERS });
 const error = (message, status) => json({ error: message }, status);
 
-export function createWorker({ assets, validate, sourceRevision, validateEvent, fetcher = fetch, application, browserCIMutations = true, commandMemorySearch }) {
+export function createWorker({ assets, validate, sourceRevision, validateEvent, fetcher = fetch, application, browserCIMutations = true, executionInference, executionEnabled }) {
   const repository = application?.repository;
   const lookupOpenAIPrice = createOpenAIModelPricing(fetcher);
   async function taskRevision(env) {
     const { main } = await cachedGitHub(env.DB, fetcher, validate, env.GITHUB_READ_TOKEN || env.GITHUB_PROPOSAL_TOKEN, Date.now(), repository);
     return isRevision(main.revision) && (main.status === 'available' || (main.status === 'stale' && main.observed_at)) ? main : null;
   }
-  async function api(request, env, url) {
+  async function api(request, env, url, infer) {
     // Sites dispatch sets this header after authenticating the visitor and applying
     // the owner-only access policy. Service credentials lack visitor identity.
     const owner = request.headers.get('oai-authenticated-user-id');
@@ -54,8 +57,13 @@ export function createWorker({ assets, validate, sourceRevision, validateEvent, 
       if (!application || owner !== env.OBSERVATORY_TASK_ENGINE_OWNER_ID) return error('Command Intelligence owner access required', 403);
       if (!env.DB) return error('Application storage unavailable', 503);
       const result = await commandReadRoute({request,url,db:env.DB,fetcher,readToken:env.GITHUB_READ_TOKEN,
-        scope:{applicationId:application.id,repository,owner,namespace},memorySearch:commandMemorySearch});
+        scope:{applicationId:application.id,repository,owner,namespace},memorySearch:searchEngineeringLessons});
       return json(result.body,result.status);
+    }
+    if (url.pathname === verifierIntelligencePath) {
+      if (!application || owner !== env.OBSERVATORY_TASK_ENGINE_OWNER_ID) return error('Verifier owner access required',403);
+      if (!env.DB) return error('Verification evidence storage unavailable',503);
+      return verifierIntelligenceHttp({db:env.DB,scope:{applicationId:application.id,owner,namespace,repository},request,url});
     }
     const overview = url.pathname === '/api/overview';
     const intake = url.pathname === '/api/tasks';
@@ -69,9 +77,11 @@ export function createWorker({ assets, validate, sourceRevision, validateEvent, 
     const ciActions = url.pathname === '/api/github/actions';
     const verifier = url.pathname === verifierPath;
     const integrations = url.pathname === integrationPath;
+    const execution = url.pathname === executionIntelligencePath;
+    const memory = url.pathname === engineeringMemoryPath;
     if (detailsRoute && !Number.isSafeInteger(detailId)) return error('Invalid GitHub detail ID', 400);
-    if (!overview && !taskEngine && !intake && !sync && !automaticSync && !publish && !detailsRoute && !control && !ciActions && !integrations && !verifier) return error('Not found', 404);
-    const readOnly = overview || detailsRoute || ((control || automaticSync || ciActions || integrations || verifier) && request.method === 'GET');
+    if (!overview && !taskEngine && !intake && !sync && !automaticSync && !publish && !detailsRoute && !control && !ciActions && !integrations && !verifier && !execution && !memory) return error('Not found', 404);
+    const readOnly = overview || detailsRoute || ((control || automaticSync || ciActions || integrations || verifier || execution || memory) && request.method === 'GET');
     if (readOnly ? request.method !== 'GET' : request.method !== 'POST') {
       return error('Method not allowed', 405);
     }
@@ -83,6 +93,16 @@ export function createWorker({ assets, validate, sourceRevision, validateEvent, 
       return error('Expected application/json', 415);
     }
     if (!env.DB) return error('Proposal storage unavailable', 503);
+
+    if (execution || memory) {
+      if (!application || owner !== env.OBSERVATORY_TASK_ENGINE_OWNER_ID) return error('Execution intelligence owner access required',403);
+      const scope=executionScope(application,owner,namespace);
+      const context={request,url,db:env.DB,scope};
+      const result=memory ? await executionMemoryRoute(context) : await executionIntelligenceRoute({
+        ...context,fetcher,token:env.GITHUB_READ_TOKEN || env.GITHUB_PROPOSAL_TOKEN,infer,
+      });
+      return json(result.body,result.status);
+    }
 
     if (verifier) {
       if (!application || owner !== env.OBSERVATORY_TASK_ENGINE_OWNER_ID) return error('Verifier owner access required',403);
@@ -333,11 +353,11 @@ export function createWorker({ assets, validate, sourceRevision, validateEvent, 
       return taskOperation({ db: env.DB, owner, namespace, body, projectId, access: 'owner', validate,
         repository, projectAware: true, revision: () => taskRevision(env) });
     },
-    async fetch(request, env) {
+    async fetch(request, env, context, infer = executionInference) {
       const url = new URL(request.url);
-      if(url.pathname === '/mcp') return mcp(request, env, {validate, validateEvent, fetcher, application, taskRevision: () => taskRevision(env)});
+      if(url.pathname === '/mcp') return mcp(request, env, {validate, validateEvent, fetcher, application, taskRevision: () => taskRevision(env),executionEnabled,executionInference,context});
       if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
-        try { return await api(request, env, url); }
+        try { return await api(request, env, url, infer); }
         catch { return error('Observatory data temporarily unavailable', 503); }
       }
       if (!['GET', 'HEAD'].includes(request.method)) return error('Method not allowed', 405);

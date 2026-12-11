@@ -4,6 +4,31 @@ import {setTimeout as delay} from 'node:timers/promises';
 import {readline} from './verifier-line-reader.mjs';
 import {isolatedVerifierScratch,prepareVerifierScratch} from './ecc-verifier-scratch.mjs';
 
+const transientVerifierStatuses=new Set([408,425,429,500,502,503,504]);
+const verifierTransportCodes=new Map([
+  ['ECONNRESET','transport_reset'],['ECONNREFUSED','transport_unavailable'],['ETIMEDOUT','transport_timeout'],
+  ['EAI_AGAIN','transport_dns_retry'],['UND_ERR_CONNECT_TIMEOUT','transport_timeout'],
+  ['UND_ERR_HEADERS_TIMEOUT','transport_timeout'],['UND_ERR_SOCKET','transport_reset'],
+]);
+export function verifierFailureClass(error) {
+  if(Number.isInteger(error?.status)&&error.status>=400&&error.status<=599)return 'http_'+error.status;
+  if(error?.name==='TimeoutError')return 'transport_timeout';
+  return verifierTransportCodes.get(error?.cause?.code??error?.code)??'unclassified';
+}
+
+// Discovery has no side effect, and each claim retry uses the caller's
+// existing persisted receipt. Never restart the model turn or write here.
+export async function retryVerifierPoll(operation,run,{pause=delay}={}) {
+  const backoff=[1_000,4_000,12_000];
+  for(let attempt=0;;attempt++){
+    try{return await run();}catch(error){
+      const retryable=transientVerifierStatuses.has(error?.status)||verifierFailureClass(error).startsWith('transport_');
+      if(!['discover','claim'].includes(operation)||!retryable||attempt===backoff.length)throw error;
+      await pause(backoff[attempt]);
+    }
+  }
+}
+
 const sha = /^[a-f0-9]{40}$/;
 const session = /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/;
 const efforts=new Set(['low','medium','high','xhigh','max','ultra']);
@@ -274,7 +299,7 @@ export async function runVerifierCycle({store,transport,resolveWorkspace,execute
   }
   if(record.phase==='claim') {
     await ping(false);
-    const {claim}=await transport({op:'claim',receipt:record.receipt,...worker});
+    const {claim}=await retryVerifierPoll('claim',()=>transport({op:'claim',receipt:record.receipt,...worker}));
     if(!claim) {
       await save({...record,phase:'idle'});
       return {status:'idle'};

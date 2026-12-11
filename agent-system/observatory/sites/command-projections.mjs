@@ -258,4 +258,3 @@ export function commandReads({db,scope,changes,readToken,memorySearch,now=Date.n
   };
   return {read:(kind,subject={})=>Object.hasOwn(lookup,kind)?lookup[kind](subject):null};
 }
-
