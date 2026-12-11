@@ -565,6 +565,12 @@ test('Ask on a Project uses the governing PDF’s exact phase instead of adjacen
   };
   const opening='Can you give me all the details on phase 4?';
   const depths=[];
+  const formattedPoints=[
+    'Record the authorization. '+('The owner review includes evidence for the next control '.repeat(10)).slice(0,274),
+    "Retain the action evidence..Replace('..','.')",
+    'Cover all required states..replace("..", ".") [s1]',
+  ];
+  const cleanPoints=['Record the authorization.','Retain the action evidence.','Cover all required states.'];
   const provider=createMockProvider(({input})=>{
     depths.push(input.responseDepth);
     const governing=input.evidence.find(({type})=>type==='planning-document');
@@ -576,8 +582,9 @@ test('Ask on a Project uses the governing PDF’s exact phase instead of adjacen
     assert.ok(input.evidence.some(item=>item.type==='project'));
     return {output:{data:{title:'Phase 4 work stream',answer:'Phase 4 adds the maintenance work stream.',
       sections:[{heading:'Planned scope',body:'The governing plan lists the maintenance controls.',
-        points:['Record the authorization. '+('The owner review includes evidence for the next control '.repeat(10)).slice(0,274)]}],
-      keyPoints:[],metricIds:[],nextStep:'',limitation:''},refs:[governing.id]}};
+        points:formattedPoints}],
+      keyPoints:["Use the literal call `.replace('..', '.')` in a code example.",
+        "Preserve `const sample = 'two  spaces'`..Replace('..','.')"],metricIds:[],nextStep:'',limitation:''},refs:[governing.id]}};
   });
   const stage=await startStage(part,{applicationId,applicationRepository:repository,githubToken:'synthetic-planning-read',
     fetcher,intelligenceProvider:provider});
@@ -588,6 +595,9 @@ test('Ask on a Project uses the governing PDF’s exact phase instead of adjacen
   const result=(await stage.run('/api/intelligence',{op:'analyze',capability:'INT-08',operationId:crypto.randomUUID(),
     subject:{projectId,question:opening}})).body;
   assert.equal(result.state,'READY',JSON.stringify(result));
+  assert.deepEqual(result.presentation.reply.sections[0].points,cleanPoints);
+  assert.deepEqual(result.presentation.reply.keyPoints,["Use the literal call `.replace('..', '.')` in a code example.",
+    "Preserve `const sample = 'two  spaces'`."]);
   const [cited]=result.sources;
   const metadata=result.presentation.sources.find(source=>source.id===cited.id);
   assert.match(metadata.title,/Page 2/);
@@ -601,7 +611,7 @@ test('Ask on a Project uses the governing PDF’s exact phase instead of adjacen
     assert.equal(follow.state,'READY',JSON.stringify(follow));
     assert.equal(follow.sources[0].canonicalId,prefix+'/'+file);
     if(question==='Is this phase ready?') assert.equal(follow.presentation.reply.sections,undefined);
-    else assert.deepEqual(follow.presentation.reply.sections[0].points,['Record the authorization.']);
+    else assert.deepEqual(follow.presentation.reply.sections[0].points,cleanPoints);
   }
   assert.deepEqual(depths,['detailed','planning','planning','planning','brief']);
   assert.equal(answerDepth('What happened before Phase 4?'),'brief');
