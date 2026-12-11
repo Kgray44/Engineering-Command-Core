@@ -13,11 +13,15 @@ const defaultRepos = Object.freeze({aetherwake:'Kgray44/Aetherwake',voyagewright
 const platformEnv = new Set(['PATH','PATHEXT','SYSTEMROOT','WINDIR','SYSTEMDRIVE','TMP','TEMP','TMPDIR','LANG','LC_ALL']);
 const giB=1024n**3n, miB=1024n**2n, floor=30n*giB, minimumReserve=4n*giB;
 const maxCustodyMs=8*60_000;
+const largeVoyageCustodyMs=24*60_000;
+const largeVoyageThreshold=8n*giB;
 const reviewReserveMs=2*60_000+2000;
 
-export function verifierCustodyBudget(leaseUntil,now=Date.now()) {
-  const left=Date.parse(leaseUntil)-now-reviewReserveMs;
-  return Number.isFinite(left)?Math.max(0,Math.min(maxCustodyMs,left)):0;
+export function verifierCustodyBudget(leaseUntil,now=Date.now(),{largeVoyage=false}={}) {
+  const reviewReserve=largeVoyage?20*60_000+2000:reviewReserveMs;
+  const cap=largeVoyage?largeVoyageCustodyMs:maxCustodyMs;
+  const left=Date.parse(leaseUntil)-now-reviewReserve;
+  return Number.isFinite(left)?Math.max(0,Math.min(cap,left)):0;
 }
 
 const nullDevice = process.platform==='win32' ? 'NUL' : '/dev/null';
@@ -265,14 +269,16 @@ export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim
       !sha.test(claim.base_revision??'')||!isAbsolute(sourceRoot)||!isAbsolute(targetRoot)||!isAbsolute(gitBin)||
       (registryPath!==undefined&&!isAbsolute(registryPath)))
     throw Error('Invalid verifier custody scope');
-  const lease=Date.parse(claim.lease_until);
-  const enoughTime=()=>Number.isFinite(lease)&&Date.now()+2000<lease&&!signal?.aborted;
-  if(!enoughTime()) return null;
+  const started=Date.now();
+  const regular=verifierCustodyBudget(claim.lease_until,started);
+  if(regular<=0||signal?.aborted) return null;
+  let stageSignal=signal?AbortSignal.any([signal,AbortSignal.timeout(regular)]):AbortSignal.timeout(regular);
+  const enoughTime=()=>!stageSignal.aborted;
   await Promise.all([safeDir(sourceRoot),safeDir(targetRoot)]);
   if(samePath(sourceRoot,targetRoot)||within(sourceRoot,targetRoot)||within(targetRoot,sourceRoot)||
       samePath(parse(sourceRoot).root,sourceRoot)||samePath(parse(targetRoot).root,targetRoot)||
       within(sourceRoot,gitBin)||within(targetRoot,gitBin)) throw Error('Verifier custody roots are not isolated');
-  const git=safeGit(gitBin,signal,run);
+  let git=safeGit(gitBin,stageSignal,run);
   const reserve=requiredBytes=>checkStorage({targetRoot,systemDrive,requiredBytes});
   if(!await reserve(0n))return null;
   const seal={application,repository,task_id:claim.task_id,attempt_id:claim.attempt_id,revision:claim.revision,
@@ -299,6 +305,16 @@ export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim
     // and refuses missing objects before any fetch/checkout can begin.
     const plan=await planSnapshot(git,capsule,claim);
     if(!enoughTime()||!await reserve(plan.required>minimumReserve?plan.required:minimumReserve))return null;
+    // Large, registry-attested complete Voyage object closures may need more time to
+    // move. The same absolute claim still leaves 20 minutes for independent review.
+    const isLargeVoyage=application==='voyagewright'&&registryPath&&identity.partial&&plan.required>=largeVoyageThreshold;
+    const custodyBudget=isLargeVoyage?verifierCustodyBudget(claim.lease_until,started,{largeVoyage:true}):regular;
+    if(isLargeVoyage) {
+      const remaining=started+custodyBudget-Date.now();
+      if(remaining<=0||signal?.aborted)return null;
+      stageSignal=signal?AbortSignal.any([signal,AbortSignal.timeout(remaining)]):AbortSignal.timeout(remaining);
+      git=safeGit(gitBin,stageSignal,run);
+    }
     // Directory allocation is exclusive. Never delete/overwrite another attempt's state.
     await mkdir(home,{mode:0o700});
     ownsHome=true;
@@ -307,15 +323,15 @@ export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim
     if(process.platform==='win32') await git(cwd,['config','--local','core.longpaths','true']);
     // No source remotes, no hooks, no copied worktree metadata or environment.
     await git(cwd,['fetch','--update-shallow','--no-tags','--no-recurse-submodules','--no-write-fetch-head',
-      pathToFileURL(capsule).href,'refs/heads/candidate:refs/ecc/candidate'],{timeout:maxCustodyMs});
+      pathToFileURL(capsule).href,'refs/heads/candidate:refs/ecc/candidate'],{timeout:custodyBudget});
     if(!enoughTime()||!await reserve(plan.checkoutBytes+64n*miB))return null;
     await git(cwd,['merge-base','--is-ancestor',claim.base_revision,claim.revision]);
-    await git(cwd,['checkout','--detach','--no-recurse-submodules',claim.revision],{timeout:maxCustodyMs});
+    await git(cwd,['checkout','--detach','--no-recurse-submodules',claim.revision],{timeout:custodyBudget});
     if(!enoughTime()||!await reserve(0n))return null;
     if(identity.partial) {
       if(!await standaloneObjects(await safeDir(join(cwd,'.git'))) ||
           (await git(cwd,['remote']))!=='') throw Error('Verifier snapshot must not depend on external Git objects');
-      await git(cwd,['fsck','--connectivity-only','--no-reflogs','--no-dangling'],{timeout:maxCustodyMs});
+      await git(cwd,['fsck','--connectivity-only','--no-reflogs','--no-dangling'],{timeout:custodyBudget});
       if(!enoughTime()||!await reserve(0n))return null;
     }
     const retained=await sourceIdentity({sourceRoot,claim,repository,git,registryPath});
