@@ -169,3 +169,47 @@ test('a Task checklist is current, shows only the most recent check in progress,
   sqlite.prepare('UPDATE proposals SET version=3 WHERE task_id=?').run(taskId);
   assert.equal(await read(),null,'historical results do not masquerade as a current checklist');
 });
+
+test('a stale Verifier claim stops showing Running before its lease expires; a live report handoff stays pending', async t => {
+  const {stage,sqlite}=await fixture(t);
+  const id=crypto.randomUUID(), worker=crypto.randomUUID(), at=Date.now();
+  const snapshot={criteria:[{id:'check-1',description:'Review schema persistence'}],revision:head,spec_version:1};
+  sqlite.prepare(`INSERT INTO verifier_reviews
+    (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,state,snapshot,updated_at,lease_until,worker_id,assigned_at,heartbeat_at)
+    VALUES('synthetic-staging-owner','live',?,?,?,2,?,?,'active',?,?,?,?,?,?)`)
+    .run(repository,id,taskId,attempt,head,JSON.stringify(snapshot),at,at+1_800_000,worker,at-180_000,null);
+  const beat=sqlite.prepare('UPDATE verifier_reviews SET heartbeat_at=? WHERE id=?');
+  const addEvent=sqlite.prepare(`INSERT INTO verifier_run_events
+    (owner_id,namespace,repository,review_id,event_key,kind,category,recorded_at,payload)
+    VALUES('synthetic-staging-owner','live',?,?,?,?, 'lifecycle',?,'{}')`);
+  const endpoint='/api/verifier/v1?';
+  const detail=async()=> (await stage.run(endpoint+'run_id='+id)).body.review;
+  const ops=async()=> (await stage.run(endpoint+'view=operations')).body;
+  assert.equal((await detail()).state,'interrupted','stale assignment without heartbeat is not a live worker');
+  beat.run(at,id);
+  assert.equal((await detail()).state,'active');
+  addEvent.run(repository,id,'prepared','report_prepared',at);
+  assert.equal((await detail()).operational_status,'report-pending');
+  assert.equal((await ops()).active[0].operational_status,'report-pending');
+  beat.run(at-180_000,id);
+  assert.equal((await detail()).operational_status,'report-pending','newer lifecycle observation is valid liveness evidence');
+  sqlite.prepare("UPDATE verifier_run_events SET recorded_at=? WHERE review_id=? AND kind='report_prepared'").run(at-180_000,id);
+  const stopped=await detail();
+  assert.equal(stopped.state,'interrupted');
+  assert.equal(stopped.operational_status,'worker-stopped-reporting');
+  assert.equal(stopped.outcome,null);
+  assert.equal(stopped.completed_at,null);
+  assert.equal(stopped.can_cancel,false);
+  assert.equal(stopped.can_reverify,false);
+  assert.equal(stopped.checklist.report_state,'not-recorded');
+  assert.deepEqual(stopped.findings,[]);
+  assert.equal((await ops()).active_count,0);
+  assert.equal((await stage.run(endpoint+'view=history&state=interrupted')).body.reviews[0].id,id);
+  assert.equal((await stage.run(endpoint+'view=task&task_id='+taskId)).body.checklist.operational_status,'worker-stopped-reporting');
+  beat.run(at,id);
+  sqlite.prepare('UPDATE verifier_reviews SET interrupted_at=? WHERE id=?').run(at,id);
+  assert.equal((await detail()).state,'interrupted','explicit interruption outranks fresh telemetry');
+  sqlite.prepare("UPDATE verifier_reviews SET state='passed',report=? WHERE id=?").run(JSON.stringify({outcome:'passed',criteria:[{id:'check-1',status:'passed'}]}),id);
+  beat.run(at-180_000,id);
+  assert.equal((await detail()).outcome,'passed','a real report does not regress to a no-verdict status');
+});
