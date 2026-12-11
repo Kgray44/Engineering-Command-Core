@@ -1,3 +1,4 @@
+import { repairablePath } from './source-repair.mjs';
 import { readLandedCIReceipts } from './landed-ci-receipts.mjs';
 import { executionOptions, validateExecutionSettings, allowedThinking } from '../execution-options.mjs';
 import { proposedTask, validateNewTask } from '../intake.mjs';
@@ -376,7 +377,7 @@ function commandChange(task, lifecycle, { action, now, rows, access, nextVersion
     last.state = 'checkpointed';
     return { lifecycle:{
       ...lifecycle, state:'queued', start_at:now, cycle_start:lifecycle.attempts.length,
-      feedback:action.feedback.trim(), feedback_origin:access==='verifier'?'verifier':undefined, changed_assumption:undefined, followup_revision:last.candidate_revision,
+      feedback:action.feedback.trim(), feedback_origin:access==='verifier'?'verifier':access==='delivery_ci'?'github_ci':undefined, changed_assumption:undefined, followup_revision:last.candidate_revision,
       resume_attempt_id:last.id,
     } };
   }
@@ -678,7 +679,7 @@ export async function readTaskRows({ db, owner, namespace, now = Date.now(), rec
 function claimPayload(task,lifecycle,attempt,separateNotes) {
   const interrupted = lifecycle.attempts.find(item=>item.id===attempt.resume_interrupted_attempt_id);
   const feedback = [
-    lifecycle.feedback && (lifecycle.feedback_origin==='verifier'?'Independent Verifier findings for this follow-up attempt\n':'Owner feedback for this follow-up attempt\n') + lifecycle.feedback,
+    lifecycle.feedback && (lifecycle.feedback_origin==='verifier'?'Independent Verifier findings for this follow-up attempt\n':lifecycle.feedback_origin==='github_ci'?'Required GitHub CI failure (one scoped repair)\n':'Owner feedback for this follow-up attempt\n') + lifecycle.feedback,
     attempt.changed_assumption && 'Owner retry diagnosis and changed assumption\n' + attempt.changed_assumption,
   ].filter(Boolean);
   return {
@@ -696,7 +697,10 @@ const workerStates = new Set(['available', 'busy', 'claim_rejected', 'task_conne
 const workerFreshnessMs = 60_000;
 export const workerLivenessMaxAgeMs = 86_400_000;
 
-export async function taskOperation({ db, owner, namespace, body, access, validate, revision, repository, projectId, projectAware = false, cloudEnabled = false, selectorsEnabled = false, now = Date.now() }) {
+export async function taskOperation({ db, owner, namespace, body, access, validate, revision, repository, projectId, projectAware = false, cloudEnabled = false, selectorsEnabled = false, now = Date.now(), deliveryRepair }) {
+  const ciFollowup=access==='delivery_ci' && namespace==='live' && projectAware && body?.op==='command' &&
+    body.action?.type==='continue_candidate' && typeof deliveryRepair?.recheck==='function';
+  if(access==='delivery_ci'&&!ciFollowup)return failure(403,'Internal CI continuation authority required');
   const verifierFollowup = access==='verifier' && body?.op==='command' && body.action?.type==='continue_candidate';
   if (access==='verifier' && !verifierFollowup) return failure(403,'Verifier may only continue its exact authorized candidate');
   if (!body || !['list', 'get', 'register', 'command', ...workerOperations].includes(body.op)) return failure(400, 'Invalid Task operation');
@@ -704,7 +708,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
     return failure(400, 'Repository differs from the configured application');
   }
   if (workerOperations.has(body.op) && access !== 'worker') return failure(403, 'Executor authorization required');
-  if (body.op === 'command' && access !== 'owner' && !verifierFollowup && !agentCommands.has(body.action?.type)) return failure(403, 'Owner action required');
+  if (body.op === 'command' && access !== 'owner' && !verifierFollowup && !ciFollowup && !agentCommands.has(body.action?.type)) return failure(403, 'Owner action required');
   if (access === 'worker' && !workerOperations.has(body.op)) return failure(403, 'Executor scope does not allow this operation');
   if (!['list', 'get', 'worker_pulse'].includes(body.op) && !operationId.test(body.operation_id)) return failure(400, 'Operation UUID required');
   if (['get', 'command', 'report','recover_worker_candidate'].includes(body.op) && !taskId(body.task_id)) return failure(400, 'Invalid Task ID');
@@ -888,7 +892,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
     }
     const version = row.version + 1;
     const next = { ...lifecycle, event: { ...event(id, kind, version, lifecycle.state, attemptId, eventDigest), ...receipt } };
-    const guard = (fenceGraph ? unchangedGraph : 'version = ?') + (projectAware && kind === 'claim' ? ' AND ' + projectGate : '');
+    const guard = (fenceGraph ? unchangedGraph : 'version = ?') + (projectAware && (kind === 'claim' || ciFollowup) ? ' AND ' + projectGate : '');
     const args = fenceGraph ? snapshotArgs() : [row.version];
     const repairFence=verifierFollowup ? ` AND EXISTS (
       SELECT 1 FROM verifier_reviews v JOIN verifier_policies k ON k.owner_id=v.owner_id AND k.namespace=v.namespace
@@ -897,9 +901,17 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
         AND v.repository=? AND v.id=? AND v.task_version=proposals.version AND v.state='repair-required'
         AND v.report_digest=? AND k.expires_at>?)` : '';
     if(verifierFollowup) args.push(repository,body.operation_id,receipt.report_digest,now);
+    const ciFence=ciFollowup ? ` AND EXISTS (
+      SELECT 1 FROM integration_runs i WHERE i.owner_id=proposals.owner_id AND i.namespace=proposals.namespace
+        AND i.task_id=proposals.task_id AND i.task_attempt_id=? AND i.id=? AND i.version=? AND i.head_sha=?
+        AND i.pr_number=? AND i.state='blocked' AND COALESCE(json_extract(i.record,'$.stopped'),0)=0)` : '';
+    if(ciFollowup) {
+      args.push(body.action.attempt_id,deliveryRepair.integration_id,deliveryRepair.integration_version,body.action.revision,deliveryRepair.pr_number);
+      if(!await deliveryRepair.recheck())return null;
+    }
     const result = await query(`
       UPDATE proposals SET record = ?, engine = ?, version = ?, priority = ?
-      WHERE owner_id = ? AND namespace = ? AND task_id = ? AND github_state IS ? AND ${guard}${repairFence}
+      WHERE owner_id = ? AND namespace = ? AND task_id = ? AND github_state IS ? AND ${guard}${repairFence}${ciFence}
       RETURNING *
     `, JSON.stringify(task), JSON.stringify(next), version, priority, owner, namespace, row.task_id, row.github_state, ...args).first();
     if (result) rows.set(row.task_id, result);
@@ -1014,7 +1026,24 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
   const task = record(currentRow);
   const lifecycle = details(currentRow);
   if(body.op==='recover_worker_candidate' && lifecycle.executor==='codex_cloud') return failure(409,'Cloud reviews cannot be recovered as native candidates');
-  let verifierReceipt;
+  let verifierReceipt, ciReceipt;
+  if(ciFollowup) {
+    const {integration_id,integration_version,pr_number,base_sha,paths,jobs}=deliveryRepair;
+    const positive=n=>Number.isSafeInteger(n)&&n>0;
+    if(!repository || task.repository!==repository || task.owner_acceptance!=='not_reviewed' ||
+        lifecycle.executor!=='codex'||lifecycle.pending_spec||blockedTasks.has(body.task_id)||lifecycle.ci_source_repair||
+        !operationId.test(integration_id)||!positive(integration_version)||!positive(pr_number)||!revisionPattern.test(base_sha??'')||
+        !Array.isArray(paths)||paths.length<1||paths.length>12||!paths.every(repairablePath)||
+        !Array.isArray(jobs)||!jobs.length||jobs.length>5||!jobs.every(j=>[j.run_id,j.workflow_id,j.run_attempt,j.job_id].every(positive)))
+      return failure(409,'Exact current native CI repair authority required');
+    ciReceipt={integration_id,pr_number,base_sha,revision:body.action.revision,paths,jobs};
+    body={...body,action:{...body.action,feedback:[
+      'Repair the required CI failure on this exact PR. Retain the task objective and do not alter or weaken CI or protection.',
+      'Change only these previously reviewed paths: '+paths.join(', '),
+      'Inspect the tests relevant to the failing GitHub Actions jobs: '+jobs.map(j=>j.run_id+'/'+j.run_attempt+'/'+j.job_id).join(', '),
+      'Run the affected tests and return the exact repaired candidate. Do not push or open a different PR.',
+    ].join('\n').slice(0,2000)}};
+  }
   if (verifierFollowup) {
     if (!repository || task.repository!==repository || lifecycle.executor!=='codex' || lifecycle.pending_spec || blockedTasks.has(body.task_id))
       return failure(409,'Verifier repair is unavailable for the current Task state');
@@ -1040,6 +1069,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
       priority: currentRow.priority, operationId: body.operation_id })
     : body.op === 'recover_worker_candidate' ? await recoverWorkerCandidate(lifecycle,body,now) : workerChange(lifecycle, body, now);
   if (change.status) return change;
+  if(ciReceipt) change.lifecycle.ci_source_repair=ciReceipt;
   if(verifierReceipt) change.lifecycle.verifier_repairs=[...(lifecycle.verifier_repairs??[]),verifierReceipt];
   const nextTask = change.task ?? task;
   if (change.specification && !validate({ ...nextTask, ...change.specification.after })) {
@@ -1053,6 +1083,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
   const latest = lifecycle.attempts.at(-1);
   const receipt = {
     ...verifierReceipt,
+    ...(ciReceipt?{ci_source_repair:ciReceipt}:{}),
     ...(change.addendum ? { addendum: change.addendum } : {}),
     ...(change.addenda?.length ? { addenda: change.addenda.map(addendumReceipt) } : {}),
     ...(['admit','configure_execution'].includes(action?.type) ? { max_attempt_minutes:attemptLimit(change.lifecycle),

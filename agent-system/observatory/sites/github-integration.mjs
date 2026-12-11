@@ -1,3 +1,4 @@
+import { requiredRepairJobs } from './same-pull-ci.mjs';
 import { AUTH_REASON, githubReader, isRevision, RATE_REASON, readBounded, REPO } from './github.mjs';
 import { repairablePath, safeDiagnostic } from './source-repair.mjs';
 import { githubStepLog } from './github-step-logs.mjs';
@@ -319,16 +320,19 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
     } catch { return null; }
   }
 
-  async function publicationSource(task, branch) {
+  async function publicationSource(task, branch, repairRulesetId) {
     if (!token) return { reason: 'Authenticated GitHub reads are required.' };
-    const reader = githubReader(read, AbortSignal.timeout(8000), token, Date.now, null, 0, repository);
+    const reader = githubReader((url,init)=>read(url,{...init,cache:'no-store'}), AbortSignal.timeout(8000), token, Date.now, null, 0, repository);
     try {
       const branchRules = await reader.get('/rules/branches/' + encodeURIComponent(branch) + '?per_page=100');
       const rules = Array.isArray(branchRules.data) && !branchRules.hasNext ? branchRules.data : [];
-      const frozen = rules.find(rule => rule.type === 'update' && rule.ruleset_source_type === 'Repository' &&
+      const frozen = rules.find(rule => rule.type === (repairRulesetId ? 'non_fast_forward' : 'update') &&
+        (!repairRulesetId || rule.ruleset_id === repairRulesetId) && rule.ruleset_source_type === 'Repository' &&
         rule.ruleset_source === repository && positive(rule.ruleset_id) &&
         rules.some(item => item.ruleset_id === rule.ruleset_id && item.type === 'deletion'));
-      if (!frozen) return { reason: 'The integration branch needs an active ruleset restricting updates and deletion.' };
+      if (!frozen || (repairRulesetId && rules.some(rule=>rule.type==='update')))
+        return {reason:repairRulesetId ? 'The repair pull request needs its configured fast-forward-only ruleset without deletion.' :
+          'The integration branch needs an active ruleset restricting updates and deletion.'};
       const rulesetPath = '/rulesets/' + frozen.ruleset_id;
       let ruleset = (await reader.get(rulesetPath)).data;
       // GitHub omits bypass_actors for callers without write access to rulesets.
@@ -338,7 +342,7 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
         ruleset = (await policyReader.get(rulesetPath)).data;
         if (ruleset?.id !== frozen.ruleset_id) return { reason: 'GitHub did not confirm the immutable ruleset identity.' };
       }
-      if (ruleset?.enforcement !== 'active' || !Array.isArray(ruleset.bypass_actors) || ruleset.bypass_actors.length) {
+      if ((repairRulesetId && ruleset?.id!==repairRulesetId) || ruleset?.enforcement !== 'active' || !Array.isArray(ruleset.bypass_actors) || ruleset.bypass_actors.length) {
         return { reason: 'GitHub did not confirm that the integration branch ruleset disallows bypass.' };
       }
       const ref = await reader.get('/git/ref/heads/' + branch.split('/').map(encodeURIComponent).join('/')).catch(error => {
@@ -372,7 +376,89 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
     }
   }
 
-  async function openCandidatePull(task, branch, source, authorize) {
+  // Read-only validation for the separate fast-forward PR lane; the
+  // immutable publication path below keeps its original rules.
+  async function samePullSource(input) {
+    const {integration_id,pr_number,branch,prior,candidate,tree,base,proof_branch,repair_id,lane_ruleset_id}=input??{};
+    const idPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
+    if (!token || !idPattern.test(integration_id) || !idPattern.test(repair_id) || !positive(pr_number) ||
+        branch!=='aads/repair-pr/'+integration_id || proof_branch!=='aads/integration/'+repair_id ||
+        !positive(lane_ruleset_id) || ![prior,candidate,tree,base].every(isRevision) || prior===candidate) return null;
+    const uncachedRead=(url,init)=>read(url,{...init,cache:'no-store'});
+    const reader=githubReader(uncachedRead,AbortSignal.timeout(8000),token,Date.now,null,0,repository);
+    async function get(path) {
+      const result=await reader.get(path);
+      if(result.hasNext)throw Error('Incomplete same-PR observation');
+      return result.data;
+    }
+    try {
+      const path='/rulesets/'+lane_ruleset_id;
+      const [branchRules,exactProof]=await Promise.all([
+        get('/rules/branches/'+encodeURIComponent(branch)+'?per_page=100'),
+        publicationSource({head_sha:candidate,parent_sha:prior},proof_branch),
+      ]);
+      if(!exactProof.available||!exactProof.branch_exists||exactProof.tree_sha!==tree||exactProof.pr_number||
+          !Array.isArray(branchRules)||!['non_fast_forward','deletion'].every(type=>branchRules.some(rule=>
+            rule.type===type&&rule.ruleset_id===lane_ruleset_id&&rule.ruleset_source_type==='Repository'&&rule.ruleset_source===repository)))return null;
+      let rules=await get(path);
+      if(rules?.enforcement==='active'&&!Object.hasOwn(rules,'bypass_actors')&&publishToken) {
+        const policy=githubReader(uncachedRead,AbortSignal.timeout(4000),publishToken,Date.now,null,0,repository);
+        const response=await policy.get(path);if(response.hasNext)return null;
+        rules=response.data;
+      }
+      if(rules?.id!==lane_ruleset_id||rules.enforcement!=='active'||!Array.isArray(rules.bypass_actors)||rules.bypass_actors.length)return null;
+      const [pr,ref,main]=await Promise.all([get('/pulls/'+pr_number),
+        get('/git/ref/heads/'+branch.split('/').map(encodeURIComponent).join('/')),get('/git/ref/heads/main')]);
+      const actual=pr?.head?.sha;
+      if(pr?.number!==pr_number||pr.state!=='open'||pr.draft||pr.stack||
+          pr.head?.repo?.full_name!==repository||pr.base?.repo?.full_name!==repository||
+          !positive(pr.base.repo.id)||pr.head.repo.id!==pr.base.repo.id||pr.base.ref!=='main'||pr.base.sha!==base||
+          pr.head.ref!==branch||![prior,candidate].includes(actual)||
+          ref?.ref!=='refs/heads/'+branch||ref.object?.type!=='commit'||ref.object.sha!==actual||
+          main?.ref!=='refs/heads/main'||main.object?.type!=='commit'||main.object.sha!==base)return null;
+      const commit=await get('/git/commits/'+actual);
+      if(commit?.sha!==actual||!isRevision(commit.tree?.sha)||
+          (actual===candidate&&(commit.tree.sha!==tree||commit.parents?.length!==1||commit.parents[0]?.sha!==prior)))return null;
+      return {repository,pr_number,branch,head_sha:actual,base_sha:base,tree_sha:commit.tree.sha,
+        proof_branch,proof_head:candidate,proof_tree:tree};
+    } catch { return null; }
+  }
+
+  async function repairDiffAllowed(parent,head,paths) {
+    if(!token||!isRevision(parent)||!isRevision(head)||parent===head||!Array.isArray(paths)||!paths.length||
+        paths.length>12||!paths.every(repairablePath))return false;
+    try {
+      const reader=githubReader((url,init)=>read(url,{...init,cache:'no-store'}),
+        AbortSignal.timeout(6000),token,Date.now,null,0,repository);
+      const result=await reader.get('/compare/'+parent+'...'+head+'?per_page=100');
+      const diff=result.data;
+      return !result.hasNext&&diff?.status==='ahead'&&diff.ahead_by===1&&diff.behind_by===0&&
+        diff.base_commit?.sha===parent&&diff.merge_base_commit?.sha===parent&&diff.total_commits===1&&
+        diff.commits?.length===1&&diff.commits[0]?.sha===head&&Array.isArray(diff.files)&&
+        diff.files.length>=1&&diff.files.length<=paths.length&&new Set(diff.files.map(f=>f.filename)).size===diff.files.length&&
+        diff.files.every(file=>file.status==='modified'&&paths.includes(file.filename));
+    } catch {return false;}
+  }
+
+  async function initialRepairPullSource(task, scope) {
+    const {integration_id,lane_ruleset_id}=scope??{};
+    if(!/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(integration_id) ||
+        !positive(lane_ruleset_id) || !isRevision(task?.tree_sha)) return {reason:'Invalid protected repair-lane scope.'};
+    const proof=await publicationSource(task,'aads/integration/'+integration_id);
+    if(!proof.available || !proof.branch_exists || proof.pr_number || proof.tree_sha!==task.tree_sha)
+      return {reason:'The original candidate must be frozen before opening the repair pull request.'};
+    return publicationSource(task,'aads/repair-pr/'+integration_id,lane_ruleset_id);
+  }
+  async function openInitialRepairPull(task,scope,authorize) {
+    if(typeof authorize!=='function')return {status:'rejected'};
+    const source=await initialRepairPullSource(task,scope);
+    if(!source.available || source.tree_sha!==task.tree_sha || !await authorize())return {status:'rejected'};
+    return writeCandidatePull(task,'aads/repair-pr/'+scope.integration_id,source,authorize,()=>initialRepairPullSource(task,scope));
+  }
+  function openCandidatePull(task,branch,source,authorize) {
+    return writeCandidatePull(task,branch,source,authorize,()=>publicationSource(task,branch));
+  }
+  async function writeCandidatePull(task, branch, source, authorize, observe) {
     if (!publishToken) return { status: 'rejected' };
     try {
       const post = (path, body) => fetcher('https://api.github.com/repos/' + repository + path, {
@@ -387,7 +473,7 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
         await created.body?.cancel();
         if (created.status !== 201) return { status: [400, 401, 403, 404].includes(created.status) ? 'rejected' : 'unknown' };
       }
-      const verified = await publicationSource(task, branch);
+      const verified = await observe();
       if (!verified.available || !verified.branch_exists || verified.tree_sha !== source.tree_sha) return { status: 'unknown' };
       if (verified.pr_number) return { status: 'opened', pr_number: verified.pr_number };
       if (authorize && !await authorize()) return {status:'rejected',reason:'authorization_expired'};
@@ -401,10 +487,14 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
     return { status: 'unknown' };
   }
 
-  async function repairSource(run, { includeLogs = false, evidence: observed, allowedPaths } = {}) {
-    const evidence = observed ?? await inspect({ ...run, expected_base: run.evidence?.base_sha });
+  async function repairSource(run, { includeLogs = false, evidence: observed, allowedPaths, requireExactNativeFailure = false } = {}) {
+    const evidence = (!requireExactNativeFailure && observed) || await inspect({ ...run, expected_base: run.evidence?.base_sha });
     if (evidence.reason !== 'ci_failure') return null;
-    const jobs = (evidence.jobs ?? []).filter(job => !job.infrastructure && job.failed_steps?.length && job.head_sha === run.head_sha);
+    const jobs = requireExactNativeFailure
+      ? requiredRepairJobs({pr_number:run.pr_number, head_sha:run.head_sha, base_sha:run.evidence?.base_sha},
+          // The non-preview inspect above always uses the authenticated GitHub reader.
+          {...evidence,check_source:'github_authenticated_check_runs'})
+      : (evidence.jobs ?? []).filter(job => !job.infrastructure && job.failed_steps?.length && job.head_sha === run.head_sha);
     if (!jobs.length || !token) return null;
     const reader = githubReader(read, AbortSignal.timeout(8000), token, Date.now, null, 0, repository);
     try {
@@ -422,8 +512,12 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
             number:step.number, name:safeDiagnostic(step.name),
           })) })) };
       if (!includeLogs) return result;
-      const targets = result.jobs.flatMap((job,index) => jobs[index].required_check
-        ? job.steps.map(step=>({job:jobs[index],step})) : []).slice(0,3);
+      // The strict filter already confines siblings to an authenticated
+      // required failure's exact workflow attempt. Collect their actionable
+      // diagnostics first; an aggregate failure alone often has no test detail.
+      const targets = result.jobs.flatMap((job,index) => requireExactNativeFailure || jobs[index].required_check
+        ? job.steps.map(step=>({job:jobs[index],step})) : [])
+        .sort((a,b)=>requireExactNativeFailure ? Number(a.job.required_check)-Number(b.job.required_check) : 0).slice(0,3);
       const logSignal = AbortSignal.timeout(6500);
       await Promise.all(targets.map(async ({job,step}) => {
         step.log = await githubStepLog({ fetcher, token, signal:logSignal, apiVersion, job, step, repository, paths:allowedPaths ?? paths });
@@ -483,5 +577,5 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
     }
   }
   return { inspect, inspectLanded, preview: candidate => inspect(candidate, true), requestMerge, rerunTarget,
-    mergeStatus, publicationSource, openCandidatePull, repairSource, transferAnchor };
+    mergeStatus, publicationSource, samePullSource, repairDiffAllowed, initialRepairPullSource, openInitialRepairPull, openCandidatePull, repairSource, transferAnchor };
 }

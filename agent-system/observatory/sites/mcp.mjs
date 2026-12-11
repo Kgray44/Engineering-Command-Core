@@ -80,7 +80,7 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
      secret:env.ECC_GITHUB_CHECKS_APP_PEM,repository,fetcher,diagnostic:status=>{readerStatus=status;}});
    const readToken=await reader();
    if (!readToken) return result({status:503,error:'Authenticated GitHub Checks reader unavailable',reason:readerStatus},true);
-   const response=await integrationOperation({db:env.DB,owner,namespace,repository,body:args.request,access,worker:true,deliveryWorker:true,rerunJob,
+   const response=await integrationOperation({db:env.DB,owner,namespace,repository,body:args.request,access,worker:true,deliveryWorker:true,rerunJob,taskValidate:validate,
      github:githubIntegration(fetcher,readToken,access.merge_enabled?env.GITHUB_INTEGRATION_MERGE_TOKEN:null,
        access.publish_enabled?env.GITHUB_INTEGRATION_PUBLISH_TOKEN:null,repository)});
    return result({status:response.status,...response.body},response.status>=400);
