@@ -45,7 +45,7 @@ async function fixture(t) {
   git(workspace,'commit','-am','candidate');
   await writeFile(join(workspace,'untracked-credential-sentinel.txt'),'Do not copy generated workspace files.');
   const revision=git(workspace,'rev-parse','HEAD'), tree=git(workspace,'rev-parse','HEAD^{tree}');
-  const claim={repository,task_id:task,attempt_id:attempt,revision,base_revision:base,lease_until:new Date(Date.now()+90_000).toISOString()};
+  const claim={repository,task_id:task,attempt_id:attempt,revision,base_revision:base,lease_until:new Date(Date.now()+45*60_000).toISOString()};
   const options={claim,application:'aetherwake',repository,sourceRoot,targetRoot,gitBin,checkStorage:async()=>true};
   return {claim,options,workspace,sourceRoot,targetRoot,upstream,base,revision,tree};
 }
@@ -116,7 +116,7 @@ test('linked source requires the exact active lifecycle marker, branch and trust
   assert.equal(git(result.cwd,'rev-parse','HEAD^{tree}'),f.tree);
   await assert.rejects(readFile(join(result.cwd,'.voyagewright-workspace.json')),{code:'ENOENT'});
 });
-for (const scenario of ['complete','missing','wrong-scope','linked-cache']) {
+for (const scenario of ['complete','large','large-short-lease','missing','wrong-scope','linked-cache']) {
   test('registered VoyageWright partial store requires full offline closure: '+scenario, async t=>{
     const f=await fixture(t);
     const voyage='Kgray44/treasurehuntSoT', scoped=scenario==='wrong-scope'?repository:voyage;
@@ -150,18 +150,33 @@ for (const scenario of ['complete','missing','wrong-scope','linked-cache']) {
       assert.ok(args.includes('protocol.allow=never'));
       const cwd=args[args.indexOf('-C')+1];
       assert.ok(cwd.startsWith(f.targetRoot));
-      telemetry.push(args.slice(args.indexOf('-C')+2));
-      return promisify(execFile)(bin,args,options);
+      const step=args.slice(args.indexOf('-C')+2);
+      telemetry.push({step,timeout:options.timeout});
+      const result=await promisify(execFile)(bin,args,options);
+      if(scenario.startsWith('large')&&step[0]==='ls-tree'){
+        // Exercise measured large-closure routing while retaining a tiny real Git fixture.
+        result.stdout=result.stdout.replace(/(blob [a-f0-9]{40}\s+)\d+\t/g,(_match,prefix)=>prefix+'10737418240\t');
+      }
+      return result;
     };
     const options={...f.options,application:scoped===voyage?'voyagewright':'aetherwake',
-      repository:scoped,registryPath,claim:{...f.claim,repository:scoped,task_id:linkedTask},run};
-    if(scenario!=='complete') {
+      repository:scoped,registryPath,claim:{...f.claim,repository:scoped,task_id:linkedTask,
+        ...(scenario==='large-short-lease'?{lease_until:new Date(Date.now()+19*60_000).toISOString()}:{})},run};
+    if(scenario==='large-short-lease'){
+      assert.equal(await prepareVerifierCustody(options),null);
+      assert.ok(!telemetry.some(({step})=>step[0]==='fetch'));
+      assert.deepEqual(await readdir(join(f.targetRoot,options.application)),[]);
+      return;
+    }
+    if(scenario!=='complete'&&scenario!=='large') {
       await assert.rejects(prepareVerifierCustody(options),scenario==='missing'?/Git|unsafe path/i:scenario==='linked-cache'?/linked Git object/i:/promisor/i);
-      assert.ok(!telemetry.some(args=>args[0]==='fetch'));
+      assert.ok(!telemetry.some(({step})=>step[0]==='fetch'));
       assert.deepEqual(await readdir(join(f.targetRoot,options.application)),[]);
     } else {
       const result=await prepareVerifierCustody(options);
       assert.equal(git(result.cwd,'rev-parse','HEAD^{tree}'),f.tree);
+      assert.equal(telemetry.find(({step})=>step[0]==='fetch').timeout,(scenario==='large'?24:8)*60_000);
+      if(scenario==='large')return;
       assert.equal(git(result.cwd,'remote'),'');
       assert.ok(!(await readdir(join(result.cwd,'.git','objects','pack'))).some(name=>name.endsWith('.promisor')));
       await assert.rejects(readFile(join(result.cwd,'.git','objects','info','alternates')),{code:'ENOENT'});
@@ -257,6 +272,10 @@ test('bounded custody allows the observed large-pack time without using the revi
   assert.equal(verifierCustodyBudget(lease(5*60_000),now),178_000);
   assert.equal(verifierCustodyBudget(lease(60_000),now),0);
   assert.equal(verifierCustodyBudget('invalid',now),0);
+  assert.equal(verifierCustodyBudget(lease(45*60_000),now,{largeVoyage:true}),24*60_000);
+  assert.equal(verifierCustodyBudget(lease(30*60_000),now,{largeVoyage:true}),598_000);
+  assert.equal(verifierCustodyBudget(lease(20*60_000),now,{largeVoyage:true}),0);
+  assert.equal(verifierCustodyBudget('invalid',now,{largeVoyage:true}),0);
 });
 test('an interrupted Git fetch and busy cleanup never overwrite or remove the old attempt', async t=>{
   const f=await fixture(t);
