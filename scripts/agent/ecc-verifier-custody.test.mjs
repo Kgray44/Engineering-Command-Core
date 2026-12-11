@@ -6,7 +6,8 @@ import {isAbsolute, join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import test from 'node:test';
 import {promisify} from 'node:util';
-import {prepareVerifierCustody,verifierCustodyBudget} from './ecc-verifier-custody.mjs';
+import {transferReviewedCandidate} from './integration-transfer.mjs';
+import {readVerifierDeliveryObjects,prepareVerifierCustody,verifierCustodyBudget} from './ecc-verifier-custody.mjs';
 
 const task='task_00000000-0000-4000-8000-000000000010';
 const attempt='attempt_00000000-0000-4000-8000-000000000020';
@@ -28,9 +29,10 @@ async function fixture(t) {
   git(upstream,'init','--initial-branch=main');
   git(upstream,'config','user.name','Test');
   git(upstream,'config','user.email','test@example.invalid');
-  await writeFile(join(upstream,'item.txt'),'historical\n');
-  git(upstream,'add','item.txt');git(upstream,'commit','-m','historical');
-  await writeFile(join(upstream,'item.txt'),'base\n');
+  await mkdir(join(upstream,'src'));
+  await writeFile(join(upstream,'src/item.txt'),'historical\n');
+  git(upstream,'add','src/item.txt');git(upstream,'commit','-m','historical');
+  await writeFile(join(upstream,'src/item.txt'),'base\n');
   git(upstream,'commit','-am','base changed');
   const base=git(upstream,'rev-parse','HEAD');
   const workspace=join(sourceRoot,task);
@@ -39,7 +41,7 @@ async function fixture(t) {
   git(workspace,'switch','-c',branch);
   git(workspace,'config','user.name','Test');
   git(workspace,'config','user.email','test@example.invalid');
-  await writeFile(join(workspace,'item.txt'),'exact candidate\n');
+  await writeFile(join(workspace,'src/item.txt'),'exact candidate\n');
   git(workspace,'commit','-am','candidate');
   await writeFile(join(workspace,'untracked-credential-sentinel.txt'),'Do not copy generated workspace files.');
   const revision=git(workspace,'rev-parse','HEAD'), tree=git(workspace,'rev-parse','HEAD^{tree}');
@@ -57,7 +59,7 @@ test('automatic custody retains a shallow base, not source metadata, and reuses 
   assert.equal(git(fresh.cwd,'rev-parse','HEAD^{tree}'),f.tree);
   assert.equal(git(fresh.cwd,'branch','--show-current'),'');
   assert.equal(git(fresh.cwd,'merge-base','--is-ancestor',f.base,f.revision),'');
-  assert.equal(await readFile(join(fresh.cwd,'item.txt'),'utf8'),'exact candidate\n');
+  assert.equal(await readFile(join(fresh.cwd,'src/item.txt'),'utf8'),'exact candidate\n');
   assert.equal(git(fresh.cwd,'status','--porcelain=v1'),'');
   assert.equal(git(fresh.cwd,'remote'),'');
   assert.equal((await readFile(join(fresh.cwd,'.git','shallow'),'utf8')).trim(),f.base);
@@ -126,7 +128,7 @@ for (const scenario of ['complete','missing','wrong-scope','linked-cache']) {
     await writeFile(registryPath,JSON.stringify({config:{repository:scoped,commonDir:common},records:[row]}));
     await writeFile(join(linked,'.voyagewright-workspace.json'),JSON.stringify(row));
     if(scenario==='missing') {
-      const blob=git(f.workspace,'rev-parse',f.revision+':item.txt');
+      const blob=git(f.workspace,'rev-parse',f.revision+':src/item.txt');
       await rm(join(common,'objects',blob.slice(0,2),blob.slice(2)));
     }
     const packDir=join(common,'objects','pack');
@@ -165,6 +167,65 @@ for (const scenario of ['complete','missing','wrong-scope','linked-cache']) {
       await assert.rejects(readFile(join(result.cwd,'.git','objects','info','alternates')),{code:'ENOENT'});
       assert.equal(await readFile(marker,'utf8'),'');
       assert.equal(git(f.workspace,'config','remote.origin.promisor'),'true');
+      const delivery={targetRoot:f.targetRoot,application:'voyagewright',repository:voyage,
+        claim:{...options.claim,tree:f.tree}};
+      const objects=join(result.cwd,'.git','objects');
+      assert.deepEqual(await readVerifierDeliveryObjects(delivery),{objectDir:objects,shallowBase:f.base});
+      for(const [key,value] of Object.entries({tree:'a'.repeat(40),base_revision:'b'.repeat(40),
+        revision:'c'.repeat(40),attempt_id:'attempt_00000000-0000-4000-8000-000000000021'})) {
+        await assert.rejects(readVerifierDeliveryObjects({...delivery,claim:{...delivery.claim,[key]:value}}));
+      }
+      await assert.rejects(readVerifierDeliveryObjects({...delivery,application:'aetherwake'}));
+      // Delivery never needs the verified worktree or runs its Git configuration.
+      await writeFile(join(result.cwd,'src/item.txt'),'not the committed object');
+      assert.deepEqual(await readVerifierDeliveryObjects(delivery),{objectDir:objects,shallowBase:f.base});
+      await writeFile(join(result.cwd,'src/item.txt'),'exact candidate\n');
+      const id='00000000-0000-4000-8000-000000000050';
+      const deliveryScratch=join(f.targetRoot,'delivery');
+      await mkdir(deliveryScratch);
+      const bare=join(f.targetRoot,'local-remote.git');
+      git(f.targetRoot,'clone','--bare',pathToFileURL(f.upstream).href,bare);
+      const expectedURL='https://github.com/'+voyage+'.git';
+      const fakeCredential='github_pat_'+'x'.repeat(30);
+      const view={id:linkedTask,head_sha:f.revision,parent_sha:f.base,tree_sha:f.tree,branch};
+      const job={integration_id:id,branch:'aads/integration/'+id,task:{...view,authorization:'scoped_independent_verifier',attempt_id:attempt}};
+      let writes=0;
+      const deliver=opts=>transferReviewedCandidate({
+        job,workspace:linked,scratchRoot:deliveryScratch,token:fakeCredential,gitBin,
+        application:'voyagewright',repository:voyage,verifierCustodyRoot:f.targetRoot,
+        authorize:async (tree,boundary)=>tree===f.tree&&boundary===f.base,
+        run:async(bin,args,options)=>{
+          // Real object negotiation and ref update against a disposable bare Git repository.
+          if(args.includes('push')||args.includes('ls-remote')) {
+            if(args.includes('push')) writes++;
+            assert.ok(!args.some(value=>value.includes(fakeCredential)||value==='--force'));
+            args=args.map(value=>value===expectedURL?pathToFileURL(bare).href:value);
+            args.splice(0,0,'-c','protocol.file.allow=always');
+          }
+          assert.ok(!args.some(value=>value===linked||value===result.cwd));
+          return promisify(execFile)(bin,args,options);
+        },...opts,
+      });
+      assert.deepEqual(await deliver({authorize:async()=>false}),{status:'failed'});
+      assert.equal(writes,0);
+      assert.deepEqual(await deliver(),{status:'submitted',tree_sha:f.tree});
+      assert.equal(git(bare,'rev-parse','refs/heads/'+job.branch),f.revision);
+      const repairID='00000000-0000-4000-8000-000000000060';
+      const proof={task_id:linkedTask,candidate_sha:f.revision,head_sha:f.base,tree_sha:f.tree,
+        retained_branch:branch,attempt_id:attempt};
+      const repair={...job,kind:'repair_proof',ref_id:repairID,branch:'aads/integration/'+repairID,
+        task:view,proof,repair_paths:['src/item.txt']};
+      assert.deepEqual(await deliver({job:{...repair,proof:{...proof,attempt_id:undefined}}}),{status:'failed'});
+      assert.deepEqual(await deliver({job:repair}),{status:'submitted',tree_sha:f.tree});
+      assert.equal(git(bare,'rev-parse','refs/heads/'+repair.branch),f.revision);
+      const activeBranch='aads/repair-pr/'+id;
+      git(bare,'update-ref','refs/heads/'+activeBranch,f.base);
+      assert.deepEqual(await deliver({
+        job:{...repair,kind:'repair_advance',advance:{branch:activeBranch,previous_head:f.base,tree_sha:f.tree,pr_number:12}},
+        authorizeAdvance:async(tree,base,accepted)=>tree===f.tree&&base===f.base&&accepted.pr_number===12,
+      }),{status:'submitted',tree_sha:f.tree});
+      assert.equal(git(bare,'rev-parse','refs/heads/'+activeBranch),f.revision);
+      assert.equal(writes,3);
       const sealedPacks=join(result.cwd,'.git','objects','pack');
       await writeFile(join(sealedPacks,'unexpected.promisor'),'');
       await assert.rejects(prepareVerifierCustody(options),/independent clean detached checkout/i);
@@ -183,7 +244,7 @@ test('rejects committed gitlinks, leaves no partial snapshot, and ignores ambien
   process.env.GIT_CONFIG_COUNT='999x'; // Would make any inherited Git invocation fail.
   try {
     const result=await prepareVerifierCustody(f.options);
-    assert.equal(await readFile(join(result.cwd,'item.txt'),'utf8'),'exact candidate\n');
+    assert.equal(await readFile(join(result.cwd,'src/item.txt'),'utf8'),'exact candidate\n');
   } finally { if(old===undefined)delete process.env.GIT_CONFIG_COUNT; else process.env.GIT_CONFIG_COUNT=old; }
 });
 

@@ -5,6 +5,8 @@ import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { advanceReviewedPullHead } from './same-pull-advance.mjs';
 
+import { readVerifierDeliveryObjects } from './ecc-verifier-custody.mjs';
+
 const runFile = promisify(execFile);
 const sha = /^[a-f0-9]{40}$/;
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
@@ -35,7 +37,7 @@ async function optionalFile(path, max, filesystem) {
 }
 
 export async function transferReviewedCandidate({ job, workspace, scratchRoot, token, gitBin, authorize, authorizeAdvance, signal, repository = aetherwakeRepository,
-  run = runFile, filesystem = { lstat, mkdtemp, readFile, realpath, rm, writeFile } }) {
+  verifierCustodyRoot, application, run = runFile, filesystem = { lstat, mkdtemp, readFile, realpath, rm, writeFile } }) {
   if (typeof repository !== 'string' || !repositoryName.test(repository) || /\/(?:\.|\.\.)$/.test(repository)) return { status: 'failed' };
   const remote = 'https://github.com/' + repository + '.git';
   const { task, integration_id: id } = job;
@@ -54,39 +56,54 @@ export async function transferReviewedCandidate({ job, workspace, scratchRoot, t
   const env = environment(token);
   const readEnv = { ...env, GIT_CONFIG_COUNT: '0', GIT_CONFIG_VALUE_0: '' };
   const git = async (cwd, args, options = {}) => (await run(gitBin, [
-    '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'protocol.allow=never',
+    '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.commitGraph=false', '-c', 'protocol.allow=never',
     '-c', 'protocol.https.allow=always', '-c', 'http.followRedirects=false', '-C', cwd, ...args,
   ], { env: readEnv, windowsHide: true, timeout: 20_000, maxBuffer: 16 * 1024, signal, ...options })).stdout.trim();
   let scratch;
   let sending = false;
   try {
-    const root = await filesystem.realpath(workspace);
-    const gitDir = join(root, '.git');
-    const objectDir = join(gitDir, 'objects');
-    if (root !== workspace || await filesystem.realpath(gitDir) !== gitDir ||
-        await filesystem.realpath(objectDir) !== objectDir || objectDir.includes(delimiter) ||
-        await optionalFile(join(objectDir, 'info', 'alternates'), 4096, filesystem) !== null) return { status: 'failed' };
-    const [configured, identity, dirty] = await Promise.all([
-      git(root, ['config', '--local', '--get-all', 'remote.origin.url']),
-      git(root, ['rev-parse', '--show-toplevel', '--absolute-git-dir', 'HEAD']),
-      git(root, ['status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none']),
-    ]);
-    const [top, actualGit, currentHead] = identity.split(/\r?\n/);
-    if (dirty || currentHead !== task.head_sha ||
-        ![remote.toLowerCase(), remote.slice(0, -4).toLowerCase()].includes(configured.toLowerCase()) ||
-        await filesystem.realpath(top) !== root || await filesystem.realpath(actualGit) !== gitDir ||
-        await git(root, ['symbolic-ref', '--short', 'HEAD']) !== task.branch) return { status: 'failed' };
+    let objectDir, shallowBase;
+    const repairJob=job.kind==='repair_proof'||job.kind==='repair_advance';
+    const useSeal=verifierCustodyRoot!==undefined&&application==='voyagewright'&&
+      (repairJob||task.authorization==='scoped_independent_verifier');
+    if(useSeal) {
+      const proof=job.proof;
+      if(repairJob&&(!proof||proof.task_id!==task.id||
+          proof.candidate_sha!==task.head_sha||proof.head_sha!==task.parent_sha||
+          proof.tree_sha!==task.tree_sha||proof.retained_branch!==task.branch)) return {status:'failed'};
+      ({objectDir,shallowBase}=await readVerifierDeliveryObjects({targetRoot:verifierCustodyRoot,application,repository,
+        claim:{repository,task_id:task.id,attempt_id:repairJob?proof.attempt_id:task.attempt_id,
+          revision:task.head_sha,base_revision:task.parent_sha,tree:task.tree_sha}}));
+      if(objectDir.includes(delimiter)) return {status:'failed'};
+    } else {
+      const root = await filesystem.realpath(workspace);
+      const gitDir = join(root, '.git');
+      objectDir = join(gitDir, 'objects');
+      if (root !== workspace || await filesystem.realpath(gitDir) !== gitDir ||
+          await filesystem.realpath(objectDir) !== objectDir || objectDir.includes(delimiter) ||
+          await optionalFile(join(objectDir, 'info', 'alternates'), 4096, filesystem) !== null) return { status: 'failed' };
+      const [configured, identity, dirty] = await Promise.all([
+        git(root, ['config', '--local', '--get-all', 'remote.origin.url']),
+        git(root, ['rev-parse', '--show-toplevel', '--absolute-git-dir', 'HEAD']),
+        git(root, ['status', '--porcelain', '--untracked-files=normal', '--ignore-submodules=none']),
+      ]);
+      const [top, actualGit, currentHead] = identity.split(/\r?\n/);
+      if (dirty || currentHead !== task.head_sha ||
+          ![remote.toLowerCase(), remote.slice(0, -4).toLowerCase()].includes(configured.toLowerCase()) ||
+          await filesystem.realpath(top) !== root || await filesystem.realpath(actualGit) !== gitDir ||
+          await git(root, ['symbolic-ref', '--short', 'HEAD']) !== task.branch) return { status: 'failed' };
 
-    const shallow = await optionalFile(join(gitDir, 'shallow'), 4096, filesystem);
-    const shallowBase = shallow?.trim();
-    if (shallow !== null && !sha.test(shallowBase)) return { status: 'failed' };
+      const shallow = await optionalFile(join(gitDir, 'shallow'), 4096, filesystem);
+      shallowBase = shallow?.trim();
+      if (shallow !== null && !sha.test(shallowBase)) return { status: 'failed' };
+    }
     scratch = await filesystem.mkdtemp(join(scratchRoot, '.aads-transfer-'));
     await git(scratch, ['init', '--bare', '--template=']);
     if (shallowBase) await filesystem.writeFile(join(scratch, 'shallow'), shallowBase + '\n', { flag: 'wx' });
     const objectEnv = { ...readEnv, GIT_ALTERNATE_OBJECT_DIRECTORIES: objectDir };
     const identityLine = await git(scratch, ['show', '--no-patch', '--format=%H %P %T', task.head_sha], { env: objectEnv });
     const [head, parent, tree, extra] = identityLine.split(' ');
-    if (head !== task.head_sha || parent !== task.parent_sha || !sha.test(tree) || extra) return { status: 'failed' };
+    if (head !== task.head_sha || parent !== task.parent_sha || !sha.test(tree) || extra || (useSeal && tree!==task.tree_sha)) return { status: 'failed' };
     if (await git(scratch, ['cat-file', '-t', tree], { env: objectEnv }) !== 'tree') return { status: 'failed' };
     if (shallowBase) await git(scratch, ['merge-base', '--is-ancestor', shallowBase, head], { env: objectEnv });
     if (job.repair_paths!==undefined || advance) {
