@@ -205,8 +205,18 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
     const destination=sourceDestination.current;
     sourceDestination.current=null;
     if(destination) {
-      if(window.location.hash!==destination) window.location.hash=destination;
-      else if(!exposeIntelligenceAction(destination.slice(1))) document.querySelector('main h1')?.focus({preventScroll:true});
+      const focusDestination=()=>{
+        if(window.location.hash!==destination||exposeIntelligenceAction(destination.slice(1))) return;
+        const heading=document.querySelector('main h1')??document.querySelector('main h2')??document.querySelector('main');
+        if(!heading) return;
+        if(!heading.hasAttribute('tabindex')) heading.tabIndex=-1;
+        heading.focus({preventScroll:true});
+      };
+      if(window.location.hash===destination) focusDestination();
+      else {
+        window.addEventListener('hashchange',()=>requestAnimationFrame(focusDestination),{once:true});
+        window.location.hash=destination;
+      }
       return;
     }
     const target=opener.current?.isConnected?opener.current:trigger.current;

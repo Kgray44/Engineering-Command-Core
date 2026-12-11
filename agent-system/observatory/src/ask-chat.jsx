@@ -36,10 +36,13 @@ function PortalFlight({phase}) {
     return ()=>flight.current?.cancel();
   },[]);
   useLayoutEffect(()=>{
-    if(phase==='closing') {
-      flight.current.playbackRate=-flightTiming.duration/360;
-      flight.current.play();
+    if(phase!=='closing') return;
+    if(!flight.current.currentTime) {
+      flight.current.pause();
+      return;
     }
+    flight.current.playbackRate=-flightTiming.duration/360;
+    flight.current.play();
   },[phase]);
   return <div ref={element} className="ecc-chat-portal-flight" data-direction={phase} aria-hidden="true">
     <ChatShader><Suspense fallback={null}>
