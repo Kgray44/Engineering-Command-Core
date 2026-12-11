@@ -253,3 +253,34 @@ test('retains actual native reviewer root-tree evidence without reopening execut
   assert.equal((await run({op:'report',...key,report},'worker')).status,200);
 });
 
+
+test('repair review keeps the original Task baseline, immediate base and exact native CI evidence distinct',async t=>{
+  const {run,sqlite,task,engine}=fixture(t);
+  const original='d'.repeat(40), firstCandidate='e'.repeat(40);
+  const first={...engine.attempts[0],id:'attempt_'+crypto.randomUUID(),state:'checkpointed',revision:original,candidate_revision:firstCandidate,branch:'candidate/one'};
+  const second={...engine.attempts[0],id:'attempt_'+crypto.randomUUID(),state:'checkpointed',revision:firstCandidate,candidate_revision:base,branch:first.branch};
+  const latest={...engine.attempts[0],branch:first.branch};
+  const ci={integration_id:crypto.randomUUID(),pr_number:919,base_sha:original,revision:firstCandidate,
+    paths:['tests/brightwork/text-integrity.test.mjs'],jobs:[{run_id:48829148573,workflow_id:425305009,run_attempt:1,job_id:150139136373}]};
+  const stored={...engine,event:{operation_id:crypto.randomUUID()},attempts:[first,second,latest],ci_source_repair:{...ci,private_blob:'never in reviewer input'}};
+  sqlite.prepare('UPDATE proposals SET record=?,engine=?,version=2 WHERE task_id=?')
+    .run(JSON.stringify({...task,revision:original}),JSON.stringify(stored),task_id);
+  assert.equal((await run({op:'enroll',task_id,attempt_id,revision,ci_source_repair:{...ci,pr_number:999}})).status,200);
+  const response=await run({op:'claim',receipt:crypto.randomUUID()},'worker',1100);
+  const active=response.body.claim;
+  assert.equal(active.base_revision,base);
+  assert.equal(active.task_base_revision,original);
+  assert.deepEqual(active.ci_source_repair,{...ci,source_attempt_id:first.id});
+  assert.equal((await run({op:'report',receipt:sqlite.prepare('SELECT receipt FROM verifier_reviews').get().receipt,
+    id:active.id,report:successful()},'worker',1200)).status,200);
+});
+
+test('non-repair reviews cannot gain native CI evidence from caller input or unrelated attempt history',async t=>{
+  const {run,sqlite,engine}=fixture(t);
+  const forged={integration_id:crypto.randomUUID(),pr_number:919,base_sha:'d'.repeat(40),revision:'e'.repeat(40),
+    paths:['tests/example.test.mjs'],jobs:[{run_id:11,workflow_id:22,run_attempt:1,job_id:33}]};
+  sqlite.prepare('UPDATE proposals SET engine=?,version=2 WHERE task_id=?').run(JSON.stringify({...engine,event:{operation_id:crypto.randomUUID()},ci_source_repair:forged}),task_id);
+  assert.equal((await run({op:'enroll',task_id,attempt_id,revision,ci_source_repair:forged})).status,200);
+  const {body:{claim:active}}=await run({op:'claim',receipt:crypto.randomUUID()},'worker');
+  assert.equal(active.ci_source_repair,undefined);
+});
