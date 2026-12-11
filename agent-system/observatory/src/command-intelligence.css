@@ -234,5 +234,6 @@
 @media (max-width: 650px) {
   .ecc-intelligence-strip { align-items: flex-start; gap: .5rem; }
   .ecc-intelligence-label { flex-basis: 100%; }
+  body:has(.ecc-memory-confirm) .ecc-ask-launcher { visibility: hidden; }
   .ecc-intelligence-actions { flex-basis: 100%; }
 }

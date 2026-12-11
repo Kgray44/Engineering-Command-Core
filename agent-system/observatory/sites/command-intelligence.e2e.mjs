@@ -184,6 +184,15 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.keyboard.press('Escape');
 
   await page.setViewportSize({width:390,height:844});
+  await askTrigger.tap().catch(async ()=>askTrigger.click());
+  await dialog.waitFor();
+  assert.equal(await dialog.evaluate(node=>{
+    const rect=node.getBoundingClientRect();
+    return rect.left>=0&&rect.right<=window.innerWidth&&rect.top>=0&&rect.bottom<=window.innerHeight;
+  }),true);
+  await capture('ask-ecc-mobile');
+  await dialog.getByRole('button',{name:'Close Ask ECC',exact:true}).click();
+  await dialog.waitFor({state:'hidden'});
   await page.getByRole('button',{name:'Engineering Memory',exact:true}).click();
   await page.getByRole('heading',{name:'Engineering lessons',exact:true}).waitFor();
   await strip.getByRole('button',{name:'Search lessons',exact:true}).click();
@@ -217,7 +226,11 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.getByRole('link',{name:'Open original lesson',exact:true}).click();
   await page.getByRole('button',{name:'Revoke lesson',exact:true}).click();
   await page.getByRole('button',{name:'Confirm',exact:true}).scrollIntoViewIfNeeded();
+  await askTrigger.waitFor({state:'hidden'});
   await capture('memory-confirm-mobile');
+  await page.getByRole('region',{name:'Confirm Memory change'}).getByRole('button',{name:'Cancel',exact:true}).click();
+  await askTrigger.waitFor({state:'visible'});
+  await page.getByRole('button',{name:'Revoke lesson',exact:true}).click();
   await page.getByRole('button',{name:'Confirm',exact:true}).click();
   await page.getByText('Revoked',{exact:true}).waitFor();
   const revoked=await stage.run('/api/engineering-memory/v1?id='+firstLesson);
