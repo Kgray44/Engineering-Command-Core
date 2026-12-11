@@ -204,6 +204,42 @@ async function standaloneObjects(gitDir) {
     (await readdir(pack,{withFileTypes:true})).every(file=>file.isFile()&&!file.isSymbolicLink()&&!file.name.endsWith('.promisor'));
 }
 
+const custodyKey = claim => createHash('sha256')
+  .update(JSON.stringify([claim.task_id,claim.attempt_id,claim.revision])).digest('hex').slice(0,40);
+
+/** Read only verifier-created Git objects; never execute or consult its checkout config. */
+export async function readVerifierDeliveryObjects({targetRoot,application,repository,claim}) {
+  if(application!=='voyagewright'||repository!==defaultRepos[application]||claim?.repository!==repository||
+      !isAbsolute(targetRoot??'')||samePath(parse(targetRoot).root,targetRoot)||
+      !task.test(claim.task_id??'')||!attempt.test(claim.attempt_id??'')||
+      ![claim.revision,claim.base_revision,claim.tree].every(value=>sha.test(value??'')))
+    throw Error('Invalid delivery custody scope');
+  await safeDir(targetRoot);
+  const appRoot=await safeDir(join(targetRoot,application));
+  const home=await safeDir(join(appRoot,custodyKey(claim)));
+  const prior=JSON.parse(await metadata(join(home,'seal.json'),4096));
+  const expected={application,repository,task_id:claim.task_id,attempt_id:claim.attempt_id,
+    revision:claim.revision,base_revision:claim.base_revision,tree:claim.tree};
+  if(!Object.entries(expected).every(([key,value])=>prior?.[key]===value)||
+      await metadata(join(home,'interrupted.json'),4096,{optional:true})!==null)
+    throw Error('Verifier delivery seal identity mismatch');
+  const cwd=await safeDir(join(home,'checkout'));
+  const gitDir=await safeDir(join(cwd,'.git'));
+  if(await metadata(join(gitDir,'HEAD'),1024)!==claim.revision||
+      await metadata(join(gitDir,'shallow'),4096)!==claim.base_revision||
+      !await standaloneObjects(gitDir)) throw Error('Verifier delivery requires independent exact Git objects');
+  const objectDir=join(gitDir,'objects');
+  for(const entry of await readdir(objectDir,{withFileTypes:true})) {
+    if(!entry.isDirectory()||entry.isSymbolicLink()||
+        !/^(?:[a-f0-9]{2}|info|pack)$/.test(entry.name))
+      throw Error('Untrusted verifier delivery object entry');
+    const bucket=await safeDir(join(objectDir,entry.name));
+    if(!(await readdir(bucket,{withFileTypes:true})).every(child=>child.isFile()&&!child.isSymbolicLink()))
+      throw Error('Untrusted verifier delivery object entry');
+  }
+  return {objectDir,shallowBase:claim.base_revision};
+}
+
 async function checkSealed({git,home,cwd,seal}) {
   const given=await metadata(join(home,'seal.json'),4096,{optional:true});
   if(given===null) throw Object.assign(Error('Verifier custody requires reconciliation before another transfer'),
@@ -243,8 +279,7 @@ export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim
     base_revision:claim.base_revision,tree:claim.tree??null};
   const appPath=await makeDir(join(targetRoot,application));
   // A full stack of long identifiers breaks valid Windows Git paths.
-  const custodyKey=createHash('sha256').update(JSON.stringify([claim.task_id,claim.attempt_id,claim.revision])).digest('hex').slice(0,40);
-  const home=join(appPath,custodyKey);
+  const home=join(appPath,custodyKey(claim));
   const cwd=join(home,'checkout');
   if(await safeDir(home,{optional:true})) return checkSealed({git,home,cwd,seal});
   const identity=await sourceIdentity({sourceRoot,claim,repository,git,registryPath});

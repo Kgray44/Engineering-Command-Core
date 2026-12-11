@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { realpath, stat, statfs } from 'node:fs/promises';
-import { isAbsolute, join, parse, relative } from 'node:path';
+import { isAbsolute, join, parse, relative, sep } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { availableTransferCredential, transferReviewedCandidate } from './integration-transfer.mjs';
 
@@ -28,6 +28,20 @@ if (transfer.some(Boolean)) {
   const fromRoot=relative(root,gitBin);
   if (root===parse(root).root || !fromRoot.startsWith('..') || !(await stat(root)).isDirectory() ||
       !(await stat(gitBin)).isFile()) throw Error('Transfer host configuration failed validation');
+}
+const verifierCustodyRoot=process.env.ECC_DELIVERY_VERIFIER_CUSTODY_ROOT;
+if(verifierCustodyRoot) {
+  const overlaps=(parent,child)=>{
+    const path=relative(parent,child);
+    return !path||(!isAbsolute(path)&&path!=='..'&&!path.startsWith('..'+sep));
+  };
+  if(application!=='voyagewright'||!root||!isAbsolute(verifierCustodyRoot)||
+      verifierCustodyRoot===parse(verifierCustodyRoot).root||
+      relative(verifierCustodyRoot,await realpath(verifierCustodyRoot))||
+      !(await stat(verifierCustodyRoot)).isDirectory()||
+      overlaps(root,verifierCustodyRoot)||overlaps(verifierCustodyRoot,root)||
+      overlaps(verifierCustodyRoot,gitBin))
+    throw Error('Verifier custody must use a separate trusted VoyageWright root');
 }
 const worker_id=randomUUID();
 const controller=new AbortController();
@@ -61,7 +75,7 @@ async function transferOne() {
   let version=job.version, existing=false;
   const transferRpc=(op,extra)=>rpc(op,{worker_id,id:job.integration_id,claim_id:job.claim_id,expected_version:version,...extra});
   const outcome=await transferReviewedCandidate({job,workspace:join(root,job.task.id),scratchRoot:root,token:transferToken,
-    gitBin,signal,repository,authorizeAdvance:async(tree_sha,shallow_base)=>{
+    gitBin,signal,repository,application,verifierCustodyRoot:verifierCustodyRoot||undefined,authorizeAdvance:async(tree_sha,shallow_base)=>{
       if(!await storageReady())return false;
       const {run,replayed}=await transferRpc('integration_begin',{tree_sha,...(shallow_base?{shallow_base}:{})});
       version=run.version;
