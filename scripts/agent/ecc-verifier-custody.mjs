@@ -60,7 +60,7 @@ function safeGit(gitBin,signal,run) {
   return async (cwd,args,{timeout=30_000,maxBuffer=16*1024*1024}={})=>{
     try {
       return (await run(gitBin,['--no-optional-locks','-c','core.hooksPath='+nullDevice,'-c','core.fsmonitor=false',
-        '-c','core.longpaths=true','-c','core.autocrlf=false','-c','core.protectNTFS=true','-c','core.protectHFS=true',
+        '-c','core.longpaths=true','-c','core.commitGraph=false','-c','core.autocrlf=false','-c','core.protectNTFS=true','-c','core.protectHFS=true',
         '-c','protocol.allow=never','-c','protocol.file.allow=always','-c','fetch.recurseSubmodules=false',
         '-c','gc.auto=0','-c','maintenance.auto=false','-c','fetch.fsckObjects=true','-C',cwd,...args],
       {encoding:'utf8',env,signal,timeout,maxBuffer,windowsHide:true})).stdout.trimEnd();
@@ -107,7 +107,7 @@ async function sourceIdentity({sourceRoot,claim,repository,git,registryPath}) {
   const repoPath=join(source,'.git');
   const info=await lstat(repoPath);
   const branch='codex/aads-task-'+claim.task_id.slice(5);
-  let directory,common;
+  let directory,common,registeredVoyage=false;
   if(info.isDirectory()&&!info.isSymbolicLink()) {
     directory=common=await safeDir(repoPath);
     const config=join(common,'config');
@@ -118,6 +118,7 @@ async function sourceIdentity({sourceRoot,claim,repository,git,registryPath}) {
       throw Error('Verifier source repository does not match its scope');
   } else if(info.isFile()&&!info.isSymbolicLink()&&registryPath) {
     ({directory,common}=await registeredDirectory({source,repoPath,claim,branch,repository,registryPath}));
+    registeredVoyage=repository===defaultRepos.voyagewright;
   } else throw Error('Verifier source is not an admitted Git checkout');
   const head=await metadata(join(directory,'HEAD'),1024);
   const ref='refs/heads/'+branch;
@@ -137,16 +138,28 @@ async function sourceIdentity({sourceRoot,claim,repository,git,registryPath}) {
   const objectInfo=await safeDir(join(objects,'info'),{optional:true});
   if(objectInfo&&(await metadata(join(objectInfo,'alternates'),4096,{optional:true})!==null||
         await metadata(join(objectInfo,'http-alternates'),4096,{optional:true})!==null)) throw Error('Verifier source alternate object stores are prohibited');
+  let partial=false;
   for(const entry of await readdir(objects,{withFileTypes:true})) {
     if(entry.isSymbolicLink()) throw Error('Linked Git object paths are prohibited');
     if(!entry.isDirectory()) continue;
     const bucket=await safeDir(join(objects,entry.name));
-    if((await readdir(bucket,{withFileTypes:true})).some(child=>!child.isFile()||child.isSymbolicLink()))
+    const entries=await readdir(bucket,{withFileTypes:true});
+    for(const child of entries) {
+      if(child.isFile()&&!child.isSymbolicLink()) continue;
+      // The registered VoyageWright store may have a split commit-graph cache.
+      // It supplies no proof: safeGit disables graph reads during custody.
+      if(registeredVoyage&&entry.name==='info'&&child.name==='commit-graphs'&&child.isDirectory()&&!child.isSymbolicLink()) {
+        const cache=await safeDir(join(bucket,child.name));
+        if((await readdir(cache,{withFileTypes:true})).every(file=>file.isFile()&&!file.isSymbolicLink())) continue;
+      }
       throw Error('Linked Git object entries are prohibited');
-    if(entry.name==='pack'&&(await readdir(bucket)).some(name=>name.endsWith('.promisor')))
-      throw Error('Verifier source may not depend on a promisor remote');
+    }
+    if(entry.name==='pack'&&(await readdir(bucket)).some(name=>name.endsWith('.promisor'))) {
+      if(!registeredVoyage) throw Error('Verifier source may not depend on a promisor remote');
+      partial=true;
+    }
   }
-  return {objects,revision};
+  return {objects,revision,partial};
 }
 
 async function planSnapshot(git,capsule,claim) {
@@ -182,6 +195,15 @@ async function planSnapshot(git,capsule,claim) {
   return {tree:identity[1],checkoutBytes,required:checkoutBytes+packBytes*5n/4n+128n*miB};
 }
 
+async function standaloneObjects(gitDir) {
+  const objects=await safeDir(join(gitDir,'objects'));
+  const info=await safeDir(join(objects,'info'));
+  const pack=await safeDir(join(objects,'pack'));
+  return await metadata(join(info,'alternates'),4096,{optional:true})===null &&
+    await metadata(join(info,'http-alternates'),4096,{optional:true})===null &&
+    (await readdir(pack,{withFileTypes:true})).every(file=>file.isFile()&&!file.isSymbolicLink()&&!file.name.endsWith('.promisor'));
+}
+
 async function checkSealed({git,home,cwd,seal}) {
   const given=await metadata(join(home,'seal.json'),4096,{optional:true});
   if(given===null) throw Object.assign(Error('Verifier custody requires reconciliation before another transfer'),
@@ -191,8 +213,7 @@ async function checkSealed({git,home,cwd,seal}) {
       !sha.test(prior.tree??'')||(seal.tree!==null&&prior.tree!==seal.tree)) throw Error('Verifier custody seal identity mismatch');
   await safeDir(cwd);
   const gitDir=await safeDir(join(cwd,'.git'));
-  const info=await safeDir(join(gitDir,'objects','info'));
-  if(await metadata(join(info,'alternates'),4096,{optional:true})!==null||
+  if(!await standaloneObjects(gitDir)||
       await metadata(join(gitDir,'HEAD'),1024)!==seal.revision||
       (await git(cwd,['remote']))!=='' || (await git(cwd,['rev-parse','HEAD^{tree}']))!==prior.tree ||
       (await git(cwd,['status','--porcelain=v1','--untracked-files=normal']))!=='') throw Error('Verifier custody seal requires an independent clean detached checkout');
@@ -238,6 +259,9 @@ export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim
     await writeFile(join(capsule,'objects','info','alternates'),identity.objects.replaceAll('\\','/')+'\n',{flag:'wx',mode:0o600});
     await writeFile(join(capsule,'shallow'),claim.base_revision+'\n',{flag:'wx',mode:0o600});
     await git(capsule,['update-ref','refs/heads/candidate',claim.revision]);
+    // The capsule has no source config or promisor remote. Lazy fetch is
+    // disabled; planning reads every tracked blob in each exact snapshot
+    // and refuses missing objects before any fetch/checkout can begin.
     const plan=await planSnapshot(git,capsule,claim);
     if(!enoughTime()||!await reserve(plan.required>minimumReserve?plan.required:minimumReserve))return null;
     // Directory allocation is exclusive. Never delete/overwrite another attempt's state.
@@ -253,8 +277,14 @@ export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim
     await git(cwd,['merge-base','--is-ancestor',claim.base_revision,claim.revision]);
     await git(cwd,['checkout','--detach','--no-recurse-submodules',claim.revision],{timeout:maxCustodyMs});
     if(!enoughTime()||!await reserve(0n))return null;
+    if(identity.partial) {
+      if(!await standaloneObjects(await safeDir(join(cwd,'.git'))) ||
+          (await git(cwd,['remote']))!=='') throw Error('Verifier snapshot must not depend on external Git objects');
+      await git(cwd,['fsck','--connectivity-only','--no-reflogs','--no-dangling'],{timeout:maxCustodyMs});
+      if(!enoughTime()||!await reserve(0n))return null;
+    }
     const retained=await sourceIdentity({sourceRoot,claim,repository,git,registryPath});
-    if(!retained||!samePath(retained.objects,identity.objects)||retained.revision!==identity.revision)
+    if(!retained||!samePath(retained.objects,identity.objects)||retained.revision!==identity.revision||retained.partial!==identity.partial)
       throw Error('Verifier source changed during custody transfer');
     await writeFile(join(home,'seal.json'),JSON.stringify({...seal,tree:plan.tree})+'\n',{flag:'wx',mode:0o600});
     const ready=await checkSealed({git,home,cwd,seal});
