@@ -726,3 +726,23 @@ test('a transient claim readback failure does not destroy or consume a second in
   assert.equal(replay.status,200);assert.equal(replay.body.claim.task_id,task_id);
   assert.equal(count(),1);
 });
+
+test('eligible Verifier scan prepares one exact publication predicate for both delivery orders', async t=>{
+  const {run,db,sqlite,engine}=fixture(t);
+  sqlite.prepare('UPDATE proposals SET engine=?,version=2 WHERE task_id=?').run(
+    JSON.stringify({...engine,state:'proposed',attempts:[],event:{operation_id:crypto.randomUUID()}}),task_id);
+  assert.equal((await run({op:'policy',task_id,mode:'independent',expires_at:20_000},'owner',1000,
+    {reviewDeliveryAccess:stagedAccess})).status,200);
+  const scans=[];
+  const capture={prepare(sql){
+    if(sql.includes('SELECT p.task_id,p.engine FROM verifier_policies')) scans.push(sql);
+    return db.prepare(sql);
+  }};
+  const result=await run({op:'claim',receipt:crypto.randomUUID(),worker_id:crypto.randomUUID(),supports_custody:true,
+    supports_completion_review:true,supports_staged_reviews:true,supports_delivery_generations:true},'worker',1000,
+    {db:capture,reviewDeliveryAccess:stagedAccess,taskValidate:()=>true});
+  assert.deepEqual(result,{status:200,body:{claim:null}});
+  assert.equal(scans.length,1);
+  assert.equal([...scans[0].matchAll(/SELECT 1 FROM integration_runs i/g)].length,1,
+    'the deeply nested publication predicate must not be compiled twice');
+});
