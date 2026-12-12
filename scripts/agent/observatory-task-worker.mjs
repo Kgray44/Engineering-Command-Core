@@ -751,7 +751,7 @@ export function codexTaskPrompt(task, attempt, { objectiveSource, executionNotes
     'Use targeted repository searches and governance sections. Keep command output focused and reuse facts already read unless the source changed or needs independent verification.',
     'Leave changes in the checkout. The Task worker will create the local candidate commit.',
     'External actions, publication, acceptance and changes to execution authorization require explicit separate approval.',
-    'Only when useful, share a standalone progress message: Development note [finding|warning|follow_up|decision]: <one short sentence>. Pick one category. No secrets, paths, URLs or raw outputs.',
+    'Record meaningful discoveries, decisions, failed approaches, risks or follow-ups in a standalone progress message using Development note {"category":"finding","title":"Concise finding","detail":"Optional evidence-backed detail"}. Categories are finding, warning, follow_up and decision. Omit secrets, absolute paths, URLs and raw outputs.',
     'Task: ' + task.id + ' (' + attempt.id + ')',
     ...executionNotes,
     ...(references.length ? ['Task requirements and input references:', ...references,

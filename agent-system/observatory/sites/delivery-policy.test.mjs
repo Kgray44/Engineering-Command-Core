@@ -109,7 +109,7 @@ for (const mode of ['accepted Task','explicit verifier grant with UUIDv4 session
   const sqlite=new DatabaseSync(':memory:');
   t.after(()=>sqlite.close());
   for(const file of ['0000_proposals','0003_proposal_publication','0004_cached_proposal_revision','0007_proposal_controls',
-    '0011_task_engine','0015_integration_runs','0022_verifier','0023_delivery_policy','0024_verifier_operations','0030_verifier_recovery','0031_verifier_completion_purpose']) {
+    '0011_task_engine','0015_integration_runs','0022_verifier','0023_delivery_policy','0024_verifier_operations','0030_verifier_recovery','0032_verifier_completion_purpose']) {
     sqlite.exec(readFileSync(new URL('./drizzle/'+file+'.sql',import.meta.url),'utf8'));
   }
   const db={prepare:sql=>({bind:(...args)=>({first:async()=>sqlite.prepare(sql).get(...args),

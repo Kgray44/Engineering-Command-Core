@@ -232,7 +232,7 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
           const args = message.params?.arguments ?? {};
           const forward = (runtime, scoped, payload) => runtime.worker.fetch(new Request(url, {
             method: 'POST', headers: request.headers, body: JSON.stringify(payload),
-          }), scoped);
+          }), scoped, context);
           if (message.method === 'tools/list') {
             const app = allowed[0];
             const original = await (await forward(app, resolve(env, owner, app), message)).json();

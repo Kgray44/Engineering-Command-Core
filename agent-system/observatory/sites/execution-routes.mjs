@@ -1,5 +1,6 @@
 import { readBounded } from './github.mjs';
-import { engineeringMemoryOperation, reconcileEngineeringLessons } from './engineering-memory.mjs';
+import { engineeringMemoryOperation } from './engineering-memory.mjs';
+import { readEngineeringKnowledgeHealth, readEngineeringNotes } from './engineering-knowledge.mjs';
 import { prepareExecutionInference, validateExecutionResult } from './intelligence/execution.mjs';
 import { executionText } from './execution-ci-evidence.mjs';
 import { readExecutionCI, readExecutionLogSearch, readExecutionTask, scopedExecutionTaskID, validCISubject } from './execution-readers.mjs';
@@ -31,13 +32,23 @@ export function executionScope(application,owner,namespace) {
 export async function executionMemoryRoute({request,url,db,scope,now=Date.now()}) {
   let body;
   if (request.method==='GET') {
-    if ([...url.searchParams].some(([key])=>!['q','status','limit','id'].includes(key))) return failure(400,'Invalid Engineering Memory query');
+    if ([...url.searchParams].some(([key])=>!['q','status','limit','id','task_id'].includes(key))) return failure(400,'Invalid Engineering Memory query');
     const query=Object.fromEntries(url.searchParams);
-    const {id,q,status,limit}=query;
+    const {id,q,status,limit,task_id}=query;
+    if (task_id!==undefined) {
+      if (Object.keys(query).length!==1 || !scopedExecutionTaskID(task_id)) return failure(400,'An exact Task is required');
+      return outcome(await readEngineeringNotes(db,scope,task_id));
+    }
     if (id!==undefined && Object.keys(query).length!==1) return failure(400,'Lesson detail requires only its identity');
     body=id!==undefined?{op:'get_lesson',id}:{op:'list_lessons',q,status,limit:limit===undefined?undefined:Number(limit)};
   } else body=await bodyFor(request,8192);
-  return body ? engineeringMemoryOperation({db,scope,body,now}) : failure(400,'Invalid Engineering Memory request');
+  if (!body) return failure(400,'Invalid Engineering Memory request');
+  const result=await engineeringMemoryOperation({db,scope,body,now});
+  if (result.status===200 && body.op==='list_lessons') {
+    try { result.body.health=await readEngineeringKnowledgeHealth(db,scope,now); }
+    catch { result.body.health={state:'unavailable'}; }
+  }
+  return result;
 }
 
 export async function executionIntelligenceRoute({request,url,db,scope,fetcher,token,infer,now=Date.now()}) {
@@ -52,8 +63,6 @@ export async function executionIntelligenceRoute({request,url,db,scope,fetcher,t
   const logSearch=['search_logs','search_execution_logs'].includes(op);
   const question=logSearch?cleanQuestion(body.question):null;
   if (logSearch && (!explicit || !question || question==='[withheld untrusted content]')) return failure(400,'Enter a log investigation question');
-  if (explicit && !isCI && ['repair','memory','repair_loop'].includes(op))
-    await reconcileEngineeringLessons({db,scope,taskId:body.task_id,now}).catch(()=>{});
   const load = async () => {
     if (isCI) return readExecutionCI({db,scope,fetcher,token,subject:body,question,signal:request.signal,now});
     const current=await readExecutionTask({db,scope,taskId:body.task_id,reviewId:body.review_id,now});

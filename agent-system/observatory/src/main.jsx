@@ -18,7 +18,8 @@ import {dependencyGraph,parseTaskHref,overviewTaskResults,taskActivity,taskHref,
 import {useTaskEngineDetail} from './use-task-engine-detail.jsx';
 import {codexThreadHref,hasLiveTaskWork,taskEngineRequest,taskNextAction,workerDispatchStatus} from './task-engine-client.mjs';
 import { taskExecutionStatus } from './task-timeline.mjs';
-import { developmentNoteBytes, notesCategory, taskDevelopmentNotes } from '../development-notes.mjs';
+import { taskDevelopmentNotes } from '../development-notes.mjs';
+import { DevelopmentNotes } from './development-notes.jsx';
 import {useCardMotion} from './card-motion.jsx';
 import {TaskTimeline} from './task-timeline.jsx';
 import {StickySectionAside} from './sticky-section-aside.jsx';
@@ -538,14 +539,9 @@ return <div className="app-shell"><Ambient/><aside className="sidebar"><div clas
 <Rise><Panel id="task-timeline" title="Task Timeline"><TaskTimeline key={current.id} task={canonical?.task??current} canonical={canonical} github={demo?null:github} telemetrySource={taskTelemetrySource} attempts={taskAttempts} events={taskEvents} audits={taskAudits}
   executorAttempt={canonical?.attempts.at(-1)} executorState={canonical?.lifecycle.state}
   evidence={related(current.id,'evidence')} records={records} requestedEvent={taskRoute?.eventId} onOpenAttempt={id=>jumpToSection('task-attempt-'+id)}/></Panel></Rise>
-<Rise><Panel id="task-development-notes" title="Development Notes"
-  right={developmentNotes.length>0&&<small className="panel-meta" title="The provider includes these messages in turn-level usage. Separate note token counts are unavailable.">
-    {developmentNotes.length} notes · {developmentNoteBytes(developmentNotes)} text bytes
-  </small>}>
-  {developmentNotes.length?<ul className="task-development-notes">{developmentNotes.map(note=><li key={note.event_id}>
-    <strong>{notesCategory(note.development_note.category)}</strong><span>{note.development_note.text}</span>
-    <time dateTime={note.occurred_at}>{fmt(note.occurred_at)}</time>
-  </li>)}</ul>:<p className="muted">No notes recorded.</p>}
+<Rise><Panel id="task-development-notes" title="Development Notes">
+  <DevelopmentNotes key={current.id} taskId={current.id} headers={verificationHeaders}
+    events={developmentNotes} hosted={!demo&&(Boolean(proposals)||engine.status==='available')}/>
 </Panel></Rise>
 {canonical&&hasLiveFeed&&!publishedIntake&&<Rise><Panel id="task-editor" title="Task editor">
   <ProposalControls key={current.id} task={canonical.task} control={canonical} tasks={canonicalTasks} summaries={summaries} Status={Status} classes={types}

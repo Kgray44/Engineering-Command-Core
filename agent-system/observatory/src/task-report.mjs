@@ -9,7 +9,7 @@ import { taskEngineeringActivity } from './task-activity.mjs';
 import { taskExecutionDiagnostics } from './task-execution-diagnostics.mjs';
 import { taskDataCoverage } from './task-data-coverage.mjs';
 import { integrationMilestones, integrationWorkflowTiming, integrationRepairPricing, integrationLogFact } from './integration-analytics.mjs';
-import { developmentNoteBytes, notesCategory, taskDevelopmentNotes } from '../development-notes.mjs';
+import { developmentNoteBytes, developmentNoteTitle, notesCategory, taskDevelopmentNotes } from '../development-notes.mjs';
 
 const words = value => value.replaceAll('_',' ');
 const display = value => value == null ? 'Unavailable' : String(value);
@@ -219,7 +219,8 @@ export function taskReportDefinition({task, canonical, records=[], events=[], au
       ...(notes.length ? [
         {text:developmentNoteBytes(notes)+' bytes of note text. The provider reports turn-level usage only.',style:'muted'},
         ...blocks(notes,item=>notesCategory(item.development_note.category)+'  ·  '+item.occurred_at,item=>[
-          ['Note',item.development_note.text],['Attempt',item.attempt_id],['Codex session',item.session_id],
+          ['Note',developmentNoteTitle(item.development_note)],['Detail',item.development_note.detail],
+          ['Attempt',item.attempt_id],['Codex session',item.session_id],
         ]),
       ] : [none]),
       section('Execution attempts',taskAttempts.length),
