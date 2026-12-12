@@ -12,6 +12,22 @@ import {isolatedVerifierScratch} from './ecc-verifier-scratch.mjs';
 const repos={aetherwake:'Kgray44/Aetherwake',voyagewright:'Kgray44/treasurehuntSoT'};
 const taskPattern=/^task_[0-9a-f-]{36}$/;
 
+
+export async function runVerifierCleanupSlot({mode,status,checkoutInUse,now=Date.now(),readCheckpoint,saveCheckpoint,sweep}) {
+  if(!['audit','apply'].includes(mode)||checkoutInUse||!['idle','workspace_storage_wait'].includes(status))
+    return null;
+  try {
+    const last=await readCheckpoint();
+    if(last&&(!Number.isSafeInteger(last.checked_at)||last.checked_at<0||
+        (last.cursor!=null&&!/^[a-f0-9]{40}$/.test(last.cursor))))
+      return {status:'held',reason:'cleanup_checkpoint_unavailable'};
+    if(last&&now-last.checked_at<15*60_000)return null;
+    const cleanup=await sweep({apply:mode==='apply',cursor:last?.cursor});
+    await saveCheckpoint({...cleanup,checked_at:now,trigger:status});
+    return cleanup;
+  } catch {return {status:'held',reason:'cleanup_checkpoint_unavailable'};}
+}
+
 export async function runOnce(env=process.env) {
   const app=env.ECC_VERIFIER_APPLICATION;
   const state=env.ECC_VERIFIER_STATE;
@@ -124,21 +140,14 @@ export async function runOnce(env=process.env) {
           timeoutMs:Math.min(20*60_000,Math.max(1000,Date.parse(claim.lease_until)-Date.now()-2000))};
       },
     });
-    let cleanup;
-    // One exact snapshot at most per idle housekeeping slot; review/receipt
-    // replay takes precedence. Persist the cursor so one hold cannot starve others.
-    if(result.status==='idle'&&cleanupMode!=='off'){
-      const auditPath=join(directory,app+'-checkout-cleanup.json');
-      try {
-        const last=await readFile(auditPath,'utf8').then(JSON.parse,error=>{if(error.code==='ENOENT')return null;throw error;});
-        if(!last||Date.now()-last.checked_at>=15*60_000){
-          cleanup=await sweepVerifierCustody({targetRoot:workspaceRoot,application:app,repository:repos[app],
-            gitBin,apply:cleanupMode==='apply',cursor:last?.cursor,
-            observe:request=>connector.call({request:{op:'cleanup_eligibility',...request}},'verifier_v1')});
-          await atomicWriteFile(auditPath,JSON.stringify({...cleanup,checked_at:Date.now()})+'\n');
-        }
-      } catch { cleanup={status:'held',reason:'cleanup_checkpoint_unavailable'}; }
-    }
+    // A durable capacity wait runs no checkout. It must not prevent a bounded
+    // sweep of other eligible copies. Never sweep while this turn has custody.
+    const auditPath=join(directory,app+'-checkout-cleanup.json');
+    const cleanup=await runVerifierCleanupSlot({mode:cleanupMode,status:result.status,checkoutInUse:Boolean(releaseCustody),
+      readCheckpoint:()=>readFile(auditPath,'utf8').then(JSON.parse,error=>{if(error.code==='ENOENT')return null;throw error;}),
+      saveCheckpoint:value=>atomicWriteFile(auditPath,JSON.stringify(value)+'\n'),
+      sweep:slot=>sweepVerifierCustody({targetRoot:workspaceRoot,application:app,repository:repos[app],gitBin,...slot,
+        observe:request=>connector.call({request:{op:'cleanup_eligibility',...request}},'verifier_v1')})});
     return {status:result.status,review_id:result.review?.id??result.claim_id??null,...(cleanup?{cleanup}:{})};
   } finally {
     await releaseWorkspace().catch(()=>{});

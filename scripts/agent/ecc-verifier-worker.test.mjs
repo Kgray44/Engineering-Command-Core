@@ -455,3 +455,22 @@ test('legacy worker behavior remains compatible with a server advertising storag
   assert.equal(requests.some(op=>op==='storage_wait'),false);
   assert.equal(requests.includes('heartbeat'),true);
 });
+
+test('the housekeeping slot continues during a durable capacity wait, never during receipt replay or an active checkout',async()=>{
+  const {runVerifierCleanupSlot}=await import('./ecc-verifier-cli.mjs');
+  const now=1_000_000;
+  const calls=[];
+  const run=(status,more={})=>runVerifierCleanupSlot({mode:'audit',status,now,
+    readCheckpoint:async()=>({checked_at:now-900_000,cursor:'a'.repeat(40)}),
+    saveCheckpoint:async value=>calls.push(['checkpoint',value]),
+    sweep:async options=>{calls.push(['sweep',options]);return {status:'legacy_only',cursor:'b'.repeat(40)};},...more});
+  for(const status of ['reported','receipt_deferred','workspace_storage_denied','reconciliation_required'])
+    assert.equal(await run(status),null);
+  assert.equal(await run('workspace_storage_wait',{checkoutInUse:true}),null);
+  assert.equal(await run('workspace_storage_wait',{mode:'off'}),null);
+  assert.equal(await run('idle',{readCheckpoint:async()=>({checked_at:now-1})}),null);
+  assert.equal(calls.length,0);
+  assert.deepEqual(await run('workspace_storage_wait'),{status:'legacy_only',cursor:'b'.repeat(40)});
+  assert.deepEqual(calls,[['sweep',{apply:false,cursor:'a'.repeat(40)}],
+    ['checkpoint',{status:'legacy_only',cursor:'b'.repeat(40),checked_at:now,trigger:'workspace_storage_wait'}]]);
+});

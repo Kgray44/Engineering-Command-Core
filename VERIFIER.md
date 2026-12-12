@@ -69,10 +69,11 @@ snapshots, or scratch retained after interruption.
 
 On a coordinated rollout, set `ECC_VERIFIER_CLEANUP_MODE=audit` on the native
 Verifier supervisor. It defaults to `off`. Audit marks only **newly sealed**
-independent snapshots as managed. An idle supervisor scans at most 16 names,
+independent snapshots as managed. An idle or capacity-parked supervisor scans at most 16 names,
 evaluates one new managed snapshot, and keeps a rotating cursor. It records an
 eligibility or hold result in its own state. Active review, receipt replay and
-capacity recovery always take precedence over cleanup.
+capacity recovery always take precedence over cleanup. A durable capacity wait
+may sweep another eligible snapshot only when no local checkout is in use.
 
 Before opting into `apply`, roll out the matching Verifier and delivery workers
 so both honor the same exclusive per-snapshot consumer lock. Verify their
