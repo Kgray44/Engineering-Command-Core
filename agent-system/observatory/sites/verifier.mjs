@@ -36,6 +36,32 @@ const whereScope = 'v.owner_id=? AND v.namespace=? AND v.repository=?';
 const leaseMs = 45 * 60_000;
 const maxRows = 200;
 
+// Provider details are never returned. Only exact transient storage codes
+// permit the native worker to retry its already-persisted claim receipt.
+function claimStorageFailure(error,phase) {
+  let storage_class='unclassified';
+  let retryable=false;
+  for(let layer=error,depth=0;layer&&depth<3;layer=layer.cause,depth++) {
+    const code=layer.code;
+    const primary=Number.isSafeInteger(layer.errcode)?(layer.errcode&255):null;
+    if(['SQLITE_BUSY','SQLITE_BUSY_RECOVERY','SQLITE_BUSY_SNAPSHOT','SQLITE_BUSY_TIMEOUT',
+      'SQLITE_LOCKED','SQLITE_LOCKED_SHAREDCACHE','D1_DATABASE_OVERLOADED'].includes(code)||primary===5||primary===6) {
+      storage_class='database_busy'; retryable=true; break;
+    }
+    // Node and D1 wrap SQLite structural errors differently. These phrases
+    // only choose a non-retryable category; no SQL or provider text escapes.
+    const message=typeof layer.message==='string'?layer.message.slice(0,600):'';
+    if(storage_class==='unclassified') {
+      if(/\b(?:no such (?:table|column|index)|has no column named)\b/i.test(message))storage_class='schema_unavailable';
+      else if(code==='SQLITE_RANGE'||primary===25||/\b(?:incorrect number of bindings|wrong number of parameter bindings|bind or column index out of range)\b/i.test(message))
+        storage_class='binding_invalid';
+      else if(code==='SQLITE_CONSTRAINT'||primary===19||/\bconstraint failed\b/i.test(message))storage_class='constraint';
+      else if(/\bmalformed JSON\b/i.test(message))storage_class='record_encoding_invalid';
+    }
+  }
+  return {status:retryable?503:409,body:{error:'Verifier claim deferred by storage diagnostics',phase,storage_class,retryable}};
+}
+
 function validatedEvidence(items, required) {
   if (!Array.isArray(items) || items.length>6 || (required && !items.length)) return null;
   const evidence=[];
@@ -293,14 +319,18 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
           {id:row.id,task_id:row.task_id,attempt_id:row.attempt_id,repository,lease_until:nowISO(row.lease_until),...JSON.parse(row.snapshot)}:null});
       }
       const byReceipt=()=>q(`${select} WHERE ${whereScope} AND receipt=?`,...args,body.receipt).first();
-      let row=await byReceipt();
+      let phase='receipt_lookup';
+      try {
+      const row=await byReceipt();
       if (row) return claimBody(row);
+      phase='expired_sweep';
       await q(`UPDATE verifier_reviews SET interrupted_at=?,interruption_reason='lease_expired',updated_at=?
         WHERE ${scope} AND id IN (SELECT id FROM verifier_reviews WHERE ${scope}
           AND state='active' AND lease_until<=? AND assigned_at IS NOT NULL AND interrupted_at IS NULL
           ORDER BY lease_until,id LIMIT 16)`,now,now,...args,...args,now).run();
       // A stopped/expired native review gets at most one fresh, independently
       // leased successor. Keep the original receipt and events as evidence.
+      phase='recovery_list';
       const {results:recoverable}=await q(`${select} WHERE ${whereScope} AND v.state='active'
         AND v.policy_id IS NOT NULL AND v.diagnostic_request_id IS NULL AND v.cancelled_at IS NULL
         AND v.report_digest IS NULL AND v.lease_until<=? AND v.interrupted_at IS NOT NULL
@@ -312,6 +342,7 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
           AND successor.namespace=v.namespace AND successor.repository=v.repository
           AND json_extract(successor.snapshot,'$.recovery_of')=v.id)
         ORDER BY v.updated_at,v.id LIMIT 4`,...args,now,now).all();
+      phase='recovery_enqueue';
       for (const prior of recoverable) {
         const snapshot=JSON.stringify({...JSON.parse(prior.snapshot),recovery_of:prior.id,
           previous_review_id:prior.id,trigger:'reverification'});
@@ -327,12 +358,14 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
           ON CONFLICT DO NOTHING`,crypto.randomUUID(),snapshot,now,now,...args,prior.id,now,now).run();
       }
       if(taskValidate) {
+        phase='repair_list';
         const {results:repairs}=await q(`${select} WHERE ${whereScope} AND state='repair-required'
           AND policy_id IS NOT NULL AND ${sourceCurrent}
           AND EXISTS (SELECT 1 FROM verifier_policies p WHERE p.owner_id=v.owner_id AND p.namespace=v.namespace
             AND p.repository=v.repository AND p.task_id=v.task_id AND p.id=v.policy_id AND p.expires_at>?
             AND json_extract(p.configuration,'$.max_repairs')>0)
           ORDER BY COALESCE(repair_checked_at,0),updated_at,id LIMIT 8`,...args,now).all();
+        phase='repair_continue';
         for(const repair of repairs) {
           const snapshot=JSON.parse(repair.snapshot);
           if(snapshot.published_binding) {
@@ -355,6 +388,7 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
             now,...args,repair.id,repair.report_digest).run();
         }
       }
+      phase='eligible_list';
       const {results:eligible}=await q(`SELECT p.task_id,p.engine FROM verifier_policies k
         JOIN proposals p ON p.owner_id=k.owner_id AND p.namespace=k.namespace AND p.task_id=k.task_id
         WHERE k.owner_id=? AND k.namespace=? AND k.repository=? AND k.expires_at>?
@@ -369,11 +403,13 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
               THEN 'custody' ELSE 'full' END)
         AND (COALESCE(json_extract(k.configuration,'$.delivery_sequence'),'legacy')<>'pr_first' OR k.task_id=?)
         ORDER BY p.created_at,p.task_id LIMIT 8`,...args,now,prGrant?.task_id??null).all();
+      phase='eligible_enroll';
       for(const item of eligible) {
         const attempt=JSON.parse(item.engine).attempts.at(-1);
         if (attempt?.candidate_revision) await verifierOperation({db,owner,namespace,repository,access:'scheduler',now,reviewDeliveryAccess,
           body:{op:'enroll',task_id:item.task_id,attempt_id:attempt.id,revision:attempt.candidate_revision}});
       }
+      phase='queue_reservation';
       await q(`UPDATE verifier_reviews AS v SET state='active',receipt=?,worker_id=?,assigned_at=?,
         lease_until=MIN(?,COALESCE(json_extract(snapshot,'$.policy.expires_at'),?)),updated_at=?
         WHERE ${whereScope} AND state='queued' AND cancelled_at IS NULL AND ${sourceCurrent}
@@ -394,7 +430,9 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
         body.supports_custody===true&&body.worker_id?1:0,prGrant?.task_id??null,
         body.supports_completion_review===true&&body.worker_id?1:0,body.supports_staged_reviews===true&&body.worker_id?1:0,
         body.supports_delivery_generations===true&&body.worker_id?1:0,prGrant?.task_id??null,now).run();
+      phase='claim_readback';
       return claimBody(await byReceipt());
+      } catch(error) { return claimStorageFailure(error,phase); }
     }
     case 'report': {
       if (access!=='worker') return fail(403,'Independent verifier worker access required');
