@@ -138,6 +138,11 @@ const shortDate = value => value ? new Date(value).toLocaleDateString() : 'Unava
 const uncategorized = 'uncategorized';
 const rootCategory = item => item.category_id ?? uncategorized;
 const byPosition = (a, b) => (a.position ?? 0) - (b.position ?? 0) || a.id.localeCompare(b.id);
+function projectOrder(manualOrder) {
+  const ranks = new Map((manualOrder?.project_ids ?? []).map((id, index) => [id, index]));
+  return (a, b) => (a.position ?? 0) - (b.position ?? 0) ||
+    (ranks.get(a.id) ?? Infinity) - (ranks.get(b.id) ?? Infinity) || byPosition(a, b);
+}
 
 function CategoryForm({ category, onSave, busy, workspaceIcons, headers }) {
   const createId = useRef(crypto.randomUUID());
@@ -157,7 +162,7 @@ function CategoryForm({ category, onSave, busy, workspaceIcons, headers }) {
   </form>;
 }
 
-function ProjectExplorer({ application, projects, categories, unassigned, filters, setFilters, Panel, Status, Metric, editing, onEdit, children, busy, submit, headers, preferences }) {
+function ProjectExplorer({ application, projects, categories, unassigned, filters, setFilters, Panel, Status, Metric, editing, onEdit, children, busy, submit, headers, preferences, manualOrder }) {
   const interaction = useCardMotion(true);
   const [categoryEdit, setCategoryEdit] = useState(null);
   const [collapsed, setCollapsed] = useProjectPreference('ecc.project.categories', []);
@@ -169,6 +174,7 @@ function ProjectExplorer({ application, projects, categories, unassigned, filter
   const [dropTarget, setDropTarget] = useState(null);
   const [showFilters, setShowFilters] = useState(false);
   const orderedCategories = [...categories].sort(byPosition);
+  const siblingOrder = projectOrder(manualOrder);
   const categoryLookup = new Map(categories.map(item => [item.id, item]));
   const projectLookup = new Map(projects.map(item => [item.id, item]));
   const branches = new Map();
@@ -204,7 +210,7 @@ function ProjectExplorer({ application, projects, categories, unassigned, filter
     }
   }
   const sorters = {
-    manual: byPosition,
+    manual: siblingOrder,
     recent: (a, b) => b.updated_at.localeCompare(a.updated_at),
     newest: (a, b) => b.created_at.localeCompare(a.created_at),
     oldest: (a, b) => a.created_at.localeCompare(b.created_at),
@@ -226,7 +232,7 @@ function ProjectExplorer({ application, projects, categories, unassigned, filter
       fields: { category_id: id === uncategorized ? null : id } });
   };
   const renderRows = (siblings, parent = null, category = null, depth = 0) => {
-    const ordered = [...siblings].sort(byPosition);
+    const ordered = [...siblings].sort(siblingOrder);
     const sort = sorters[filters.sort] ?? byPosition;
     const shown = ordered.filter(item => visible.has(item.id)).sort((a, b) =>
       (preferences.project_group === 'state' && filters.sort !== 'manual' ? a.status.localeCompare(b.status) : 0) || sort(a, b));
@@ -463,7 +469,25 @@ export function ProjectsWorkspace({ projectId, projectSection, initialCategory, 
   };
   if (demo) return <p className="notice">Use Live mode to open your Projects.</p>;
   const { application, projects = [], categories = [], project, tasks = [], milestones = [], telemetry, history = [], dependencies = [], task_milestones = [], artifacts = [], github = [], progress, aggregate_progress, breadcrumbs = [], integrations = [], landed_ci_receipts = [] } = data ?? {};
-  const children = project ? (taskList?.projects ?? []).filter(item => item.parent_project_id === project.id).sort(byPosition) : [];
+  const children = project ? (taskList?.projects ?? []).filter(item => item.parent_project_id === project.id)
+    .sort(projectOrder(taskList?.manual_order)) : [];
+  const milestoneOrder = new Map((project?.milestone_order ?? []).map((id, index) => [id, index]));
+  const orderedMilestones = [...milestones].sort((a, b) =>
+    (milestoneOrder.get(a.id) ?? Infinity) - (milestoneOrder.get(b.id) ?? Infinity) || 0);
+  const destinations = taskList?.projects?.filter(item => item.id !== projectId && item.status !== 'archived') ?? [];
+  const moveTask = event => {
+    event.preventDefault();
+    const { task_id, destination } = object(event.currentTarget);
+    const task = tasks.find(item => item.id === task_id);
+    if (task) void submit({ op: 'move_task', id: destination, source_project_id: project.id,
+      task_id, expected_version: task.version });
+  };
+  const moveMilestone = (position, offset) => {
+    const ids = orderedMilestones.map(item => item.id);
+    const [id] = ids.splice(position, 1);
+    ids.splice(position + offset, 0, id);
+    void submit({ op: 'reorder_milestones', milestone_ids: ids, expected_version: project.version });
+  };
   const root = (taskList?.projects ?? []).find(item => item.id === breadcrumbs[0]?.id);
   const category = (taskList?.categories ?? []).find(item => item.id === (project?.category_id ?? root?.category_id));
   const createProject = fields => submit({ op: 'create', id: createId.current, fields }, result => {
@@ -476,7 +500,7 @@ export function ProjectsWorkspace({ projectId, projectSection, initialCategory, 
     {error && <p className="notice error" role="alert">{error}</p>}
     {!data && !error && <p role="status">Loading Projects…</p>}
     {application && !projectId && <ProjectExplorer headers={headers} application={application} projects={projects} categories={categories} unassigned={data.unassigned_tasks}
-      filters={explorerFilters} setFilters={changeExplorerFilters} Panel={Panel} Status={Status} Metric={Metric} editing={edit} onEdit={() => setEdit(!edit)} busy={busy} submit={submit} preferences={preferences}>
+      filters={explorerFilters} setFilters={changeExplorerFilters} Panel={Panel} Status={Status} Metric={Metric} editing={edit} onEdit={() => setEdit(!edit)} busy={busy} submit={submit} preferences={preferences} manualOrder={data?.manual_order}>
       {edit && <div className="project-create"><ProjectForm headers={headers} busy={busy} projects={projects} categories={categories} preferences={preferences} onSave={createProject}/></div>}
     </ProjectExplorer>}
     {project && <>
@@ -597,18 +621,34 @@ export function ProjectsWorkspace({ projectId, projectSection, initialCategory, 
       <Panel id="project-tasks" title="Tasks">
         <ProjectTaskList tasks={tasks} dependencies={dependencies} project={project} taskMilestones={task_milestones}
           milestones={milestones} Status={Status}/>
+        {project.status !== 'archived' && tasks.length > 0 && destinations.length > 0 && <details>
+          <summary>Move a Task to another Project</summary>
+          <form className="form" onSubmit={moveTask}>
+            <label>Task to move <select name="task_id" required>{tasks.map(task =>
+              <option key={task.id} value={task.id}>{task.title}</option>)}</select></label>
+            <label>Destination Project <select name="destination" required><option value="">Select a Project</option>
+              {destinations.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+            <button className="quiet-button" disabled={busy}>Move Task</button>
+          </form>
+        </details>}
         {project.status !== 'archived' && <AssociateProjectTask headers={headers} busy={busy} submit={submit} repository={project.repositories?.join(', ')}/>}
       </Panel>
       </div>
       <div className="project-section-content" hidden={activeSection !== "milestones"}>
       <Panel id="project-milestones" title="Milestones" right={project.status !== 'archived' && <button className="quiet-button" aria-expanded={addingMilestone} onClick={() => setAddingMilestone(!addingMilestone)}>
         {addingMilestone ? 'Close form' : 'New milestone'}</button>}>
-        {milestones.map(milestone => <details key={milestone.id}>
+        {orderedMilestones.map((milestone, index) => <details key={milestone.id}>
           <summary>{milestone.name} <Status value={milestone.status}/></summary>
           <p>{milestone.acceptance}</p>
           <small>Updated <time dateTime={milestone.updated_at}>{shortDate(milestone.updated_at)}</time></small>
           <ul className="project-record-list">{task_milestones.filter(link => link.milestone_id === milestone.id).map(link =>
             <li key={link.task_id}><a href={taskHref(link.task_id)}>{tasks.find(task => task.id === link.task_id)?.title ?? link.task_id}</a></li>)}</ul>
+          {project.status !== 'archived' && orderedMilestones.length > 1 && <div className="integration-actions">
+            <button type="button" className="quiet-button" disabled={busy || index === 0}
+              onClick={() => moveMilestone(index, -1)}>Move earlier</button>
+            <button type="button" className="quiet-button" disabled={busy || index === orderedMilestones.length - 1}
+              onClick={() => moveMilestone(index, 1)}>Move later</button>
+          </div>}
           {project.status !== 'archived' && <MilestoneForm key={milestone.version} milestone={milestone} busy={busy} onSave={fields => submit({ op: 'milestone', ...fields })}/>}
         </details>)}
         {!milestones.length && <p>No milestones recorded.</p>}
@@ -617,7 +657,9 @@ export function ProjectsWorkspace({ projectId, projectSection, initialCategory, 
       </div>
       <div className="project-section-content" hidden={activeSection !== "dependencies"}>
       <Panel id="project-dependencies" title="Dependencies">
-        <ProjectDependencyList dependencies={dependencies} tasks={tasks} Status={Status}/>
+        <ProjectDependencyList dependencies={dependencies} tasks={tasks} Status={Status}
+          onRemoveGate={project.status === 'archived' ? undefined : gate => submit({ op: 'remove_milestone_gate', ...gate })}
+          busy={busy}/>
         {!dependencies.length && <p>No milestone gates recorded.</p>}
         {project.status !== 'archived' && tasks.length > 0 && <details><summary>Link a milestone</summary>
           <form className="form" onSubmit={event => {

@@ -254,12 +254,21 @@ export function ProjectCoverage({ progress, telemetry }) {
   </div>;
 }
 
-export function ProjectDependencyList({ dependencies, tasks, Status }) {
+export function ProjectDependencyList({ dependencies, tasks, Status, onRemoveGate, busy }) {
   const taskById = new Map(tasks.map(task => [task.id, task]));
   return <ul className="project-record-list project-dependency-list">{dependencies.map(item => <li key={item.task_id + item.milestone_id}>
     <div className="project-record-description"><small>Prerequisite milestone</small><a href={projectHref(item.project_id, 'milestones')}>{item.name}</a></div>
     <ArrowRight aria-hidden="true" size={17}/>
     <div className="project-record-description"><small>Dependent Task</small><a href={taskHref(item.task_id)}>{taskById.get(item.task_id)?.title ?? item.task_id}</a></div>
     <Status value={item.status}/>
+    {onRemoveGate && Number.isSafeInteger(item.gate_event_id) && taskById.has(item.task_id) &&
+      <details>
+        <summary>Remove prerequisite</summary>
+        <button type="button" className="quiet-button" disabled={busy}
+          onClick={() => onRemoveGate({ task_id: item.task_id, milestone_id: item.milestone_id,
+            expected_version: taskById.get(item.task_id).version, expected_gate_event_id: item.gate_event_id })}>
+          Confirm removal
+        </button>
+      </details>}
   </li>)}</ul>;
 }

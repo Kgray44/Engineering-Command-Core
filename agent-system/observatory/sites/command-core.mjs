@@ -45,7 +45,7 @@ const toolSchema = {
   type: 'object', additionalProperties: false, required: ['application_id', 'request'],
   properties: { application_id: { type: 'string', pattern: applicationId.source }, verification: { type: 'string' },
     request: { type: 'object', required: ['op'], properties: {
-      op: { enum: ['list', 'get', 'create', 'update', 'milestone', 'register_task', 'link_task', 'milestone_link', 'milestone_gate', 'category_create', 'category_update', 'category_reorder', 'project_reorder'] },
+      op: { enum: ['list', 'get', 'create', 'update', 'milestone', 'register_task', 'link_task', 'milestone_link', 'milestone_gate', 'reorder', 'reorder_milestones', 'move_task', 'remove_milestone_gate', 'category_create', 'category_update', 'category_reorder', 'project_reorder'] },
       id: { type: 'string', format: 'uuid', description: 'Project or category UUID' },
       category_id: { type: ['string', 'null'], format: 'uuid', description: 'List filter or root reorder scope; null means uncategorized.' },
       parent_project_id: { type: ['string', 'null'], format: 'uuid', description: 'Sibling reorder scope; omit for root Projects.' },
@@ -54,6 +54,9 @@ const toolSchema = {
       expected_version: { type: 'integer', minimum: 1, description: 'Current row version for optimistic updates' },
       status: { enum: ['planned', 'active', 'paused', 'archived', 'verified', 'integrated', 'accepted'] },
       milestone_id: { type: 'string', format: 'uuid' },
+      milestone_ids: { type: 'array', items: { type: 'string', format: 'uuid' } },
+      source_project_id: { type: 'string', format: 'uuid' },
+      expected_gate_event_id: { type: 'integer', minimum: 1 },
       task_id: { type: 'string', description: 'Canonical Task ID' },
       operation_id: { type: 'string', format: 'uuid', description: 'Stable request UUID for Task registration' },
       name: { type: 'string', description: 'Milestone title' },
@@ -268,9 +271,9 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
               } }));
 
             return rpc({ tools: [...existing, { name: 'projects_v1', description: 'List and manage scoped engineering Projects, categories, and subprojects', inputSchema: toolSchema },
-              { name: 'delivery_policy_v1', description: 'Read the live saved repository delivery settings for an explicit application: automatic CI, pull requests, merge, and optional pre-PR completion check. Returns defaults only when nothing has been saved, with version and repository capabilities. Does not change settings.',
+              { name: 'delivery_policy_v1', description: 'Read the live saved repository delivery settings for an explicit application: automatic CI, pull requests, merge, and optional pre-PR completion check. Returns defaults only when nothing has been saved, with version, repository capabilities, and current readiness. Supply an exact Task ID for its scoped blocker. Does not change settings.',
                 inputSchema: { type: 'object', additionalProperties: false, required: ['application_id'],
-                  properties: { application_id: toolSchema.properties.application_id } } },
+                  properties: { application_id: toolSchema.properties.application_id, task_id:{type:'string'} } } },
               { name: 'list_applications', description: 'List engineering applications assigned to the authenticated caller',
                 inputSchema: { type: 'object', additionalProperties: false, properties: {} } }] });
           }
@@ -291,10 +294,11 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
           if (!scoped) return error('Application access denied', 403);
           if (!await checkPartition(env, runtime, scoped)) return error('Application partition unavailable', 503);
           if (named==='delivery_policy_v1') {
-            if (Object.keys(params).length || request.headers.has('x-observatory-verification'))
+            if (Object.keys(params).some(key=>key!=='task_id') || request.headers.has('x-observatory-verification'))
               return reject(-32602, 'Only an explicit live application is accepted');
             const { status, body } = await deliveryPolicy({db:scoped.DB,owner,namespace:'live',
-              repository:runtime.application.repository,worker:false,body:{op:'delivery_policy'},
+              repository:runtime.application.repository,worker:false,body:{op:'delivery_policy',task_id:params.task_id},observeReadiness:true,
+              verifierConfigured:isTaskWorkerKey(scoped.OBSERVATORY_VERIFIER_WORKER_KEY)&&scoped.OBSERVATORY_VERIFIER_WORKER_KEY!==scoped.OBSERVATORY_TASK_WORKER_KEY,
               access:{...integrationAccess(scoped,owner,'live'),ci_enabled:ciAccess(scoped,owner,null).enabled,
                 ...reviewDeliveryAccess(scoped,owner,'live')}});
             const structuredContent = { status, application_id:runtime.application.id, repository:runtime.application.repository,

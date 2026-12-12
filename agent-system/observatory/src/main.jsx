@@ -801,7 +801,7 @@ return <div className="app-shell ecc-shell" data-workspace={activeNavigation} da
     <TaskSection id="delivery" section={section}>
 {canonical&&<Rise><Panel id="task-delivery" title="Execution and delivery"><Suspense fallback={<p role="status">Loading delivery records…</p>}>
   <TaskDeliveryEvidence task={canonical.task} lifecycle={canonical.lifecycle} landedCI={canonical.landed_ci}/>
-  {!demo&&!verification&&<TaskProfileDeliverySettings key={canonical.task.id}/>}
+  {!demo&&!verification&&<TaskProfileDeliverySettings key={canonical.task.id} taskId={canonical.task.id}/>}
   {!demo && <TaskCompletionRecap key={canonical.task.id} taskId={canonical.task.id} headers={verificationHeaders} runHref={verifierRunHref}
     binding={JSON.stringify([canonical.version,canonical.landed_ci,integrationRuns.runs.map(run=>run.version),refreshId.current])}/>}
 </Suspense></Panel></Rise>}
