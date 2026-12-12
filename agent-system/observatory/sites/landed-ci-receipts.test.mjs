@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
+import { advanceEngineeringKnowledge, readEngineeringNotes } from './engineering-knowledge.mjs';
 import { applyMigrations, openPartition } from './sqlite-runtime.mjs';
 import { projectOperation } from './projects.mjs';
 import { taskOperation } from './task-engine.mjs';
@@ -37,7 +38,7 @@ async function fixture(t, ownerId = owner) {
       id, repository, target:'main', state:'merged', pr_number:13, head_sha:candidate,
       task:{id:task,attempt_id:attemptId,head_sha:candidate,tree_sha:tree},
       merge_attempt:{head_sha:candidate,base_sha:base,checks:[{context:'verification',app:15368}]},
-      evidence:{state:'merged',merged_sha:landed,observed_head:candidate},
+      evidence:{state:'merged',merged_sha:landed,observed_head:candidate,pr_number:13,tree_sha:tree,merged_at:at},
       ...(state ? {landed_ci:{state,head:landed,tree,runs:[42],...receipt}} : {}),
       ...run,
     };
@@ -137,14 +138,82 @@ for (const [name, record] of [
   assert.deepEqual((await readProject(project)).body.landed_ci_receipts,[]);
 });
 
+test('an advanced delivery cursor backfills exact historical outcomes and picks up new receipts once',async t=>{
+  const {save,sqlite,DB:db}=await fixture(t);
+  const scope={application_id:application.id,owner,namespace,repository};
+  const id=save({state:null,withEvent:false});
+  const run=JSON.parse(sqlite.prepare('SELECT record FROM integration_runs WHERE id=?').get(id).record);
+  const mergedTime=Date.parse(at);
+  const persist=(kind, landed_ci, offset, head_sha=candidate)=>{
+    const time=new Date(mergedTime+offset).toISOString();
+    const operation_id=crypto.randomUUID();
+    sqlite.prepare('UPDATE integration_runs SET record=?,version=version+1,event=? WHERE id=?')
+      .run(JSON.stringify({...run,landed_ci}),
+        JSON.stringify({operation_id,kind,state:'merged',at:time,head_sha,pr_number:13}),id);
+    return operation_id;
+  };
+  persist('refresh',undefined,1000);
+  persist('landed_ci_observed',{state:'pending'},2000);
+  sqlite.prepare(`INSERT INTO engineering_knowledge_progress (application_id,owner_id,namespace,repository,source,cursor,caught_up)
+    SELECT ?,?,?,?,?,MAX(rowid),1 FROM integration_events`).run(application.id,owner,namespace,repository,'integration');
+
+  const process=(offset)=>advanceEngineeringKnowledge({db,scope,now:mergedTime+offset,priority:'delivery_outcomes'});
+  await process(3000);
+  const notes=async ()=>(await readEngineeringNotes(db,scope,task)).notes;
+  assert.deepEqual((await notes()).map(({title,observed_at,attempt_id,revision,href})=>({title,observed_at,attempt_id,revision,href})),[{
+    title:'Protected merge recorded',observed_at:at,attempt_id:attempt,revision:candidate,href:'https://github.com/'+repository+'/pull/13',
+  }]);
+
+  persist('landed_ci_observed',{state:'pending'},3500);
+  persist('landed_ci_observed',{state:'failed',head:landed,tree,runs:[42]},4000);
+  await process(5000);
+  assert.deepEqual((await notes()).map(note=>note.title),['Landed CI failed','Protected merge recorded']);
+  persist('landed_ci_observed',{state:'passed',head:landed,tree:'e'.repeat(40),runs:[45]},6000);
+  await process(7000);
+  assert.equal((await notes()).length,2);
+  persist('landed_ci_observed',{state:'passed',head:landed,tree,runs:[43]},8000);
+  persist('landed_ci_observed',{state:'passed',head:landed,tree,runs:[43]},9000,'e'.repeat(40));
+  await process(10_000);
+  assert.deepEqual((await notes()).map(note=>note.title),['Landed CI passed','Landed CI failed','Protected merge recorded']);
+  assert.equal((await notes())[0].observed_at,new Date(mergedTime+8000).toISOString());
+  assert.equal((await notes())[0].href,'https://github.com/'+repository+'/actions/runs/43');
+  persist('refresh',{state:'passed',head:landed,tree,runs:[43]},11_000);
+  await process(12_000);
+  assert.equal((await notes()).length,3);
+  assert.deepEqual((await readEngineeringNotes(db,{...scope,application_id:'voyagewright'},task)).notes,[]);
+  assert.deepEqual((await readEngineeringNotes(db,{...scope,namespace:'verification:'+crypto.randomUUID()},task)).notes,[]);
+  assert.equal(sqlite.prepare('SELECT COUNT(*) AS count FROM engineering_lessons').get().count,0);
+});
+
+test('historical merge-response notes are enriched once under their existing identifier',async t=>{
+  const {save,sqlite,DB:db}=await fixture(t);
+  const scope={application_id:application.id,owner,namespace,repository};
+  const id=save({state:null,withEvent:false});
+  const operation_id=crypto.randomUUID();
+  const oldID='integration:'+operation_id;
+  sqlite.prepare('UPDATE integration_runs SET version=version+1,event=? WHERE id=?').run(
+    JSON.stringify({operation_id,kind:'merge_response',state:'merged',at,head_sha:candidate,pr_number:13}),id);
+  sqlite.prepare('INSERT INTO engineering_development_notes VALUES (?,?,?,?,?,?,?,?)')
+    .run(application.id,owner,namespace,repository,oldID,task,Date.parse(at),
+      JSON.stringify({id:oldID,title:'Protected merge recorded',detail:null}));
+  await advanceEngineeringKnowledge({db,scope,now:Date.parse(at),priority:'delivery_outcomes'});
+  const {notes}=await readEngineeringNotes(db,scope,task);
+  assert.equal(notes.length,1);
+  assert.equal(notes[0].id,oldID);
+  assert.match(notes[0].detail,new RegExp(landed));
+});
+
 test('browser shows saved native receipts in the real Task and Project, not as human acceptance', {
   skip: !process.env.OBSERVATORY_LANDED_CI_E2E, timeout:40_000,
 }, async t => {
-  const { readdir, readFile } = await import('node:fs/promises');
+  const { mkdir, readdir, readFile } = await import('node:fs/promises');
   const { chromium } = await import('playwright');
   const { startStage } = await import('./staging-fixture.mjs');
   const part = await fixture(t,'synthetic-staging-owner');
   const integration = part.save({state:'pending',receipt:{tree:undefined,runs:undefined}});
+  const scope={application_id:application.id,owner:'synthetic-staging-owner',namespace,repository};
+  await advanceEngineeringKnowledge({db:part.DB,scope,priority:'delivery_outcomes'});
+  for(let poll=0;poll<3;poll++) await advanceEngineeringKnowledge({db:part.DB,scope});
   const dist = new URL('../dist/',import.meta.url);
   const assets = { '/':{type:'text/html',content:await readFile(new URL('index.html',dist),'utf8')} };
   for (const file of await readdir(new URL('assets/',dist))) {
@@ -160,23 +229,62 @@ test('browser shows saved native receipts in the real Task and Project, not as h
   page.setDefaultTimeout(7_000);
   await page.goto(stage.origin + '/#tasks/' + task);
   assert.equal((await stage.run('/api/task-engine/v1',{op:'get',task_id:task})).body.landed_ci?.state,'pending');
+  const taskSections = page.getByRole('navigation',{name:'Task sections'});
+  await taskSections.getByRole('link',{name:'Delivery',exact:true}).click();
   const evidence = page.getByRole('region',{name:'Execution and delivery evidence'});
   await evidence.getByText('Native post-merge CI: Pending',{exact:true}).waitFor();
   await evidence.getByText('No owner review evidence recorded.',{exact:true}).waitFor();
+  const notePanel = page.locator('#task-development-notes');
+  await taskSections.getByRole('link',{name:'Activity',exact:true}).click();
+  await notePanel.getByText('Protected merge recorded',{exact:true}).waitFor();
+  await notePanel.getByRole('status').getByText('Landed CI is pending.',{exact:true}).waitFor();
+  assert.equal(await notePanel.getByText('Landed CI passed',{exact:true}).count(),0);
+  const capture=process.env.ECC_LANDED_NOTES_CAPTURE;
+  if (capture) {
+    await mkdir(capture,{recursive:true});
+    await notePanel.screenshot({path:capture+'/pending-desktop.png'});
+  }
   const version = (await part.readTask()).body.version;
   const prior = JSON.parse(part.sqlite.prepare('SELECT record FROM integration_runs WHERE id = ?').get(integration).record);
   part.sqlite.prepare('UPDATE integration_runs SET version = 2, record = ?, event = ? WHERE id = ?')
     .run(JSON.stringify({...prior,landed_ci:{state:'passed',head:landed,tree,runs:[42]}}),
       JSON.stringify({operation_id:crypto.randomUUID(),kind:'landed_ci_observed',at,head_sha:candidate,pr_number:13}),integration);
+  await advanceEngineeringKnowledge({db:part.DB,scope,priority:'delivery_outcomes'});
   assert.equal((await part.readTask()).body.version,version,'The native receipt does not amend the Task');
   await page.getByRole('button',{name:'Refresh records'}).click();
+  await taskSections.getByRole('link',{name:'Delivery',exact:true}).click();
   await evidence.getByText('Native post-merge CI: Passed',{exact:true}).waitFor();
   assert.equal(await evidence.getByRole('link',{name:'GitHub Actions run #42'}).getAttribute('href'),
     'https://github.com/' + repository + '/actions/runs/42');
+  await page.reload();
+  await taskSections.getByRole('link',{name:'Activity',exact:true}).click();
+  await notePanel.getByText('Landed CI passed',{exact:true}).click();
+  assert.equal(await notePanel.getByText('Landed CI is pending.',{exact:true}).count(),0);
+  const passedNote=notePanel.locator('details').filter({has:page.getByText('Landed CI passed',{exact:true})});
+  await passedNote.getByText('Candidate revision',{exact:false}).waitFor();
+  await notePanel.getByText('Protected merge recorded',{exact:true}).click();
+  assert.equal(await notePanel.getByRole('link',{name:'Open original pull request'}).getAttribute('href'),
+    'https://github.com/'+repository+'/pull/13');
+  assert.equal(await notePanel.getByRole('link',{name:'Open original GitHub Actions run'}).getAttribute('href'),
+    'https://github.com/'+repository+'/actions/runs/42');
+  if (capture) await notePanel.screenshot({path:capture+'/passed-desktop.png'});
+  await page.setViewportSize({width:390,height:844});
+  const search=notePanel.getByRole('searchbox',{name:'Search development notes'});
+  await search.fill('Landed CI');
+  assert.equal(await notePanel.getByText('Protected merge recorded',{exact:true}).count(),0);
+  assert.equal(await notePanel.getByText('Landed CI passed',{exact:true}).count(),1);
+  await search.clear();
+  await notePanel.getByText('Protected merge recorded',{exact:true}).click();
+  if (capture) await notePanel.screenshot({path:capture+'/passed-mobile.png'});
+  await page.setViewportSize({width:1250,height:1050});
+
   await page.goto(stage.origin + '/#projects/' + project);
+  const projectSections = page.getByRole('navigation',{name:'Project sections'});
+  await projectSections.getByRole('link',{name:'Delivery',exact:true}).click();
   const panel = page.locator('#project-verification');
   await panel.getByText('Native post-merge CI: Passed',{exact:true}).waitFor();
   assert.equal(await panel.getByRole('link',{name:taskRecord.title,exact:true}).getAttribute('href'),'#tasks/'+task);
   await page.goto(stage.origin + '/#projects/' + otherProject);
+  await projectSections.getByRole('link',{name:'Delivery',exact:true}).click();
   await panel.getByText('No native post-merge CI receipt recorded.',{exact:true}).waitFor();
 });

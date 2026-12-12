@@ -769,7 +769,7 @@ return <div className="app-shell ecc-shell" data-workspace={activeNavigation} da
   evidence={related(current.id,'evidence')} records={records} requestedEvent={taskRoute?.eventId} onOpenAttempt={openAttempt}/></Panel></Rise>
 <Rise><Panel id="task-development-notes" title="Development Notes">
   <DevelopmentNotes key={current.id} taskId={current.id} headers={verificationHeaders}
-    events={developmentNotes} hosted={!demo&&(Boolean(proposals)||engine.status==='available')}/>
+    events={developmentNotes} landedCI={canonical?.landed_ci} hosted={!demo&&(Boolean(proposals)||engine.status==='available')}/>
 </Panel></Rise>
     </TaskSection>
     <TaskSection id="attempts" section={section}>
