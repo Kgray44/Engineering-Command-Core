@@ -182,7 +182,8 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
     }
     const { application_id: _applicationId, ...params } = args;
     const deliveryOp=params.request?.op;
-    if (isDelivery && name==='delivery_v1' && !params.verification &&
+    if (isDelivery && name==='delivery_v1' && params.verification===undefined &&
+      !request.headers.has('x-observatory-verification') &&
       (['delivery_tick','integration_claim','integration_begin','integration_report'].includes(deliveryOp) ||
         generationTransferOperations.has(deliveryOp))) {
       params.delivery_key=workerKey;
@@ -191,8 +192,11 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
       scoped.ECC_GITHUB_CHECKS_APP_PEM=env.ECC_GITHUB_CHECKS_APP_PEM;
       scoped.ECC_GITHUB_CHECKS_APP_ID=env.ECC_GITHUB_CHECKS_APP_ID;
       scoped.ECC_GITHUB_CHECKS_INSTALLATION_ID=env.ECC_GITHUB_CHECKS_INSTALLATION_ID;
-      for (const key of ['GITHUB_INTEGRATION_MERGE_TOKEN','GITHUB_INTEGRATION_PUBLISH_TOKEN',
-        'GITHUB_ACTIONS_TOKEN','OBSERVATORY_INTEGRATION_TRANSFER_ENABLED']) scoped[key]=full[key];
+      const policy=scoped.deliveryPolicyMetadata;
+      if (policy?.merge_enabled) scoped.GITHUB_INTEGRATION_MERGE_TOKEN=full.GITHUB_INTEGRATION_MERGE_TOKEN;
+      if (policy?.publish_enabled) scoped.GITHUB_INTEGRATION_PUBLISH_TOKEN=full.GITHUB_INTEGRATION_PUBLISH_TOKEN;
+      if (policy?.ci_enabled) scoped.GITHUB_ACTIONS_TOKEN=full.GITHUB_ACTIONS_TOKEN;
+      if (policy?.transfer_enabled) scoped.OBSERVATORY_INTEGRATION_TRANSFER_ENABLED='true';
     } else if (isVerifier && name === 'verifier_v1' && ['claim','report','events','heartbeat','interrupt'].includes(params.request?.op)) {
       params.verifier_key=workerKey;
     } else if (isExecutor && name === 'task_engine_v1' && stagingWorkerOps.has(params.request?.op)) {

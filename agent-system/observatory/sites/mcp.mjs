@@ -101,6 +101,8 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
    const access={...integrationAccess(env,owner,'live'),ci_enabled:Boolean(rerunJob)};
    if(generationTransferOperations.has(args.request.op)&&!access.generations_enabled)
      return result({status:403,error:'Scoped generation delivery is disabled'},true);
+   if(!access.automatic_delivery_enabled)
+     return result({status:403,error:'Autonomous delivery worker unavailable'},true);
    let readerStatus=null;
    const reader=githubAppRepositoryReader({issuer:env.ECC_GITHUB_CHECKS_APP_ID,installation:env.ECC_GITHUB_CHECKS_INSTALLATION_ID,
      secret:env.ECC_GITHUB_CHECKS_APP_PEM,repository,fetcher,diagnostic:status=>{readerStatus=status;}});

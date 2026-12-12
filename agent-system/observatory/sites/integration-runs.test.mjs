@@ -1556,5 +1556,9 @@ test('generation advance MCP requires dedicated delivery credentials before GitH
   for(const key of [undefined,'wrong',executorKey,verifierKey])assert.equal((await call(owner,key)).status,403);
   assert.equal((await call('other-owner',deliveryKey)).status,403);
   assert.equal((await call(owner,deliveryKey,{verification:uuid()})).status,403);
+  assert.equal((await call(owner,deliveryKey)).status,403,'disabled generations stop before checking GitHub credentials');
+  Object.assign(env,{OBSERVATORY_DELIVERY_GENERATIONS_ENABLED:'true',
+    OBSERVATORY_INTEGRATION_PUBLISH_OWNER_ID:owner,GITHUB_INTEGRATION_PUBLISH_TOKEN:'github_pat_'+'p'.repeat(32),
+    OBSERVATORY_AUTOMATIC_DELIVERY_OWNER_ID:owner,OBSERVATORY_AUTOMATIC_DELIVERY_SINCE:new Date(0).toISOString()});
   assert.equal((await call(owner,deliveryKey)).status,503,'dedicated role passes the gate but still needs authenticated Checks access');
 });

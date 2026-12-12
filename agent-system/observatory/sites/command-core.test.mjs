@@ -76,9 +76,9 @@ function setup(t,{deliveryIngress=false}={}) {
   const rpc = (app, name, args) => call(app, '/mcp', {
     jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args },
   });
-  const workerRPC = async (app, name, args, key) => {
+  const workerRPC = async (app, name, args, key, extraHeaders={}) => {
     const response=await engine.fetch(new Request(fixture[app].origin+'/worker/mcp',{method:'POST',
-      headers:{'content-type':'application/json','x-test-site-ingress':'trusted',authorization:'Bearer '+key},
+      headers:{'content-type':'application/json','x-test-site-ingress':'trusted',authorization:'Bearer '+key,...extraHeaders},
       body:JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/call',params:{name,arguments:args}})}),env);
     return {status:response.status,body:await response.json()};
   };
@@ -186,10 +186,22 @@ test('the shared Site forwards each application’s staged policy and only its d
     assert.equal((await workerRPC(index,'delivery_v1',{application_id,request},verifierKey.repeat(64))).status,403);
     assert.equal((await rpc(index,'delivery_v1',{application_id,request})).status,403);
     const before=requests.length;
+    const namespace=crypto.randomUUID();
+    assert.equal((await workerRPC(index,'delivery_v1',{application_id,request,verification:namespace},deliveryKey.repeat(64))).status,403);
+    assert.equal((await workerRPC(index,'delivery_v1',{application_id,request},deliveryKey.repeat(64),
+      {'x-observatory-verification':namespace})).status,403);
+    assert.equal(requests.length,before,'verification requests never reach the live GitHub reader');
     const generation=await workerRPC(index,'delivery_v1',{application_id,request},deliveryKey.repeat(64));
     assert.equal(generation.body.result.structuredContent.status,complete?200:403);
     if(!complete) assert.equal(requests.length,before,'disabled application makes no GitHub request');
   }
+  env.ONE.GITHUB_PROPOSAL_TOKEN=env.ONE.GITHUB_INTEGRATION_PUBLISH_TOKEN;
+  const before=requests.length;
+  const denied=await workerRPC(0,'delivery_v1',{application_id:actualRepos[0].id,
+    request:{op:'delivery_tick',operation_id:crypto.randomUUID()}},env.ONE.OBSERVATORY_DELIVERY_WORKER_KEY);
+  assert.equal(denied.body.result.structuredContent.status,403,'a proposal token cannot act as the dedicated publisher');
+  assert.equal(requests.length,before,'a rejected credential never reaches GitHub');
+  delete env.ONE.GITHUB_PROPOSAL_TOKEN;
   env.TWO.GITHUB_INTEGRATION_PUBLISH_TOKEN=env.ONE.GITHUB_INTEGRATION_PUBLISH_TOKEN;
   assert.equal((await call(0,'/api/integrations/v1?delivery_policy=1')).status,503,
     'a shared mutation credential fails the partition check even when the browser receives no credential');
