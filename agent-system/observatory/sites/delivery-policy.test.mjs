@@ -1,3 +1,5 @@
+import {deliveryPolicy} from './delivery-policy.mjs';
+import {applyMigrations,openPartition} from './sqlite-runtime.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { DatabaseSync } from 'node:sqlite';
@@ -307,4 +309,53 @@ test('scheduled writes default to no Tasks and only allow an explicit bounded sc
   assert.deepEqual(readGrant(JSON.stringify(grant)),grant);
   for (const value of ['all','{}',JSON.stringify({...grant,spec_version:0}),JSON.stringify({...grant,task_id:'*'})])
     assert.equal(readGrant(value),null);
+});
+
+test('policy readiness is read-only and distinguishes saved preferences from held time and scope',async t=>{
+  const {sqlite,DB:db}=openPartition(':memory:'); t.after(()=>sqlite.close());applyMigrations(sqlite);
+  const now=Date.UTC(2026,11,12),repository='Kgray44/Aetherwake',owner='owner';
+  const caps={ci_enabled:true,publish_enabled:true,merge_enabled:true,automatic_delivery_enabled:true};
+  const base={db,owner,namespace:'live',repository,access:caps,now,observeReadiness:true};
+  const read=(access={},task_id)=>deliveryPolicy({...base,access:{...caps,...access},body:{op:'delivery_policy',task_id}});
+  const held=await read({automatic_delivery_since:'2099-01-01T00:00:00Z'});
+  assert.deepEqual(held.body.settings,all);
+  assert.deepEqual(held.body.readiness,{scope:'repository',state:'held',reason:'start_time_hold',until:'2099-01-01T00:00:00.000Z'});
+  assert.equal((await read({automatic_delivery_since:new Date(now-10).toISOString(),automatic_delivery_tasks:[]})).body.readiness.reason,'no_task_scope');
+  assert.equal((await read({automatic_delivery_enabled:false})).body.readiness.reason,'automatic_delivery_unconfigured');
+  assert.equal((await deliveryPolicy({...base,worker:true,body:{op:'delivery_policy'}})).status,403);
+  assert.equal((await deliveryPolicy({...base,namespace:'verification:test',body:{op:'delivery_policy'}})).status,403);
+  assert.equal(sqlite.prepare('SELECT count(*) n FROM integration_delivery_settings').get().n,0);
+});
+
+test('owner Task readiness uses the exact scope, spec and repository Verifier heartbeat',async t=>{
+  const {sqlite,DB:db}=openPartition(':memory:'); t.after(()=>sqlite.close());applyMigrations(sqlite);
+  const now=Date.UTC(2026,11,12),repository='Kgray44/Aetherwake',owner='owner',task_id='task_'+crypto.randomUUID();
+  const engine={state:'verifying',spec_version:1,attempts:[{id:'attempt_'+crypto.randomUUID(),state:'verifying',
+    revision:'a'.repeat(40),candidate_revision:'b'.repeat(40)}],event:{operation_id:crypto.randomUUID()}};
+  const task={id:task_id,repository,owner_acceptance:'not_reviewed'};
+  sqlite.prepare('INSERT INTO proposals(owner_id,namespace,task_id,created_at,record,engine,version) VALUES (?,?,?,?,?,?,1)')
+    .run(owner,'live',task_id,new Date(now).toISOString(),JSON.stringify(task),JSON.stringify(engine));
+  const base={db,owner,namespace:'live',repository,now,observeReadiness:true,verifierConfigured:true,
+    body:{op:'delivery_policy',task_id}};
+  const access={publish_enabled:true,automatic_delivery_enabled:true,automatic_delivery_since:new Date(now-1000).toISOString(),automatic_delivery_tasks:[task_id]};
+  const grant={repository,task_id,expires_at:now+60000,spec_version:1,lane_ruleset_id:7,initial_publication_paths:['docs/item.md']};
+  const read=(add={},extra={})=>deliveryPolicy({...base,...extra,access:{...access,...add}});
+  assert.equal((await read({automatic_delivery_tasks:['task_'+crypto.randomUUID()]})).body.readiness.reason,'task_outside_scope');
+  assert.equal((await read()).body.readiness.reason,'independent_grant_required');
+  assert.equal((await read({automatic_delivery_verifier_grant:{...grant,spec_version:2}})).body.readiness.reason,'independent_grant_required');
+  assert.equal((await read({automatic_delivery_verifier_grant:grant})).body.readiness.reason,'independent_policy_missing');
+  sqlite.prepare("INSERT INTO verifier_policies(owner_id,namespace,repository,task_id,id,configuration,expires_at) VALUES (?,'live',?,?,?,'{}',?)")
+    .run(owner,repository,task_id,crypto.randomUUID(),now+60000);
+
+  assert.equal((await read({automatic_delivery_verifier_grant:grant},{verifierConfigured:false})).body.readiness.reason,'verifier_unconfigured');
+  assert.equal((await read({automatic_delivery_verifier_grant:grant})).body.readiness.reason,'verifier_unavailable');
+  const insert=(inOwner,inRepo,at)=>sqlite.prepare("INSERT INTO verifier_workers(owner_id,namespace,repository,worker_id,last_seen_at,capabilities) VALUES (?,'live',?,?,?,'{}')")
+    .run(inOwner,inRepo,crypto.randomUUID(),at);
+  insert('other',repository,now);insert(owner,'Kgray44/treasurehuntSoT',now);insert(owner,repository,now+1000);insert(owner,repository,now-86400000);
+  assert.equal((await read({automatic_delivery_verifier_grant:grant})).body.readiness.reason,'verifier_unavailable');
+  insert(owner,repository,now);
+  assert.equal((await read({automatic_delivery_verifier_grant:grant})).body.readiness.reason,'candidate_gates_still_apply');
+  assert.equal((await read({}, {repository:'Kgray44/treasurehuntSoT'})).status,404);
+  assert.equal((await read({}, {owner:'other'})).status,404);
+  assert.equal(sqlite.prepare('SELECT count(*) n FROM integration_delivery_settings').get().n,0);
 });

@@ -728,7 +728,12 @@ test('shared private collector has one tenant flag and only authenticated repo-s
 });
 
 test('delivery settings connector reads exact saved live values without accepting edit or worker requests', async t=>{
-  const {call,rpc,workerRPC,requests}=setup(t,{deliveryIngress:true});
+  const {call,rpc,workerRPC,requests,env}=setup(t,{deliveryIngress:true});
+  env.TWO.OBSERVATORY_AUTOMATIC_DELIVERY_SINCE='2099-01-01T00:00:00.000Z';
+  env.TWO.OBSERVATORY_AUTOMATIC_DELIVERY_OWNER_ID=env.TWO.OBSERVATORY_TASK_ENGINE_OWNER_ID;
+  env.TWO.OBSERVATORY_INTEGRATION_PUBLISH_OWNER_ID=env.TWO.OBSERVATORY_TASK_ENGINE_OWNER_ID;
+  env.TWO.OBSERVATORY_DELIVERY_WORKER_KEY='c'.repeat(64);
+  env.TWO.GITHUB_INTEGRATION_PUBLISH_TOKEN='github_pat_'+'d'.repeat(40);
   const names=['aetherwake','voyagewright'];
   const defaults={auto_ci:true,auto_pr:true,auto_merge:true,pre_pr_completion_check:false};
   const saved={auto_ci:false,auto_pr:true,auto_merge:false,pre_pr_completion_check:true};
@@ -743,7 +748,11 @@ test('delivery settings connector reads exact saved live values without acceptin
     assert.deepEqual(result,{status:200,application_id,repository:index?'Kgray44/treasurehuntSoT':'Kgray44/Aetherwake',
       source:index?'defaults':'saved',...fromSite});
     assert.deepEqual(result.settings,index?defaults:saved);
+    assert.equal(result.readiness.reason,index?'start_time_hold':'automatic_delivery_unconfigured');
   }
+  const missing='task_'+crypto.randomUUID();
+  assert.equal((await rpc(0,'delivery_policy_v1',{application_id:names[0],task_id:missing})).body.result.structuredContent.status,404);
+  assert.equal((await call(1,http+'?delivery_policy&task_id='+missing)).status,404);
   assert.equal((await rpc(0,'delivery_policy_v1',{})).body.error.code,-32602);
   assert.equal((await rpc(0,'delivery_policy_v1',{application_id:names[0],settings:defaults})).body.error.code,-32602);
   assert.equal((await rpc(0,'delivery_policy_v1',{application_id:names[0],verification:crypto.randomUUID()})).body.error.code,-32602);
