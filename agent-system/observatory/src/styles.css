@@ -462,6 +462,19 @@ a.github-activity-row:focus-visible{outline:2px solid var(--accent);outline-offs
 .integration-revisions { display: grid; gap: .6rem; }
 .integration-revisions div { display: grid; grid-template-columns: 9rem minmax(0, 1fr); gap: .4rem; }
 .integration-revisions dd { margin: 0; }
+.task-delivery-defaults { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .4rem .8rem; }
+.task-delivery-defaults a { color: inherit; text-decoration: underline; }
+.task-delivery-defaults p, .task-delivery-defaults dl { grid-column: 1 / -1; margin: 0; }
+.task-delivery-defaults dl div { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .4rem; }
+.task-delivery-defaults dd { margin: 0; text-align: right; }
+.delivery-settings { display: grid; }
+.delivery-settings fieldset { display: grid; gap: .75rem; min-inline-size: 0; }
+.delivery-settings legend { font-size: .82rem; font-weight: 600; }
+.delivery-settings p { margin: 0; }
+.delivery-settings button { justify-self: start; }
+.delivery-setting label { display: flex; align-items: center; gap: .5rem; min-height: 24px; font-weight: 600; }
+.delivery-setting input { width: 1rem; height: 1rem; flex: none; margin: 0; accent-color: #7dd1db; }
+.delivery-setting p { margin-inline-start: 1.5rem; }
 .integration-revisions code, .integration-sha { overflow-wrap: anywhere; }
 .integration-controls > button { margin: .35rem .5rem .35rem 0; }
 @media (max-width: 750px) {

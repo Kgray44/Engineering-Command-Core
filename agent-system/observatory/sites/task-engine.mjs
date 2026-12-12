@@ -1064,6 +1064,8 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
       return failure(409,'Repair budget or eligibility unavailable');
     const fingerprint=await sha256(JSON.stringify(failed.map(c=>c.id).sort()));
     const snapshot=JSON.parse(review.snapshot);
+    if(snapshot.purpose==='completion'&&failed.some(c=>['infrastructure','insufficient-evidence'].includes(c.category)))
+      return failure(409,'Completion evidence or infrastructure requires investigation before implementation can continue');
     const published=snapshot.purpose==='full'&&snapshot.published_binding&&publishedVerifierRepair&&
       JSON.stringify(snapshot.published_binding)===JSON.stringify(publishedVerifierRepair.binding);
     if(snapshot.published_binding&&!published)return failure(409,'Current published continuation authorization required');

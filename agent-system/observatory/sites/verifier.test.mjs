@@ -3,12 +3,15 @@ import { test } from 'node:test';
 import { applyMigrations, openPartition } from './sqlite-runtime.mjs';
 import { sha256 } from './task-telemetry.mjs';
 import { verifierOperation } from './verifier.mjs';
+import { augmentExecutionClaim } from './execution-claim.mjs';
+import { taskOperation } from './task-engine.mjs';
 
 const task_id = 'task_10000000-0000-4000-8000-000000000001';
 const attempt_id = 'attempt_10000000-0000-4000-8000-000000000002';
 const session_id = '10000000-0000-4000-8000-000000000003';
 const revision = 'a'.repeat(40), base = 'b'.repeat(40), tree = 'c'.repeat(40);
 const repository = 'Kgray44/treasurehuntSoT';
+const stagedWorker={worker_id:crypto.randomUUID(),supports_staged_reviews:true};
 const stagedAccess={automatic_delivery_enabled:true,publish_enabled:true,automatic_delivery_tasks:[task_id],
   automatic_delivery_verifier_grant:{task_id,repository,spec_version:2,lane_ruleset_id:73,expires_at:99_999}};
 function fixture(t) {
@@ -20,7 +23,7 @@ function fixture(t) {
   sqlite.prepare('INSERT INTO proposals (owner_id,namespace,task_id,created_at,record,engine,version) VALUES (?,?,?,?,?,?,?)')
     .run('owner','live',task_id,'2026-12-10T00:00:00Z',JSON.stringify(task),JSON.stringify(engine),1);
   const run=(body, access='owner', now=1000, scope={})=>verifierOperation({db,owner:'owner',namespace:'live',repository,body,access,now,...scope});
-  return {run,sqlite,task,engine};
+  return {run,db,sqlite,task,engine};
 }
 async function claim(run) {
   const enrolled=await run({op:'enroll',task_id,attempt_id,revision});
@@ -251,7 +254,7 @@ test('opt-in admits the existing exact candidate without changing Task identity 
 });
 
 for(const purpose of ['full','completion'])test('bounded '+purpose+' continuations reuse the same Task and prior conversation',async t=>{
-  const {run,sqlite,task,engine}=fixture(t);
+  const {run,db,sqlite,task,engine}=fixture(t);
   task.prerequisites={task_ids:[],capabilities:[]};
   engine.executor='codex';
   Object.assign(engine.attempts.at(-1),{branch:'codex/original',finished_at:'2026-12-10T00:00:01Z'});
@@ -262,10 +265,10 @@ for(const purpose of ['full','completion'])test('bounded '+purpose+' continuatio
   const transport=(body,access='owner')=>run(body,access,1000,{taskValidate:()=>true,reviewDeliveryAccess:purpose==='completion'?stagedAccess:undefined});
   assert.equal((await transport({op:'policy',task_id,mode:'independent',max_repairs:1,expires_at:60_000})).status,200);
   const receipt=crypto.randomUUID();
-  const {claim}= (await transport({op:'claim',receipt},'worker')).body;
+  const {claim}= (await transport({op:'claim',receipt,...(purpose==='completion'?stagedWorker:{})},'worker')).body;
   assert.equal(claim.purpose??'full',purpose);
   const report={...successful(),outcome:'repair-required',criteria:[{id:'proof-1',status:'failed',
-    finding:'Missing edge case',repair:'Add tested behavior for a zero input.',
+    finding:'Missing edge case',repair:'Add tested behavior for a zero input.',category:'incomplete-implementation',
     evidence:[{type:'artifact',path:'.',detail:'Git inventory of the whole pinned checkout confirms the relevant change set.'}]}]};
   assert.equal((await transport({op:'report',id:claim.id,receipt,report},'worker')).status,200);
   assert.equal((await transport({op:'claim',receipt:crypto.randomUUID()},'worker')).status,200);
@@ -278,6 +281,20 @@ for(const purpose of ['full','completion'])test('bounded '+purpose+' continuatio
   assert.equal(after.attempts.length,1);
   await transport({op:'claim',receipt:crypto.randomUUID()},'worker');
   assert.equal(JSON.parse(sqlite.prepare('SELECT engine FROM proposals').get().engine).verifier_repairs.length,1);
+  if(purpose==='completion') {
+    const executed=await taskOperation({db,owner:'owner',namespace:'live',repository,access:'worker',now:1100,
+      validate:()=>true,body:{op:'claim',operation_id:crypto.randomUUID(),separate_execution_notes:true,conversation_continuation:true}});
+    const {claim:augmented}=await augmentExecutionClaim({db,scope:{owner:'owner',namespace:'live',repository},
+      claim:executed.body.claim,separateNotes:true,now:1101});
+    assert.equal(augmented.task.objective,task.objective);
+    assert.equal(augmented.attempt.resume_session_id,session_id);
+    const notes=augmented.execution_notes.join('\n');
+    assert.match(notes,/Add tested behavior for a zero input/u);
+    assert.match(notes,/Missing edge case/u);
+    assert.match(notes,/incomplete-implementation/u);
+    assert.match(notes,/inventory of the whole pinned checkout/u);
+    assert.ok(notes.includes(claim.id) && notes.includes(revision));
+  }
 });
 
 test('retains actual native reviewer root-tree evidence without reopening execution',async t=>{
@@ -360,7 +377,8 @@ test('completion-first policy pins purpose, then separately assesses the exact p
   assert.equal(first.status,200,JSON.stringify(first.body));
   assert.equal(first.body.review.purpose,'completion');
   const receipt=crypto.randomUUID();
-  const claim=await run({op:'claim',receipt},'worker',now);
+  assert.equal((await run({op:'claim',receipt:crypto.randomUUID()},'worker',now)).body.claim,null);
+  const claim=await run({op:'claim',receipt,...stagedWorker},'worker',now);
   assert.equal(claim.body.claim.purpose,'completion');
   await run({op:'report',receipt,id:claim.body.claim.id,report:successful()},'worker',now+1);
   const staged=await run({op:'enroll',task_id,attempt_id,revision},'scheduler',now+2);
@@ -375,7 +393,8 @@ test('completion-first policy pins purpose, then separately assesses the exact p
   assert.equal(still.body.review.id,first.body.review.id,'another repo cannot unlock the full review');
   sqlite.prepare("UPDATE integration_runs SET record=?,version=version+1,event=? WHERE id=?")
     .run(JSON.stringify(integration),JSON.stringify({operation_id:crypto.randomUUID()}),runId);
-  const second=await run({op:'claim',receipt:crypto.randomUUID()},'worker',now+4);
+  assert.equal((await run({op:'claim',receipt:crypto.randomUUID()},'worker',now+4)).body.claim,null);
+  const second=await run({op:'claim',receipt:crypto.randomUUID(),...stagedWorker},'worker',now+4);
   assert.equal(second.body.claim.purpose,'full');
   assert.notEqual(second.body.claim.id,first.body.review.id);
   assert.equal(second.body.claim.revision,revision);
@@ -431,7 +450,7 @@ test('a published full Verifier rejection continues the same Task only with the 
   sqlite.prepare("INSERT INTO integration_runs(owner_id,namespace,id,task_id,task_attempt_id,head_sha,pr_number,state,version,updated_at,record,event) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)")
     .run('owner','live',integration_id,task_id,attempt_id,revision,pr_number,'checking',1,new Date(1000).toISOString(),JSON.stringify(integration),JSON.stringify({operation_id:crypto.randomUUID()}));
   const receipt=crypto.randomUUID();
-  const {body:{claim}}=await transport({op:'claim',receipt},'worker',1200);
+  const {body:{claim}}=await transport({op:'claim',receipt,...stagedWorker},'worker',1200);
   assert.equal(claim.purpose,'full');
   assert.deepEqual(claim.published_binding,{integration_id,pr_number,head_sha:revision,base_sha:base,lane_ruleset_id:73});
   const report={...successful(),outcome:'repair-required',criteria:[{id:'proof-1',status:'failed',
@@ -458,7 +477,7 @@ test('a published full Verifier rejection continues the same Task only with the 
     value.event={operation_id:crypto.randomUUID()};
     sqlite.prepare('UPDATE proposals SET engine=?,version=version+2').run(JSON.stringify(value));
     const receipt=crypto.randomUUID();
-    const {body:{claim}}=await transport({op:'claim',receipt},'worker',now);
+    const {body:{claim}}=await transport({op:'claim',receipt,...stagedWorker},'worker',now);
     assert.equal(claim.purpose,'full');
     assert.equal(claim.published_binding.head_sha,revision);
     assert.equal(claim.attempt_id,id);
@@ -495,7 +514,7 @@ for(const scenario of ['repeat','duplicate','revoked','legacy'])test('completion
   const load=()=>JSON.parse(sqlite.prepare('SELECT engine FROM proposals').get().engine);
   const reject=async (revision,base)=>{
     const receipt=crypto.randomUUID();
-    const {claim}= (await transport({op:'claim',receipt},'worker')).body;
+    const {claim}= (await transport({op:'claim',receipt,...stagedWorker},'worker')).body;
     assert.equal(claim.revision,revision);
     const report={...successful(),revision,base,outcome:'repair-required',criteria:[{id:'proof-1',status:'failed',
       finding:'Still incomplete',repair:'Finish the missing edge case.',
@@ -587,7 +606,7 @@ test('live Verifier scheduler consumes only the remaining mixed CI budget and in
   sqlite.prepare('UPDATE proposals SET record=?,engine=?,version=4').run(JSON.stringify(task),JSON.stringify(engine));
   const reject=async (prior,candidate,now)=>{
     const receipt=crypto.randomUUID();
-    const {body:{claim}}=await channel({op:'claim',receipt},'worker',now);
+    const {body:{claim}}=await channel({op:'claim',receipt,...stagedWorker},'worker',now);
     assert.equal(claim.purpose,'full');
     assert.equal(claim.published_binding.pr_number,pr_number);
     assert.equal(claim.published_binding.head_sha,revision);

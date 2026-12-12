@@ -1120,7 +1120,7 @@ for(const cause of ['native CI','Verifier','two Verifier continuations','mixed n
     .run(JSON.stringify(delivered),head,5,'blocked',2,finished_at,JSON.stringify({operation_id:uuid()}),original.id);
   const access={automatic_delivery_enabled:true,automatic_delivery_tasks:[id],publish_enabled:true,merge_enabled:true,transfer_enabled:true,
     automatic_delivery_since:new Date(now-300_000).toISOString(),
-    automatic_delivery_verifier_grant:{task_id:id,repository:repo.full_name,spec_version:1,lane_ruleset_id:77,expires_at:now+240_000,
+    automatic_delivery_verifier_grant:{task_id:id,repository:repo.full_name,spec_version:1,lane_ruleset_id:77,expires_at:now+600_000,
       ...(byVerifier?{verifier_continuation_paths:['src/fixture.mjs']}:{})}};
   const allowlist=access.automatic_delivery_verifier_grant.verifier_continuation_paths;
   const bound={integration_id:original.id,pr_number:5,head_sha:head,base_sha:base,lane_ruleset_id:77};
@@ -1132,7 +1132,7 @@ for(const cause of ['native CI','Verifier','two Verifier continuations','mixed n
   };
   if(byVerifier){
     db.prepare('INSERT INTO verifier_policies (owner_id,namespace,repository,task_id,id,configuration,expires_at) VALUES(?,?,?,?,?,?,?)')
-      .run(owner,'live',repo.full_name,id,stagedPolicy,JSON.stringify({delivery_sequence:'pr_first',max_repairs:two?2:1}),now+240_000);
+      .run(owner,'live',repo.full_name,id,stagedPolicy,JSON.stringify({delivery_sequence:'pr_first',max_repairs:two?2:1}),now+600_000);
     if(!mixed)putRejected();
     if(two)db.prepare(`INSERT INTO verifier_reviews(owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,policy_id,state,snapshot,report,report_digest,updated_at)
       VALUES (?,?,?,?,?,?,?,?,?,'repair-required',?,?,?,?)`).run(owner,'live',repo.full_name,middleReview,id,4,middleAttempt,middle,stagedPolicy,
@@ -1221,11 +1221,17 @@ for(const cause of ['native CI','Verifier','two Verifier continuations','mixed n
   const reserved=(await worker('integration_begin',31_003,{...fields(claimAdvance),tree_sha:tree})).body.run;
   assert.equal(reserved.same_pull_advance.status,'reserved');
   assert.equal((await worker('integration_begin',31_004,{...fields(claimAdvance,reserved.version),tree_sha:tree})).status,409);
-  assert.equal((await tick(62_000)).status,409);
+  assert.equal((await tick(62_000)).body.step,null);
+  const blocked=await tick(212_000);
+  assert.equal(blocked.body.run.same_pull_advance.blocker,'prior_head_still_observed');
+  assert.equal(blocked.body.run.same_pull_advance.status,'reserved');
+  assert.equal((await worker('integration_claim',212_001,{supports_exact_cas:true})).body.job,null);
   repairPublished=true;
-  assert.equal((await tick(62_000)).body.step,'refresh');
-  assert.equal((await tick(93_000)).body.step,'refresh');
-  const mergeResult=(await tick(124_000)).body;
+  const observed=await tick(243_000);
+  assert.equal(observed.body.step,'refresh');
+  assert.equal(observed.body.run.same_pull_advance.blocker,undefined);
+  assert.equal((await tick(274_000)).body.step,'refresh');
+  const mergeResult=(await tick(305_000)).body;
   assert.equal(mergeResult.step,'merge');
   assert.equal(mergeResult.run.state,'merged');
   const snapshotRun=(value)=>db.prepare('UPDATE integration_runs SET record=?,version=version+1,event=? WHERE id=?')
@@ -1239,12 +1245,12 @@ for(const cause of ['native CI','Verifier','two Verifier continuations','mixed n
     {evidence:{...mergeResult.run.evidence,pr_number:6}},
   ]) {
     snapshotRun({...mergeResult.run,...override});
-    assert.equal((await tick(155_000)).body.step,null);
+    assert.equal((await tick(336_000)).body.step,null);
   }
   assert.equal(landedReads,0);
   // Main may also have moved beyond the confirmed landed revision.
   snapshotRun({...mergeResult.run,evidence:{...mergeResult.run.evidence,base_sha:sha('8')}});
-  const result=(await tick(155_000)).body;
+  const result=(await tick(336_000)).body;
   assert.equal(result.step,'verify_landed');
   assert.equal(result.run.id,original.id);
   assert.equal(result.run.pr_number,5);
@@ -1330,13 +1336,21 @@ test('authenticated CI repair continues the exact Task once and fails closed aft
   assert.doesNotMatch(queued.feedback,/worker supplied/);
 });
 
-for(const staged of [false,true])test('delivery poll queues an exact native CI failure on the existing Task and PR: '+(staged?'staged':'legacy'),async t=>{
+for(const scenario of ['legacy source','staged source','staged infrastructure'])test('delivery poll recovers exact native CI on the existing Task and PR: '+scenario,async t=>{
+  const staged=scenario.startsWith('staged'), infrastructure=scenario.endsWith('infrastructure');
   const now=Date.now(), oldTime=new Date(now-120_000).toISOString(), tree=sha('f'), session=uuid(), policyId=uuid();
-  const {call,db}=setup(t,{repairSource:async(run,options)=>{
-    assert.equal(run.pr_number,5);
-    assert.deepEqual(options,{requireExactNativeFailure:true});
-    return {head_sha:head,base_sha:base,pr_number:5,paths:['src/fixture.mjs'],jobs:[{run_id:19,workflow_id:99,run_attempt:1,job_id:812}]};
-  }});
+  const job={job_id:812,run_id:19,workflow_id:99,attempt:1,head_sha:head,infrastructure:true,required_check:true};
+  const evidence={state:'blocked',reason:infrastructure?'ci_infrastructure':'ci_failure',base_sha:base,jobs:infrastructure?[job]:[]};
+  let currentEvidence=evidence, reruns=0;
+  const {call,db}=setup(t,{
+    inspect:async run=>{assert.equal(run.pr_number,5);return currentEvidence;},
+    repairSource:async(run,options)=>{
+      assert.equal(infrastructure,false);
+      assert.equal(run.pr_number,5);
+      assert.deepEqual(options,{requireExactNativeFailure:true});
+      return {head_sha:head,base_sha:base,pr_number:5,paths:['src/fixture.mjs'],jobs:[{run_id:19,workflow_id:99,run_attempt:1,job_id:812}]};
+    },
+  });
   for(const migration of ['0016_projects','0022_verifier','0023_delivery_policy','0024_verifier_operations'])
     db.exec(readFileSync(new URL('./drizzle/'+migration+'.sql',import.meta.url),'utf8'));
   const {id,attempt}=acceptedRow(db);
@@ -1345,23 +1359,39 @@ for(const staged of [false,true])test('delivery poll queues an exact native CI f
     session_id:session,finished_at:oldTime}],event:{operation_id:uuid()}};
   const task={id,repository:repo.full_name,owner_acceptance:'not_reviewed',prerequisites:{task_ids:[],capabilities:[]}};
   db.prepare('UPDATE proposals SET version=2,engine=?,record=? WHERE task_id=?').run(JSON.stringify(engine),JSON.stringify(task),id);
-  const blocked={...run,version:2,state:'blocked',pr_number:5,policy:{approval:'verified_delivery_defaults',...(staged?{sequence:'pr_first',verifier_policy_id:policyId}:{})},
-    evidence:{reason:'ci_failure',base_sha:base},published_branch:'aads/repair-pr/'+run.id,same_pull_lane:{ruleset_id:77},
+  const blocked={...run,version:2,state:'blocked',pr_number:5,policy:{...run.policy,approval:'verified_delivery_defaults',...(staged?{sequence:'pr_first',verifier_policy_id:policyId}:{})},
+    evidence,published_branch:'aads/repair-pr/'+run.id,same_pull_lane:{ruleset_id:77},
     task:{...run.task,tree_sha:tree,delivery_task_version:2,authorization:'scoped_independent_verifier'}};
   db.prepare("UPDATE integration_runs SET version=2,state='blocked',record=?,pr_number=5,updated_at=?,event=? WHERE id=?")
     .run(JSON.stringify(blocked),oldTime,JSON.stringify({operation_id:uuid()}),run.id);
   const snapshot={base_revision:base,spec_version:1,revision:head,implementation_session:session,
-    ...(staged?{purpose:'full',published_binding:{integration_id:run.id,pr_number:5,head_sha:head,base_sha:base,lane_ruleset_id:77}}:{})};
+    ...(staged?{purpose:'custody'}:{})};
   if(staged)db.prepare('INSERT INTO verifier_policies (owner_id,namespace,repository,task_id,id,configuration,expires_at) VALUES(?,?,?,?,?,?,?)')
     .run(owner,'live',repo.full_name,id,policyId,JSON.stringify({delivery_sequence:'pr_first',max_repairs:2}),now+240_000);
   db.prepare('INSERT INTO verifier_reviews (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,policy_id,state,snapshot,report,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)')
     .run(owner,'live',repo.full_name,uuid(),id,2,attempt.id,head,staged?policyId:null,'passed',JSON.stringify(snapshot),
-      JSON.stringify({outcome:'passed',session_id:uuid(),tree}),now);
-  const access={publish_enabled:staged,automatic_delivery_enabled:true,automatic_delivery_since:new Date(now-240_000).toISOString(),
+      JSON.stringify(staged?{outcome:'custody-sealed',tree}:{outcome:'passed',session_id:uuid(),tree}),now);
+  const access={publish_enabled:staged,ci_enabled:infrastructure,automatic_delivery_enabled:true,automatic_delivery_since:new Date(now-240_000).toISOString(),
     automatic_delivery_tasks:[id],automatic_delivery_verifier_grant:{task_id:id,repository:repo.full_name,spec_version:1,
       expires_at:now+240_000,lane_ruleset_id:77}};
   const tick=()=>call({op:'delivery_tick',operation_id:uuid()},owner,'live',true,
-    {worker:true,deliveryWorker:true,taskValidate:()=>true,access,now});
+    {worker:true,deliveryWorker:true,taskValidate:()=>true,access,now,rerunJob:async exact=>{
+      assert.deepEqual(exact,job);
+      reruns++;
+      return {body:{operation:{state:'accepted'}}};
+    }});
+  if(infrastructure) {
+    currentEvidence={...evidence,jobs:[{...job,required_check:false}]};
+    assert.equal((await tick()).body.step,null);
+    assert.equal(reruns,0);
+    currentEvidence=evidence;
+    const result=await tick();
+    assert.equal(result.body.step,'rerun_job');
+    assert.equal(result.body.run.repair_attempts[0].status,'submitted');
+    assert.equal(reruns,1);
+    assert.equal((await tick()).body.step,null);
+    return;
+  }
   const results=await Promise.all([tick(),tick()]);
   assert.equal(results.filter(r=>r.body.step==='queue_ci_source_repair').length,1);
   assert.equal((await tick()).body.step,null);
@@ -1409,17 +1439,16 @@ test('PR-first never transfers or creates a protected candidate branch without t
     .run(JSON.stringify({id,repository:repo.full_name,owner_acceptance:'not_reviewed'}),JSON.stringify(engine),id);
   const access={automatic_delivery_enabled:true,automatic_delivery_tasks:[id],publish_enabled:true,merge_enabled:true,transfer_enabled:true,
     automatic_delivery_since:new Date(now-300_000).toISOString(),
-    automatic_delivery_verifier_grant:{task_id:id,repository:repo.full_name,spec_version:1,lane_ruleset_id:77,expires_at:now+240_000}};
+    automatic_delivery_verifier_grant:{task_id:id,repository:repo.full_name,spec_version:1,lane_ruleset_id:77,expires_at:now+600_000}};
   db.prepare('INSERT INTO verifier_policies (owner_id,namespace,repository,task_id,id,configuration,expires_at) VALUES(?,?,?,?,?,?,?)')
-    .run(owner,'live',repo.full_name,id,policyId,JSON.stringify({delivery_sequence:'pr_first'}),now+240_000);
+    .run(owner,'live',repo.full_name,id,policyId,JSON.stringify({delivery_sequence:'pr_first'}),now+600_000);
   db.prepare(`INSERT INTO verifier_reviews (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,policy_id,state,snapshot,report,updated_at)
     VALUES (?,?,?,?,?,?,?,?,?,'passed',?,?,?)`).run(owner,'live',repo.full_name,uuid(),id,2,attempt.id,head,policyId,
       JSON.stringify({purpose:'custody',revision:head,base_revision:base,branch:attempt.branch,spec_version:1,implementation_session:session}),
       JSON.stringify({outcome:'custody-sealed',kind:'custody_sealed',base,revision:head,tree}),now);
   const tick=offset=>call({op:'delivery_tick',operation_id:uuid()},owner,'live',true,{access,worker:true,deliveryWorker:true,now:now+offset});
   const noScope=await tick(0);
-  assert.equal(noScope.status,409);
-  assert.match(noScope.body.error,/initial file allowlist/u);
+  assert.deepEqual(noScope,{status:200,body:{step:null}});
   const grant=access.automatic_delivery_verifier_grant;
   grant.initial_publication_paths=['src/fixture.mjs'];
   assert.equal((await tick(1)).body.step,'start');
@@ -1442,15 +1471,49 @@ test('PR-first never transfers or creates a protected candidate branch without t
   grant.initial_publication_paths=['src/fixture.mjs','src/extra.mjs'];
   assert.equal((await worker('integration_begin',31_005,{...input,initial_paths:['src/fixture.mjs']})).status,409);
   grant.initial_publication_paths=['src/fixture.mjs'];
-  const begun=(await worker('integration_begin',31_006,{...input,initial_paths:['src/fixture.mjs']})).body.run;
+  const failed=(await worker('integration_report',31_006,{...input,status:'failed'})).body.run;
+  assert.equal(failed.transfer.reason,'initial_inventory_not_verified');
+  const other=acceptedRow(db);
+  const otherEngine={state:'completed',attempts:[{...other.attempt,session_id:session}],
+    event:{operation_id:uuid()},accepted_at:new Date(now-100_000).toISOString()};
+  db.prepare('UPDATE proposals SET engine=?,version=2 WHERE task_id=?').run(JSON.stringify(otherEngine),other.id);
+  db.prepare(`INSERT INTO verifier_reviews (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,state,snapshot,report,updated_at)
+    VALUES (?,?,?,?,?,?,?,?,'passed',?,?,?)`).run(owner,'live',repo.full_name,uuid(),other.id,2,other.attempt.id,head,
+      JSON.stringify({base_revision:base,spec_version:1,revision:head,implementation_session:session}),
+      JSON.stringify({outcome:'passed',session_id:uuid(),tree}),now);
+  access.automatic_delivery_tasks.push(other.id);
+  const nextTask=await tick(62_007);
+  assert.equal(nextTask.body.step,'start');
+  assert.equal(nextTask.body.run.task.id,other.id,'rejected inventory does not stall another Task');
+  grant.initial_publication_paths=['src/fixture.mjs','src/extra.mjs'];
+  const requeued=await tick(92_008);
+  assert.equal(requeued.body.run.task.id,id);
+  assert.equal(requeued.body.run.transfer.status,'queued');
+  const nextTransfer=await tick(92_009);
+  assert.equal(nextTransfer.body.run.task.id,other.id);
+  assert.equal(nextTransfer.body.run.transfer.status,'queued');
+  const olderWorker=(await worker('integration_claim',92_010)).body.job;
+  assert.equal(olderWorker.task.id,other.id,'an older worker can still claim compatible work');
+  const firstLease=(await worker('integration_claim',92_011,{supports_initial_scope:true})).body.job;
+  assert.equal(firstLease.task.id,id);
+  access.automatic_delivery_tasks.pop();
+  const reclaimed=(await worker('integration_claim',272_012,{supports_initial_scope:true})).body.job;
+  assert.notEqual(reclaimed.claim_id,firstLease.claim_id);
+  assert.equal((await worker('integration_begin',272_013,{...input,claim_id:firstLease.claim_id,
+    expected_version:reclaimed.version,initial_paths:['src/fixture.mjs']})).status,409);
+  const begun=(await worker('integration_begin',272_014,{...input,claim_id:reclaimed.claim_id,
+    expected_version:reclaimed.version,initial_paths:['src/fixture.mjs']})).body.run;
   assert.equal(begun.transfer.status,'sending');
   assert.match(begun.transfer.initial_receipt.digest,/^[0-9a-f]{64}$/u);
   assert.equal(begun.transfer.initial_receipt.attempt_id,attempt.id);
   assert.equal(writes,0);
+  assert.equal((await worker('integration_claim',452_015,{supports_initial_scope:true})).body.job,null,
+    'a transfer that may have written is never re-leased');
+  assert.equal((await tick(452_016)).body.step,null);
   branchExists=true;
-  assert.equal((await worker('integration_report',31_007,{...input,expected_version:begun.version,status:'submitted'})).body.run.transfer.status,'verified');
-  const published=(await tick(62_010)).body.run;
+  const published=(await tick(452_017)).body.run;
   assert.equal(published.pr_number,17);
+  assert.equal(published.transfer.status,'verified');
   assert.deepEqual(published.initial_scope_receipt,begun.transfer.initial_receipt);
   assert.equal(writes,1);
 });

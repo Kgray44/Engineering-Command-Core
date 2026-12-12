@@ -374,9 +374,11 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
           AND p.namespace=q.namespace AND p.task_id=q.task_id AND p.version=q.task_version
           WHERE q.owner_id=v.owner_id AND q.namespace=v.namespace AND q.repository=v.repository AND q.state='queued' AND q.cancelled_at IS NULL
           AND (${reviewPurposeSQL('q')}<>'custody' OR (?=1 AND q.task_id=?))
+          AND (?=1 OR (${reviewPurposeSQL('q')}<>'completion' AND json_type(q.snapshot,'$.published_binding') IS NULL))
           AND (q.policy_id IS NULL OR EXISTS (SELECT 1 FROM verifier_policies k WHERE k.owner_id=q.owner_id
             AND k.namespace=q.namespace AND k.repository=q.repository AND k.task_id=q.task_id AND k.id=q.policy_id AND k.expires_at>?))
-          ORDER BY q.updated_at,q.id LIMIT 1)`,body.receipt,body.worker_id??null,now,now+leaseMs,now+leaseMs,now,...args,now,body.receipt,body.supports_custody===true&&body.worker_id?1:0,prGrant?.task_id??null,now).run();
+          ORDER BY q.updated_at,q.id LIMIT 1)`,body.receipt,body.worker_id??null,now,now+leaseMs,now+leaseMs,now,...args,now,body.receipt,
+        body.supports_custody===true&&body.worker_id?1:0,prGrant?.task_id??null,body.supports_staged_reviews===true&&body.worker_id?1:0,now).run();
       return claimBody(await byReceipt());
     }
     case 'report': {

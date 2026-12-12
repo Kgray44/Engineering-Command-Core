@@ -37,7 +37,7 @@ export async function deliveryPolicy({db,owner,namespace,repository,access,worke
 }
 
 
-export function nextDeliveryAction({run,settings,capabilities,review,publication}) {
+export function nextDeliveryAction({run,settings,capabilities,review,publication,now=Date.now()}) {
   if (!run||run.stopped||run.policy?.approval!=='verified_delivery_defaults'||run.state==='deployed') return null;
   const fullReview=review?.tree&&review.revision===run.head_sha&&
     (review.purpose===undefined||review.purpose==='full');
@@ -51,7 +51,8 @@ export function nextDeliveryAction({run,settings,capabilities,review,publication
   if (run.state==='merged') return fullReview&&settings.auto_ci&&run.evidence?.merged_sha&&run.merge_attempt?.checks?.length&&
     !['passed','failed','blocked'].includes(run.landed_ci?.state) ? step('verify_landed') : null;
   if (!run.pr_number) {
-    if (['queued','claimed','sending'].includes(run.transfer?.status)) return null;
+    if (run.transfer?.status==='queued' || (['claimed','sending'].includes(run.transfer?.status) &&
+        !(Date.parse(run.transfer.expires_at)<=now))) return null;
     const qualified=sequence==='pr_first'?custody:sequence==='completion_first'?
       custody&&completion&&publication.tree===review.tree:fullReview;
     return qualified&&settings.auto_pr&&capabilities.pr?step('publish',{head_sha:run.head_sha}):null;
