@@ -155,7 +155,7 @@ const [sidebarOverride,setSidebarOverride]=useState(readSidebarOverride);
 const sidebarPreference=sidebarOverride??preference.sidebar;
 const updateSidebarOverride=value=>{setSidebarOverride(value);persistSidebarOverride(value);};
 const acceptSettings=(result,{sidebarChanged=false}={})=>{
-  setSettings(current=>(current?.preferences.version??-1)>result.preferences.version?current:result);
+  setSettings(result);
   if(sidebarChanged) updateSidebarOverride(null);
 };
 const [settingsError,setSettingsError]=useState('');
