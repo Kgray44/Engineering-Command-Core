@@ -102,6 +102,8 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
      return result({status:403,error:'Private owner landed observation unavailable'},true);
    const read=()=>landedObservationReader({env,repository,fetcher});
    const response=await collectLandedObservation({db:env.DB,owner,namespace,repository,body:args,read,enabled:true});
+   if (response.status===200 && !response.body.replayed && ['passed','failed'].includes(response.body.state))
+     await scheduleEngineeringKnowledge(context,env.DB,executionScope(application,owner,namespace),'delivery_outcomes');
    return result({status:response.status,...response.body},response.status>=400);
   }
   if(name==='delivery_v1'){
@@ -125,7 +127,10 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
    const response=await integrationOperation({db:env.DB,owner,namespace,repository,body:args.request,access,worker:true,deliveryWorker:true,rerunJob,taskValidate:validate,
      github:githubIntegration(fetcher,readToken,access.merge_enabled?env.GITHUB_INTEGRATION_MERGE_TOKEN:null,
        access.publish_enabled?env.GITHUB_INTEGRATION_PUBLISH_TOKEN:null,repository)});
-   if (response.status<400) await scheduleEngineeringKnowledge(context,env.DB,executionScope(application,owner,namespace),'integration');
+   if (response.status<400) {
+     const landed=response.body.run?.state==='merged'||response.body.step==='merged';
+     await scheduleEngineeringKnowledge(context,env.DB,executionScope(application,owner,namespace),landed?'delivery_outcomes':'integration');
+   }
    return result({status:response.status,...response.body},response.status>=400);
   }
   if(name==='verifier_v1'){

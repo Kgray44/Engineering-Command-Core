@@ -11,7 +11,7 @@ const healthLabels={active:'Automatic ingestion is active',inactive:'No worker i
   backfill_pending:'Historical backfill is in progress',degraded:'Ingestion is retrying a failed source',
   unavailable:'Ingestion health is unavailable'};
 const sourceLabels={reviews:'Historical Verifier reviews',verifier:'Final Verifier reports',tasks:'Task events',
-  integration:'Delivery and CI events',notes_history:'Historical agent notes',notes:'New agent notes'};
+  integration:'Delivery and CI events',delivery_outcomes:'Protected merge and landed CI evidence',notes_history:'Historical agent notes',notes:'New agent notes'};
 const shortDate=value=>value&&Number.isFinite(Date.parse(value))?new Date(value).toLocaleDateString():null;
 const asList=value=>Array.isArray(value)?value:typeof value==='string'&&value?[value]:[];
 const titleOf=lesson=>asList(lesson.symptoms)[0]??lesson.signature??'Engineering lesson';
