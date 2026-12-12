@@ -121,7 +121,7 @@ function CompletionFacts({facts}) {
       <div><dt>GitHub CI</dt><dd>{delivery?.candidateCI.length?delivery.candidateCI.map(item=>
         <small key={item.id+'/'+item.attempt}>{item.name??'Workflow'} · {words(item.conclusion??item.status)}</small>):'No exact candidate receipt'}
         {delivery?.landedCI&&<small>Landed CI · {words(delivery.landedCI.state)}</small>}</dd></div>
-      <div><dt>Integration</dt><dd>{delivery?.merge?revision(delivery.merge.revision):'No merge receipt recorded'}</dd></div>
+      <div><dt>Integration</dt><dd>{delivery?.merge?<><span>Merged to main</span><small>{revision(delivery.merge.revision)}</small></>:'No merge receipt recorded'}</dd></div>
       <div><dt>Deployment</dt><dd>{delivery?.deployment?'Deployment recorded':'No deployment recorded'}
         {!!facts.deploymentRefs.length&&<small>{facts.deploymentRefs.length} deployment references linked in the Task</small>}</dd></div>
       <div><dt>Owner acceptance</dt><dd>{words(facts.ownerAcceptance.state)}

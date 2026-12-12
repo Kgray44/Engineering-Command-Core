@@ -7,7 +7,7 @@ import {registerVerifierIntelligence} from './verifier-intelligence-capabilities
 import {readVerificationRun} from './verifier-intelligence-source.mjs';
 import {prepareVisualAttachment,getVisualAttachment,visualCompatibility} from './verifier-visual-evidence.mjs';
 import {
-  applicationId,attachment,beforeId,digest,priorDigest,revision,runId,scope,seedVerifierIntelligence,taskId,
+  applicationId,attachment,beforeId,digest,priorDigest,revision,runId,scope,seedVerifierIntelligence,seedSamePullLanded,taskId,
 } from './verifier-intelligence-fixture.mjs';
 
 const endpoint='/api/verifier/v1/intelligence?run_id=';
@@ -44,6 +44,34 @@ test('owner route binds application, repository, namespace, Task and exact run w
     assert.equal(await readVerificationRun(DB,{...scope,...alter},runId),null);
   }
   assert.deepEqual(snapshot(),start);
+});
+
+test('completion recap follows the observed same-PR repair and retains only its terminal candidate checks',async t=>{
+  const partition=openPartition(':memory:');
+  t.after(()=>partition.sqlite.close());
+  applyMigrations(partition.sqlite);
+  const {record,saveRun,snapshot,landed}=seedSamePullLanded(partition);
+  const stage=await startStage(partition,{applicationId});
+  t.after(()=>stage.close());
+  const start=snapshot();
+  const recap=(await stage.run(endpoint+runId)).body.completion;
+  assert.equal(recap.delivery.pr_number,71);
+  assert.equal(recap.delivery.revision,revision);
+  assert.equal(recap.delivery.merge.revision,landed);
+  assert.deepEqual(recap.delivery.landedCI,{state:'passed',revision:landed});
+  assert.deepEqual(recap.delivery.candidateCI,[{id:92,attempt:1,name:'Repaired candidate check',status:'completed',conclusion:'success'}]);
+  assert.equal(recap.ownerAcceptance.state,'not_reviewed');
+  assert.equal((await stage.run(endpoint+beforeId)).body.completion.delivery,null);
+  assert.deepEqual(snapshot(),start);
+
+  for (const invalid of [
+    {...record,same_pull_advance:{...record.same_pull_advance,status:'reserved'}},
+    {...record,reviewed_source:{...record.reviewed_source,tree_sha:'e'.repeat(40)}},
+    {...record,landed_ci:{...record.landed_ci,head:'f'.repeat(40)}},
+  ]) {
+    saveRun(invalid);
+    assert.equal((await stage.run(endpoint+runId)).body.completion.delivery,null);
+  }
 });
 
 test('validated private PNG attachments are exact, immutable and independently removable',async t=>{

@@ -142,7 +142,14 @@ export function completionFacts(review, {task,engine,deliveries = [],landedCI} =
   const deploymentRefs = list(engine?.links).filter(item=>item.kind==='deployment' && typeof item.uri==='string' &&
     (item.revision===review.revision || (merged && item.revision===run.evidence.merged_sha)))
     .slice(0,10).map(({uri,revision})=>({uri,revision}));
-  const workflowEvidence = run?.evidence?.observed_head===review.revision ? list(run.evidence.workflows) : [];
+  const workflowEvidence = new Map();
+  const workflows = run?.evidence?.observed_head===review.revision ? list(run.evidence.workflows) : [];
+  for (const item of [...list(run?.workflow_history),...workflows]) {
+    if (item.head_sha!==review.revision || item.same_repository===false) continue;
+    const key = item.run_id+':'+item.attempt;
+    if (workflowEvidence.get(key)?.status==='completed' && item.status!=='completed') continue;
+    workflowEvidence.set(key,item);
+  }
   const repairs = list(engine?.verifier_repairs).slice(-20).map(item=>({
     review_id:item.review_id, revision:item.revision, recorded_at:item.recorded_at ?? null,
   }));
@@ -156,7 +163,7 @@ export function completionFacts(review, {task,engine,deliveries = [],landedCI} =
     delivery:run ? {
       id:run.id, state:run.state, pr_number:run.pr_number ?? null, revision:run.head_sha,
       publication:run.publication?.status ?? null,
-      candidateCI:workflowEvidence.filter(item=>item.head_sha===review.revision).slice(0,ceiling).map(item=>({
+      candidateCI:[...workflowEvidence.values()].slice(-ceiling).map(item=>({
         id:item.run_id, attempt:item.attempt ?? null, name:plain(item.name), status:plain(item.status), conclusion:plain(item.conclusion),
       })),
       landedCI:landedCI?.integration_id===run.id ? {state:landedCI.state, revision:landedCI.head} : null,

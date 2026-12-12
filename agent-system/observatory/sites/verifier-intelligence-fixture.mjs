@@ -89,3 +89,38 @@ export function seedVerifierIntelligence(part) {
     (SELECT engine FROM proposals WHERE task_id=?) AS engine,
     (SELECT record FROM integration_runs WHERE task_id=?) AS delivery`).get(taskId,taskId);
 }
+
+export function seedSamePullLanded(part) {
+  const snapshot = seedVerifierIntelligence(part);
+  const integration = part.sqlite.prepare('SELECT id,record FROM integration_runs WHERE task_id=?').get(taskId);
+  const run = JSON.parse(integration.record);
+  const landed = 'c'.repeat(40);
+  const lane = 77;
+  const branch = 'aads/repair-pr/'+run.id;
+  const repair = attemptId.slice(8);
+  const review = part.sqlite.prepare('SELECT report FROM verifier_reviews WHERE id=?').get(runId);
+  const report = JSON.parse(review.report);
+  report.outcome='passed';
+  report.criteria=report.criteria.map(item=>({...item,status:'passed',finding:'Synthetic repair independently checked.'}));
+  part.sqlite.prepare("UPDATE verifier_reviews SET state='passed',report=? WHERE id=?").run(JSON.stringify(report),runId);
+
+  const currentCheck={run_id:92,head_sha:revision,attempt:1,name:'Repaired candidate check',status:'completed',conclusion:'success'};
+  const record = {...run,target:'main',state:'merged',published_branch:branch,
+    task:{id:taskId,attempt_id:previousAttempt,head_sha:priorRevision,tree_sha:'d'.repeat(40)},
+    reviewed_source:{id:taskId,attempt_id:attemptId,head_sha:revision,parent_sha:priorRevision,tree_sha:tree,review_id:runId,repair_id:repair},
+    same_pull_lane:{ruleset_id:lane},
+    same_pull_advance:{status:'observed',task_id:taskId,attempt_id:attemptId,review_id:runId,repair_id:repair,prior:priorRevision,
+      base,candidate:revision,tree,pr_number:71,lane_ruleset_id:lane,branch},
+    merge_attempt:{head_sha:revision,base_sha:base,checks:[{context:'verification',app:15368}]},
+    workflow_history:[{...currentCheck,run_id:90,head_sha:priorRevision,name:'Earlier candidate check',conclusion:'failure'},
+      currentCheck,{...currentCheck,run_id:94,same_repository:false,name:'Other repository check'}],
+    evidence:{state:'merged',merged_sha:landed,observed_head:revision,
+      workflows:[{...currentCheck,status:'queued',conclusion:null}]},
+    landed_ci:{state:'passed',head:landed,tree,runs:[93]},
+  };
+  const saveRun = (value, first=false) => part.sqlite.prepare(`UPDATE integration_runs SET record=?,task_attempt_id=?,state='merged',
+    version=version+1,event=? WHERE id=?`).run(JSON.stringify(value),previousAttempt,JSON.stringify({operation_id:crypto.randomUUID(),
+    kind:first?'landed_ci_observed':'fixture_edit',at:capturedAt,head_sha:revision,pr_number:71}),run.id);
+  saveRun(record,true);
+  return {record,saveRun,snapshot,landed};
+}
