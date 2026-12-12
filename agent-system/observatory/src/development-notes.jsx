@@ -3,6 +3,7 @@ import {developmentNoteTitle,notesCategory} from '../development-notes.mjs';
 
 const endpoint='/api/engineering-memory/v1';
 const verifierLink=/^#verifier\/run\/[a-z0-9_-]{1,100}$/i;
+const deliveryLink=/^https:\/\/github\.com\/[a-z\d][a-z\d-]{0,38}\/[a-z\d_.-]{1,100}\/(?:pull|actions\/runs)\/[1-9]\d*$/i;
 const lessonId=/^lesson_[0-9a-f]{32}$/;
 const confidence={independent:'Independent evidence',recorded:'Recorded event',reported:'Agent observation'};
 const date=value=>new Date(value).toLocaleString();
@@ -55,11 +56,15 @@ export function DevelopmentNotes({taskId,headers,events,hosted}) {
     {matching.length>0?<ul className="ecc-memory-lessons">{matching.map(note=><li key={note.id}>
       <details>
         <summary><strong>{note.title}</strong> · {notesCategory(note.category)}</summary>
-        {note.detail&&<p style={{whiteSpace:'pre-wrap'}}>{note.detail}</p>}
+        {note.detail&&<p style={{whiteSpace:'pre-wrap',overflowWrap:'anywhere'}}>{note.detail}</p>}
         <p>{confidence[note.confidence]} · <time dateTime={note.observed_at}>{date(note.observed_at)}</time></p>
         {note.attempt_id&&<p>Attempt <code>{note.attempt_id}</code></p>}
         {note.revision&&<p>Revision <code>{note.revision.slice(0,12)}</code></p>}
         {verifierLink.test(note.href??'')&&<p><a href={note.href}>Open original Verifier evidence</a></p>}
+        {note.source==='integration'&&deliveryLink.test(note.href??'')&&<p>
+          <a href={note.href} target="_blank" rel="noreferrer">{note.href.includes('/actions/runs/')?
+            'Open original GitHub Actions run':'Open original pull request'}</a>
+        </p>}
         {lessonId.test(note.lesson_id??'')&&<p><a href={'#memory/'+note.lesson_id}>Open Engineering Memory record</a></p>}
       </details>
     </li>)}</ul>:notes.size?<p>No notes match these filters.</p>:(!hosted||result&&!result.unavailable&&!result.capture)&&

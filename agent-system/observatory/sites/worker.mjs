@@ -161,7 +161,8 @@ export function createWorker({ assets, validate, sourceRevision, validateEvent, 
       const rerunJob = integrationCIRerunner({env,owner,verification,fetcher,repository});
       const result = await integrationOperation({ db: env.DB, owner, namespace, github, access, body, rerunJob, repository });
       if (application && !readOnly && result.status<400)
-        await scheduleEngineeringKnowledge(context,env.DB,executionScope(application,owner,namespace),'integration');
+        await scheduleEngineeringKnowledge(context,env.DB,executionScope(application,owner,namespace),
+          result.body.run?.state==='merged'?'delivery_outcomes':'integration');
       return json(result.body, result.status);
     }
 
