@@ -128,7 +128,9 @@ const sourceItems=(kind,data,subject)=> {
     ...data.delivery.map(run=>item('delivery',run.task_id,run.id+':'+run.version,run)),
     ...data.ci.map(run=>item('ci-run',run.id,run.revision+':'+run.attempt,run))];
   if (kind==='verification-patterns') return data.flatMap(group=>group.reviews.map(review=>item('verifier',review.id,review.revision+':'+group.criterion,
-    {...review,criterion:group.criterion,outcomes:group.outcomes,distinctTasks:group.distinctTasks,coverage:group.coverage})));
+    {...review,title:'Candidate '+review.revision.slice(0,12)+' · '+group.criterion,
+      criterion:group.criterion,finding:group.finding,outcomes:group.outcomes,distinctTasks:group.distinctTasks,
+      firstObservedAt:group.firstObservedAt,lastObservedAt:group.lastObservedAt,coverage:group.coverage})));
   if (kind==='delivery') return data.map(entry=>item('delivery',entry.task_id,entry.id+':'+entry.version,entry));
   if (kind==='task-search') return data.map(task=>item('task',task.id,task.version,task));
   if (kind==='planning-docs') return data.map(({path,revision,title,heading,excerpt,commit,start,end,page,phase,authority,pullRequest})=>({

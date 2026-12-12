@@ -558,3 +558,82 @@ test('Command Center navigation and owner Memory controls work through a real de
   assert.equal(await updated.getByRole('link',{name:'Current workspace activity',exact:true}).getAttribute('href'),'#overview');
   await capture('ask-answer-after-record-update');
 });
+
+test('Verifier recurrence shortcut shows matching evidence on desktop and mobile',async t=>{
+  const part=openPartition(':memory:');
+  t.after(()=>part.sqlite.close());
+  applyMigrations(part.sqlite);
+  const owner='synthetic-staging-owner',repository='synthetic/observatory';
+  part.sqlite.prepare('INSERT INTO application_partition VALUES (1,?,?,?)').run('aetherwake',repository,'engineering');
+  const dist=new URL('../dist/',import.meta.url);
+  const assets={'/':{type:'text/html',content:await readFile(new URL('index.html',dist),'utf8')}};
+  for(const file of await readdir(new URL('assets/',dist))){
+    assets['/assets/'+file]={type:file.endsWith('.css')?'text/css':'text/javascript',content:await readFile(new URL('assets/'+file,dist),'utf8')};
+  }
+  const finding='The checkout receipt omitted the protected base.';
+  const criterion='Verify the checkout receipt';
+  const at=Date.parse('2026-12-12T10:00:00Z');
+  const reviewIds=[crypto.randomUUID(),crypto.randomUUID(),crypto.randomUUID()];
+  const taskIds=[crypto.randomUUID(),crypto.randomUUID(),crypto.randomUUID()].map(id=>'task_'+id);
+  const insertTask=part.sqlite.prepare('INSERT INTO proposals(owner_id,namespace,task_id,created_at,record) VALUES (?,?,?,?,?)');
+  const insertReview=part.sqlite.prepare(`INSERT INTO verifier_reviews
+    (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,state,snapshot,report,updated_at,requested_at,completed_at)
+    VALUES (?,?,?,?,?,1,?,?,'repair-required',?,?,?,?,?)`);
+  for (const [index,id] of reviewIds.entries()) {
+    const taskId=taskIds[index];
+    const reportFinding=index===2?'The CI output omitted queue latency.':finding;
+    const required=index===2?'Show queue latency':criterion;
+    const criteria=[{id:'criterion-1',description:required}];
+    const date=at+index*60_000;
+    insertTask.run(owner,'live',taskId,new Date(date).toISOString(),JSON.stringify({id:taskId,repository,title:required}));
+    insertReview.run(owner,'live',repository,id,taskId,crypto.randomUUID(),String(index+1).repeat(40),
+      JSON.stringify({title:required,purpose:'full',criteria}),JSON.stringify({criteria:[
+        {id:'criterion-1',status:'failed',finding:reportFinding},
+      ]}),date,date,date);
+  }
+  const provider=createMockProvider(({input,schemaName})=>{
+    if (schemaName==='INT_08_plan') return {output:{data:{depth:'brief',cards:false,clarification:'none',clarificationOptions:[],
+      reads:[{view:'verification-patterns',scope:'context',project:'',target:'',phase:0,query:''}]},refs:[]}};
+    const evidence=input.evidence.filter(source=>source.type==='verifier');
+    assert.deepEqual(evidence.map(source=>source.record.id).sort(),reviewIds.slice(0,2).sort());
+    assert.ok(evidence.every(({record})=>record.finding===finding&&record.distinctTasks===2&&
+      record.firstObservedAt===new Date(at).toISOString()&&record.lastObservedAt===new Date(at+60_000).toISOString()));
+    return {output:{data:{title:'Matching Verifier findings',answer:finding+' Recorded on two separate Tasks.',
+      keyPoints:[],sections:[],metricIds:[],nextStep:'',limitation:'The reports do not establish a shared cause.'},
+      refs:evidence.map(source=>source.id)}};
+  });
+  const stage=await startStage(part,{assets,intelligenceProvider:provider});
+  t.after(()=>stage.close());
+  const settings=await stage.run('/api/intelligence',{op:'update_settings',revision:0,settings:{...DEFAULT_SETTINGS,
+    enabled:true,consent:true,enabledGroups:{command:true},enabledCapabilities:{'INT-08':true}}});
+  assert.equal(settings.status,200,JSON.stringify(settings.body));
+  const browser=await chromium.launch({headless:true,executablePath:process.env.OBSERVATORY_BROWSER_EXECUTABLE});
+  t.after(()=>browser.close());
+  const artifactPath=process.env.ECC_COMMAND_CAPTURE;
+  if(artifactPath)await mkdir(artifactPath,{recursive:true});
+  for (const viewport of [{width:1330,height:950},{width:390,height:844}]) {
+    const page=await browser.newPage({viewport,reducedMotion:'reduce',extraHTTPHeaders:{authorization:'Bearer '+stage.proof}});
+    try {
+      await page.goto(stage.origin+'/#verifier');
+      await page.getByRole('button',{name:'Recurring verification failures',exact:true}).click();
+      const dialog=page.getByRole('dialog',{name:'Ask ECC'});
+      const input=dialog.getByLabel('Engineering question');
+      assert.equal(await input.inputValue(),'Which verification failures keep recurring?');
+      await dialog.getByRole('button',{name:'Ask',exact:true}).click();
+      await dialog.getByRole('heading',{name:'Matching Verifier findings',exact:true}).waitFor({timeout:8000});
+      await dialog.getByText(finding+' Recorded on two separate Tasks.',{exact:true}).waitFor();
+      await dialog.getByText('Sources (2)',{exact:true}).click();
+      for (const [index,id] of reviewIds.slice(0,2).entries()) {
+        const candidate=String(index+1).repeat(12);
+        const link=dialog.getByRole('link',{name:'Candidate '+candidate+' · '+criterion,exact:true});
+        assert.equal(await link.getAttribute('href'),'#verifier/run/'+id);
+        await link.focus();
+        assert.equal(await link.evaluate(element=>element===document.activeElement),true);
+      }
+      assert.equal(await dialog.locator('[href="#verifier/run/'+reviewIds[2]+'"]').count(),0);
+      if(artifactPath)await page.screenshot({path:join(artifactPath,'recurring-verifier-'+viewport.width+'.png'),animations:'disabled'});
+    } finally {
+      await page.close();
+    }
+  }
+});
