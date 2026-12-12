@@ -204,7 +204,11 @@ export async function prepareCommand({kind,reads,subject,fitsTextInput,retrieval
   }
   const failureScope=chat&&failureFollowupScope(scopedSubject);
   const recoverFailure=failureScope&&(retrievalPlan?.clarification==='failure'||!retrievalPlan&&needsFailureContext(scopedSubject));
-  const operations=recoverFailure?[failureScope]
+  const openDetail=retrievalPlan&&retrievalPlan.clarification!=='none'&&!clarificationOptions(retrievalPlan,conversation).length
+    ?subject.verifierRunId?{kind:'verifier-run',id:subject.verifierRunId}
+      :subject.taskId?{kind:'task',id:subject.taskId,projectId:subject.projectId}:null
+    :null;
+  const operations=openDetail?[openDetail]:recoverFailure?[failureScope]
     :retrievalPlan?await plannedChatReads(retrievalPlan,{...subject,...conversation},reads)
       :chat?selectChatReads({...scopedSubject,...conversation}):[{kind,...subject}];
   if(chat&&planningUnavailable&&operations.some(({kind,detail})=>kind==='verifier-overview'||kind==='overview'&&!detail)) {
@@ -275,6 +279,7 @@ export async function prepareCommand({kind,reads,subject,fitsTextInput,retrieval
       ?summarizeRecentPulls(conversation.question,evidence,recentPulls.selection.pullMode):null;
     visual=chat&&askVisual(primary?.kind,primary?.data,evidence,sources.filter(source=>primaryAliases.has(source.id)));
     return { ...(chat?{...conversation,responseDepth,metrics:chatMetrics(evidence)}:{}), evidence, missing,
+      ...(openDetail&&{currentPageEvidence:'These records are from the open detail page. Use them for a reference to this record. If the question refers to another record, ask the user to identify it.'}),
       ...(visual?{visualEvidence:visual.kind}:{}),
       ...(retrievalPlan?{allowCards:retrievalPlan.cards}:{}),
       ...(blockers?{blockerScope:blockers.project?'selected project and its subprojects':'workspace, no project selected'}:{}),
