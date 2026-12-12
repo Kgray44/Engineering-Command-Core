@@ -746,3 +746,32 @@ test('eligible Verifier scan prepares one exact publication predicate for both d
   assert.equal([...scans[0].matchAll(/SELECT 1 FROM integration_runs i/g)].length,1,
     'the deeply nested publication predicate must not be compiled twice');
 });
+
+test('scoped worker can isolate an opaque eligible-list rejection without reporting provider data or reserving a review', async t=>{
+  const {run,db,sqlite,engine}=fixture(t);
+  sqlite.prepare('UPDATE proposals SET engine=?,version=2 WHERE task_id=?').run(
+    JSON.stringify({...engine,state:'proposed',attempts:[],event:{operation_id:crypto.randomUUID()}}),task_id);
+  assert.equal((await run({op:'policy',task_id,mode:'independent',expires_at:20_000},'owner',1000,
+    {reviewDeliveryAccess:stagedAccess})).status,200);
+  let steps=0,reservations=0;
+  const failing={prepare(sql){
+    if(sql.includes("SET state='active',receipt=?")) reservations++;
+    if(sql.includes('/* ecc_eligible_probe') || sql.includes('SELECT p.task_id,p.engine FROM verifier_policies')){
+      if(sql.includes('/* ecc_eligible_probe')) steps++;
+      if(sql.includes('ecc_eligible_probe:publication_plan') || sql.includes('SELECT p.task_id,p.engine FROM verifier_policies'))
+        throw Error('provider refused restricted SQL containing sensitive fixture data');
+    }
+    return db.prepare(sql);
+  }};
+  const request={op:'claim',receipt:crypto.randomUUID(),worker_id:crypto.randomUUID(),supports_custody:true};
+  const options={db:failing,reviewDeliveryAccess:stagedAccess,taskValidate:()=>true};
+  assert.deepEqual(await run(request,'worker',1000,options),{status:409,body:{
+    error:'Verifier claim deferred by storage diagnostics',phase:'eligible_list',storage_class:'unclassified',retryable:false}});
+  assert.equal(steps,0,'regular worker claims must not run the probes');
+  const diagnostics=await run({...request,diagnose_eligible_storage:true},'worker',1000,options);
+  assert.equal(diagnostics.status,409);
+  assert.equal(diagnostics.body.probe_phase,'publication_plan');
+  assert.doesNotMatch(JSON.stringify(diagnostics),/sensitive|SELECT|restricted SQL/);
+  assert.equal(steps,4);
+  assert.equal(reservations,0);
+});

@@ -62,6 +62,28 @@ function claimStorageFailure(error,phase) {
   return {status:retryable?503:409,body:{error:'Verifier claim deferred by storage diagnostics',phase,storage_class,retryable}};
 }
 
+// An explicitly requested diagnostic uses only bounded reads and reports a phase,
+// never returned rows, SQL, interpolated values, or upstream exception text.
+async function diagnoseEligibleStorage(q, args, now, eligibleSql, grantTaskId) {
+  const scope = 'k.owner_id=? AND k.namespace=? AND k.repository=? AND k.expires_at>?';
+  const join = 'FROM verifier_policies k JOIN proposals p ON p.owner_id=k.owner_id AND p.namespace=k.namespace AND p.task_id=k.task_id';
+  const probes = [
+    ['parameter_shape','SELECT typeof(?),typeof(?),typeof(?),typeof(?) FROM (SELECT 1)', [...args,now]],
+    ['candidate_scan',`SELECT 1 ${join} WHERE ${scope} AND CASE WHEN json_valid(p.engine)
+      THEN json_extract(p.engine,'$.state')='verifying' ELSE 0 END LIMIT 1`, [...args,now]],
+    ['json_helpers',`SELECT json_extract('[1]','$[#-1]') FROM json_each('[1]') LIMIT 1`, []],
+    ['publication_plan',`SELECT ${publishedCurrentCandidate} AS published ${join} WHERE ${scope} AND 0`, [...args,now]],
+    ['combined_plan',`SELECT 1 FROM (${eligibleSql}) LIMIT 0`, [...args,now,grantTaskId]],
+  ];
+  for (const [phase,sql,values] of probes) {
+    try {
+      const result=await q(`/* ecc_eligible_probe:${phase} */ ${sql}`,...values).all();
+      if (!Array.isArray(result?.results)) return phase;
+    } catch { return phase; }
+  }
+  return 'combined_execution';
+}
+
 function validatedEvidence(items, required) {
   if (!Array.isArray(items) || items.length>6 || (required && !items.length)) return null;
   const evidence=[];
@@ -319,7 +341,7 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
           {id:row.id,task_id:row.task_id,attempt_id:row.attempt_id,repository,lease_until:nowISO(row.lease_until),...JSON.parse(row.snapshot)}:null});
       }
       const byReceipt=()=>q(`${select} WHERE ${whereScope} AND receipt=?`,...args,body.receipt).first();
-      let phase='receipt_lookup';
+      let phase='receipt_lookup',eligibleSql;
       try {
       const row=await byReceipt();
       if (row) return claimBody(row);
@@ -389,7 +411,7 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
         }
       }
       phase='eligible_list';
-      const {results:eligible}=await q(`SELECT p.task_id,p.engine FROM verifier_policies k
+      eligibleSql=`SELECT p.task_id,p.engine FROM verifier_policies k
         JOIN proposals p ON p.owner_id=k.owner_id AND p.namespace=k.namespace AND p.task_id=k.task_id
         WHERE k.owner_id=? AND k.namespace=? AND k.repository=? AND k.expires_at>?
           AND json_extract(p.engine,'$.state')='verifying'
@@ -403,7 +425,8 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
                 WHEN 'completion_first' THEN 'completion' ELSE 'custody' END
               ELSE 'full' END)
         AND (COALESCE(json_extract(k.configuration,'$.delivery_sequence'),'legacy')<>'pr_first' OR k.task_id=?)
-        ORDER BY p.created_at,p.task_id LIMIT 8`,...args,now,prGrant?.task_id??null).all();
+        ORDER BY p.created_at,p.task_id LIMIT 8`;
+      const {results:eligible}=await q(eligibleSql,...args,now,prGrant?.task_id??null).all();
       phase='eligible_enroll';
       for(const item of eligible) {
         const attempt=JSON.parse(item.engine).attempts.at(-1);
@@ -433,7 +456,14 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
         body.supports_delivery_generations===true&&body.worker_id?1:0,prGrant?.task_id??null,now).run();
       phase='claim_readback';
       return claimBody(await byReceipt());
-      } catch(error) { return claimStorageFailure(error,phase); }
+      } catch(error) {
+        const failure=claimStorageFailure(error,phase);
+        if (phase==='eligible_list'&&failure.body.storage_class==='unclassified'&&
+            body.diagnose_eligible_storage===true&&body.worker_id&&prGrant) {
+          failure.body.probe_phase=await diagnoseEligibleStorage(q,args,now,eligibleSql,prGrant.task_id);
+        }
+        return failure;
+      }
     }
     case 'report': {
       if (access!=='worker') return fail(403,'Independent verifier worker access required');
