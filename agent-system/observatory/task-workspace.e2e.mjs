@@ -945,3 +945,39 @@ test('Task checklist reads persisted Verifier goals and outcomes without opening
   assert.equal(await checklist.getByText('Failed',{exact:true}).count(),1);
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
 });
+
+test('live Task profile edits the four saved repository delivery switches', {timeout:30_000}, async t=>{
+  const {origin}=await start(t,{canonical:true,verifier:true});
+  const register=await fetch(origin+'/api/task-engine/v1',{method:'POST',headers:{origin,'content-type':'application/json'},
+    body:JSON.stringify({op:'register',operation_id:crypto.randomUUID(),fields:{title:'Live profile with delivery preferences',
+      objective:'Read saved preferences in the Task profile.',primary:'integration',profile_id:'integration',criteria:['Show saved preferences']}})});
+  assert.equal(register.status,201);
+  const {task}=await register.json();
+  const endpoint=origin+'/api/integrations/v1';
+  const initial={auto_ci:false,auto_pr:true,auto_merge:false,pre_pr_completion_check:true};
+  const response=await fetch(endpoint,{method:'POST',headers:{origin,'content-type':'application/json'},
+    body:JSON.stringify({op:'save_delivery_policy',expected_version:0,settings:initial})});
+  assert.equal(response.status,200);
+  const browser=await chromium.launch({headless:true,...(process.env.OBSERVATORY_BROWSER_EXECUTABLE?
+    {executablePath:process.env.OBSERVATORY_BROWSER_EXECUTABLE}:{})});
+  t.after(()=>browser.close());
+  const page=await browser.newPage({viewport:{width:390,height:844},reducedMotion:'reduce'});
+  await page.goto(origin+'/#tasks/'+task.id);
+  const section=page.locator('#task-delivery');
+  await section.getByText('Showing saved repository settings.',{exact:true}).waitFor({timeout:8_000});
+  assert.equal(await section.getByRole('switch').count(),4);
+  const ci=section.getByRole('switch',{name:'Run CI automatically'});
+  const pr=section.getByRole('switch',{name:'Open pull requests automatically'});
+  const merge=section.getByRole('switch',{name:'Merge to main automatically'});
+  const completion=section.getByRole('switch',{name:'Check completion before opening a PR'});
+  assert.deepEqual(await Promise.all([ci.isChecked(),pr.isChecked(),merge.isChecked(),completion.isChecked()]),[false,true,false,true]);
+  await ci.check();
+  await section.getByRole('button',{name:'Save delivery settings'}).click();
+  await section.getByText('Delivery settings saved.',{exact:true}).waitFor();
+  const policy=await (await fetch(endpoint+'?delivery_policy=1')).json();
+  assert.equal(policy.version,2);
+  assert.deepEqual(policy.settings,{...initial,auto_ci:true});
+  await page.reload();
+  await section.getByText('Showing saved repository settings.',{exact:true}).waitFor();
+  assert.deepEqual(await Promise.all([ci.isChecked(),pr.isChecked(),merge.isChecked(),completion.isChecked()]),[true,true,false,true]);
+});
