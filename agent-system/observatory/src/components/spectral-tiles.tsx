@@ -775,6 +775,7 @@ const SpectralTiles = forwardRef<SpectralTilesHandle, SpectralTilesProps>(functi
       return [(1 + projected.x) * cssW / 2, (1 - projected.y) * cssH / 2];
     };
 
+    const alignedLinks = new Set<HTMLElement>();
     const alignLink = (link: HTMLElement) => {
       const points = localCorners.map(([x, z]) => projectIntoScene(x, z));
       const left = Math.min(...points.map(point => point[0]));
@@ -782,6 +783,12 @@ const SpectralTiles = forwardRef<SpectralTilesHandle, SpectralTilesProps>(functi
       const width = Math.max(...points.map(point => point[0])) - left;
       const height = Math.max(...points.map(point => point[1])) - top;
       const [centerX, centerY] = projectIntoScene(0, 0);
+      if (![left, top, width, height, centerX, centerY].every(Number.isFinite) ||
+          width < 12 || height < 12 || left >= cssW || top >= cssH || left + width <= 0 || top + height <= 0) {
+        alignedLinks.delete(link);
+        return;
+      }
+      alignedLinks.add(link);
       const css = link.style;
       css.setProperty("--tile-left", left.toFixed(2) + "px");
       css.setProperty("--tile-top", top.toFixed(2) + "px");
@@ -889,7 +896,8 @@ const SpectralTiles = forwardRef<SpectralTilesHandle, SpectralTilesProps>(functi
     const render = () => {
       if (renderer.getContext().isContextLost()) return;
       renderer.render(scene, camera);
-      if (layout) root.dataset.spectralReady = "";
+      if (layout && links.length && alignedLinks.size === links.length) root.dataset.spectralReady = "";
+      else delete root.dataset.spectralReady;
     };
 
     const tick = (stamp: number) => {

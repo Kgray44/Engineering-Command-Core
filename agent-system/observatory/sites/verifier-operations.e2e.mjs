@@ -296,6 +296,7 @@ test('timestamp boundary repair preserves and reuses source-linked engineering k
     extraHTTPHeaders:{authorization:'Bearer '+stage.proof}});
   page.setDefaultTimeout(10_000);
   await page.goto(stage.origin+'/#tasks/'+task_id);
+  await page.getByRole('navigation',{name:'Task sections'}).getByRole('link',{name:'Activity',exact:true}).click();
   const notes=page.locator('#task-development-notes');
   const finding=notes.locator('summary').filter({hasText:'Independent Verifier found a failed requirement'});
   await finding.click().catch(async error=>{

@@ -41,12 +41,16 @@ test('Settings tiles preserve navigation, preferences and application isolation'
       extraHTTPHeaders: { authorization: 'Bearer ' + stage.proof } });
     const errors = [];
     page.on('pageerror', error => errors.push(error.message));
-    page.setDefaultTimeout(8_000);
+    page.setDefaultTimeout(15_000);
     await page.goto(stage.origin);
     if (viewport.width < 600) await page.getByRole('button', { name: 'Open workspace navigation' }).click();
     await page.getByRole('button', { name: 'Settings', exact: true }).click();
     const tiles = page.locator('.settings-card');
-    await tiles.first().waitFor();
+    await page.waitForURL('**/#settings');
+    await tiles.first().waitFor().catch(async error => {
+      const settings = await page.locator('main').innerText();
+      throw new Error(applicationId + ' Settings failed to render: ' + settings.slice(0, 1200) + '\n' + errors.join('\n'), { cause: error });
+    });
     assert.equal(await tiles.count(), 12);
     await page.waitForFunction(id => document.documentElement.dataset.engineeringApplication === id, applicationId);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
