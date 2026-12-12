@@ -266,8 +266,10 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.getByLabel('Engineering question').press('Escape');
   assert.deepEqual(await closeEvidence(),{origin:true,reused:true,inert:true});
   await page.clock.resume();
-  await dialog.waitFor({state:'hidden'});
+  // Normal-time closing is verified above; settle the interrupted fake-clock
+  // flight using the reduced-motion path before checking that mode below.
   await page.emulateMedia({reducedMotion:'reduce'});
+  await dialog.waitFor({state:'hidden'});
   await askTrigger.press('Alt+k');
   await dialog.waitFor();
   assert.equal(await dialog.locator('.ecc-chat-portal-flight').count(),0);
