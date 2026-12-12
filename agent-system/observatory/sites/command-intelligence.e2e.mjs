@@ -390,7 +390,7 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.getByRole('heading',{name:'Original symptoms'}).waitFor();
   await page.getByRole('heading',{name:'Synthetic runner lost its lease',exact:true}).scrollIntoViewIfNeeded();
   await capture('memory-lesson-mobile');
-  await page.getByRole('link',{name:'Open Verifier receipt'}).waitFor();
+  await page.getByRole('link',{name:'Open failed Verifier receipt'}).waitFor();
   await page.getByText('Review applicability and retention',{exact:true}).click();
   await page.getByLabel('Runtime',{exact:true}).fill('Node 22');
   await page.getByRole('button',{name:'Save lesson review',exact:true}).click();

@@ -6,6 +6,14 @@ From a Task, choose **Execution intelligence** in the jump navigation and select
 
 An authorized Verifier continuation may receive supplemental guidance. ECC checks the immutable Verifier receipt, prior attempt, exact candidate revision, new claim, and specification. Every criterion stays represented. The original report supplies the authoritative findings. Cached advice must pass evidence validation. The ordinary worker claim and independent verification contracts continue to apply.
 
+## Automatic knowledge capture
+
+Apply D1 migration `0031_engineering_knowledge` in each application before enabling the corresponding Worker release. Successful Task, Verifier, delivery, and telemetry operations schedule bounded consumers of the persisted records. Idle worker claims advance historical pages. Per-source cursors and retry deadlines survive interruption, and stable evidence identities make reprocessing safe. **Engineering Memory** displays capture health and last successful processing. The Task’s **Development Notes** shows recorded observations, original evidence links, and supplied context. It also reads older short notes directly from telemetry.
+
+Implementation agents can send a standalone `Development note {"category":"finding","title":"Concise finding","detail":"Optional details"}` message. ECC accepts the earlier `Development note [finding]: …` syntax. The trace validator enforces category, length and privacy controls. Computed notes use canonical Verifier, Task and integration events. Matching, ingestion, and retries require no inference.
+
+On an implementation or Verifier claim, ECC can attach up to three same-project, currently applicable regression observations with their original review IDs. Context for a continuation prioritizes its exact failure evidence. The receipt records what the server included in its response and its UTF-8 size. Actual agent use requires separate evidence. Existing intelligence settings and budgets govern optional model analysis.
+
 ## Data and scope
 
 - A CI analysis samples up to six selected steps with the existing GitHub readers. The existing transport reads at most 64 KiB per step and validates the signed download location. ECC minimizes and sanitizes the resulting excerpts, binds them to job and step evidence, and rechecks the run attempt. Suffix-relative coordinates appear next to a job link.
@@ -19,8 +27,9 @@ The route is `/api/engineering-memory/v1`. Requests use the authenticated applic
 
 | Method | Operation | Arguments and result |
 | --- | --- | --- |
-| GET | List or search | Optional `q`, `status`, and `limit`. Returns `{lessons, coverage}`. |
+| GET | List or search | Optional `q`, `status`, and `limit`. Returns `{lessons, coverage, health}`. |
 | GET | Detail | `id`. Returns `{lesson}`. |
+| GET | Task capture | `task_id`. Returns bounded `notes`, capture state, and context receipts. |
 | POST | `propose_lesson` | `failure_review_id` and optional `success_review_id`. Derives an interpretation from exact independent review receipts. |
 | POST | `review_lesson` | `id`, `expected_version`, and optional `success_review_id`, `applicability`, `contraindications`, `expires_at`, or `replacement_id`. The replacement supersedes the original. |
 | POST | `correct_lesson` | `id`, `expected_version`, `operation_id`, `resolution`, and optional `cause`. Creates a distinct proposed interpretation linked to the original. |
@@ -30,7 +39,7 @@ The route is `/api/engineering-memory/v1`. Requests use the authenticated applic
 
 For mutation operations, POST a JSON object with an `op` field alongside the arguments. The equivalent POST operations for list and detail are `list_lessons` and `get_lesson`.
 
-Lessons include an identity, version, status, repository and project scope, component, signature, symptoms, cause, resolution, confidence, evidence, contradictions, applicability, contraindications, creation and validation times, expiry, and supersession lineage. Review evidence includes the canonical review, Task, attempt, revision, and link. Following a failed review, a distinct independently passing attempt and changed revision and tree can corroborate the observed resolution when its review covers the original failed criteria. Cause can remain uncertain. Later contradictory observations remain visible and suspend automatic recommendations until qualifying evidence addresses them.
+Lessons include an identity, version, status, repository and project scope, component, signature, symptoms, cause, resolution, confidence, evidence, contradictions, applicability, contraindications, creation and validation times, expiry, and supersession lineage. Review evidence includes the canonical review, Task, attempt, revision, and link. Following a failed review, a distinct independently passing attempt and changed revision and tree can corroborate the corrected behavior when its review covers the original failed criteria. The original suggestion is stored separately. The specific patch and underlying cause remain unknown when the evidence does not establish them. Later contradictory observations remain visible and suspend automatic recommendations until qualifying evidence addresses them.
 
 Applicability supports `runtime`, `component`, `task_type`, and a `dependencies` name-to-version map. Contraindications use `{key, value}` or `{key:"dependency", name, value}`. Retrieval requires a match for recorded conditions and omits proposed, contradicted, revoked, superseded, expired and deleted lessons. Proposals default to a 90-day retention window. Corroborated lessons can have an owner-configured expiry.
 

@@ -6,6 +6,12 @@ const lessonKey=/^lesson_[0-9a-f]{32}$/;
 const verificationKey=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const statuses={proposed:'Proposed',corroborated:'Corroborated',superseded:'Superseded',revoked:'Revoked',expired:'Expired',deleted:'Deleted'};
 const safeVerifierLink=/^#verifier\/run\/[a-f0-9-]{36}(?:\?task=task_[a-f0-9-]{36})?$/;
+const safeTaskLink=/^#tasks\/(?:[a-z0-9_-]|%3A){1,160}$/i;
+const healthLabels={active:'Automatic ingestion is active',inactive:'No worker ingestion activity in the last day',
+  backfill_pending:'Historical backfill is in progress',degraded:'Ingestion is retrying a failed source',
+  unavailable:'Ingestion health is unavailable'};
+const sourceLabels={reviews:'Historical Verifier reviews',verifier:'Final Verifier reports',tasks:'Task events',
+  integration:'Delivery and CI events',notes_history:'Historical agent notes',notes:'New agent notes'};
 const shortDate=value=>value&&Number.isFinite(Date.parse(value))?new Date(value).toLocaleDateString():null;
 const asList=value=>Array.isArray(value)?value:typeof value==='string'&&value?[value]:[];
 const titleOf=lesson=>asList(lesson.symptoms)[0]??lesson.signature??'Engineering lesson';
@@ -31,6 +37,7 @@ function Confidence({lesson}) {
   if(lesson.confidence==='conflicting_observation')return <span>Later evidence conflicts with the prior resolution.</span>;
   if(lesson.confidence==='resolution_observed')return <span>An independent repair outcome was recorded. Review the cause and environment before reusing it.</span>;
   if(lesson.status==='deleted')return <span>Lesson content was removed.</span>;
+  if(lesson.confidence==='reported')return <span>Source-linked observation awaiting independent corroboration.</span>;
   return <span>Proposed interpretation awaiting corroboration.</span>;
 }
 function Conditions({lesson}) {
@@ -47,12 +54,16 @@ function Conditions({lesson}) {
     <p>{lesson.expires_at?'Expires '+shortDate(lesson.expires_at):'No expiry set.'}</p></>;
 }
 function EvidenceList({items}) {
-  return items?.length?<ul className="ecc-memory-evidence">{items.map(item=><li key={item.id+':'+item.kind}>
-    <span>{['verification','success'].includes(item.kind)?'Verified repair':item.kind==='failure'?'Failure evidence':item.kind}</span>
-    {safeVerifierLink.test(item.href??'')?<a href={item.href}>Open Verifier receipt <ArrowUpRight size={13}/></a>:
+  return items?.length?<ul className="ecc-memory-evidence">{items.map(item=>{
+    const passing=['verification','success'].includes(item.kind);
+    const label=passing?'Passing Verifier result':'Failure evidence';
+    return <li key={item.id+':'+item.kind}>
+    <span>{item.kind==='failure'||passing?label:item.kind}</span>
+    {safeVerifierLink.test(item.href??'')?<a href={item.href}>{passing?'Open passing Verifier receipt':'Open failed Verifier receipt'} <ArrowUpRight size={13}/></a>:
+      safeTaskLink.test(item.href??'')?<a href={item.href}>Open source Task <ArrowUpRight size={13}/></a>:
       verificationKey.test(item.id??'')?<a href={'#verifier/run/'+item.id}>Open Verifier receipt <ArrowUpRight size={13}/></a>:<span>Source link unavailable</span>}
     <small>{item.revision?.slice(0,12)} {shortDate(item.observed_at)}</small>
-  </li>)}</ul>:<p>Evidence is unavailable.</p>;
+  </li>;})}</ul>:<p>Evidence is unavailable.</p>;
 }
 function pairs(text) {
   return text.split('\n').map(line=>line.trim()).filter(Boolean).map(line=>{
@@ -105,8 +116,10 @@ function LessonDetails({lesson,related,submit,busy,status}) {
     {retained&&<>
       <h3>Original symptoms</h3>
       {asList(lesson.symptoms).length?<ul>{asList(lesson.symptoms).map((item,index)=><li key={index}>{item}</li>)}</ul>:<p>Symptoms unavailable.</p>}
+      {lesson.description&&<p>{lesson.description}</p>}
       <h3>Cause</h3><p>{asList(lesson.cause).join(' ')||'Cause has not been established.'}</p>
-      <h3>Recorded resolution</h3><p>{asList(lesson.resolution).join(' ')||'No confirmed repair was recorded.'}</p>
+      <h3>Recorded resolution</h3><p>{asList(lesson.resolution).join(' ')||'The specific correction is unavailable.'}</p>
+      {lesson.suggested_resolution&&<><h3>Original Verifier suggestion</h3><p>{lesson.suggested_resolution}</p></>}
       <Conditions lesson={lesson}/>
       <h3>Supporting evidence</h3><EvidenceList items={lesson.evidence}/>
       {lesson.contradictions?.length>0&&<><h3>Conflicting evidence</h3><EvidenceList items={lesson.contradictions}/></>}
@@ -160,6 +173,19 @@ function LessonDetails({lesson,related,submit,busy,status}) {
     </>}
     {status&&<p role="status">{status}</p>}
   </>;
+}
+function MemoryHealth({health}) {
+  if(!health)return null;
+  return <details className="ecc-command-sources" open={health.state!=='active'}>
+    <summary>{healthLabels[health.state]??healthLabels.unavailable}</summary>
+    {health.lessons&&<p>{health.notes} captured notes · {health.lessons.proposed??0} proposed · {health.lessons.corroborated??0} corroborated · {health.context.count} contexts supplied</p>}
+    {health.sources&&<ul>{health.sources.map(source=><li key={source.source}>
+      {sourceLabels[source.source]} · {source.failures?'Retry scheduled':source.pending?'Pending':'Caught up'}
+      {source.last_attempt_at&&' · Last attempt '+new Date(source.last_attempt_at).toLocaleString()}
+      {source.last_success_at&&' · Last success '+new Date(source.last_success_at).toLocaleString()}
+      {source.retry_at&&' · Retry after '+new Date(source.retry_at).toLocaleString()}
+    </li>)}</ul>}
+  </details>;
 }
 export function EngineeringMemory({headers,lessonId,Panel,demo}) {
   const [search,setSearch]=useState({q:'',status:''});
@@ -234,12 +260,14 @@ export function EngineeringMemory({headers,lessonId,Panel,demo}) {
           <label>Project ID<input name="project" maxLength={36} defaultValue={filter.project}/></label>
           <button type="submit" className="quiet-button">Search</button>
         </form>
+        <MemoryHealth health={data?.health}/>
         {matching&&<><p className="low">Current application · {matching.length} shown{data.coverage?.truncated?' · bounded result set':''}</p>
           {matching.length?<ul className="ecc-memory-lessons">{matching.map(item=><li key={item.id}>
             <a href={'#memory/'+item.id}><strong>{titleOf(item)}</strong><LessonStatus lesson={item}/></a>
             <small>{item.component??item.applicability?.component??item.repository} · {shortDate(item.created_at)??'date unavailable'}</small>
             <small><Confidence lesson={item}/></small>
-          </li>)}</ul>:<p>No lessons match this search.</p>}</>}
+          </li>)}</ul>:<p>{search.q||search.status||filter.component||filter.project?'No lessons match this search.':
+            data.health?.state==='active'?'No eligible lessons have been recorded.':'No lessons are available yet.'}</p>}</>}
         <details id="intelligence-memory-propose" className="ecc-command-sources"><summary>Propose a lesson from Verifier evidence</summary>
           <form className="ecc-command-fields" onSubmit={event=>{
             event.preventDefault();
