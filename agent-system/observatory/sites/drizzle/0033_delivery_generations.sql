@@ -60,3 +60,31 @@ BEGIN
     AND json_extract(v.snapshot,'$.purpose')='full';
   SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'Delivery generation admission fence changed') END;
 END;
+--> statement-breakpoint
+CREATE TRIGGER delivery_generation_apply_readback AFTER UPDATE OF record ON integration_runs
+WHEN json_type(NEW.record,'$.delivery_generation_advance')='object'
+ AND json_extract(NEW.record,'$.delivery_generation_advance.event_id') IS NOT json_extract(OLD.record,'$.delivery_generation_advance.event_id')
+BEGIN
+  INSERT INTO delivery_generation_events(owner_id,namespace,repository,integration_id,task_id,
+    ordinal,generation_id,generation_number,event_id,kind,record)
+  SELECT OLD.owner_id,OLD.namespace,h.repository,OLD.id,OLD.task_id,h.ordinal+1,h.generation_id,h.generation_number,
+    json_extract(NEW.record,'$.delivery_generation_advance.event_id'),'advance_observed',
+    json_extract(NEW.record,'$.delivery_generation_advance')
+  FROM delivery_generation_events h
+  WHERE h.owner_id=OLD.owner_id AND h.namespace=OLD.namespace AND h.integration_id=OLD.id AND h.task_id=OLD.task_id
+    AND h.repository=json_extract(OLD.record,'$.repository')
+    AND h.kind='advance_reserved' AND h.event_id=json_extract(NEW.record,'$.delivery_generation_advance.reservation_event')
+    AND h.generation_id=json_extract(NEW.record,'$.delivery_generation_advance.generation_id')
+    AND h.generation_number=json_extract(NEW.record,'$.delivery_generation_advance.number')
+    AND OLD.head_sha=json_extract(h.record,'$.previous_head') AND NEW.head_sha=json_extract(h.record,'$.head')
+    AND OLD.pr_number=json_extract(h.record,'$.pr_number') AND NEW.pr_number=OLD.pr_number
+    AND NEW.version=OLD.version+1 AND NEW.state='checking' AND OLD.state IN ('blocked','checking','merge_ready')
+    AND json_extract(OLD.record,'$.published_branch')=json_extract(h.record,'$.branch')
+    AND json_extract(NEW.record,'$.same_pull_advance')=json_extract(OLD.record,'$.same_pull_advance')
+    AND json_extract(NEW.record,'$.delivery_generation_advance.tree')=json_extract(h.record,'$.tree')
+    AND json_extract(NEW.record,'$.delivery_generation_advance.review_id')=json_extract(h.record,'$.review_id')
+    AND json_extract(NEW.record,'$.delivery_generation_advance.report_digest')=json_extract(h.record,'$.report_digest')
+    AND NOT EXISTS(SELECT 1 FROM delivery_generation_events n WHERE n.owner_id=h.owner_id AND n.namespace=h.namespace
+      AND n.repository=h.repository AND n.integration_id=h.integration_id AND n.ordinal>h.ordinal);
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'Delivery generation readback fence changed') END;
+END;

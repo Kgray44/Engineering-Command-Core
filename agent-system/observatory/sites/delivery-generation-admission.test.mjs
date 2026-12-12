@@ -2,7 +2,7 @@ import {verifierOperation} from './verifier.mjs';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {applyMigrations,openPartition} from './sqlite-runtime.mjs';
-import {appendGenerationEvent,reserveCurrentGeneration} from './delivery-generation-store.mjs';
+import {bootstrapObservedGeneration,deliverCurrentGeneration,reconcileCurrentGeneration,reserveCurrentGeneration} from './delivery-generation-store.mjs';
 import {taskOperation} from './task-engine.mjs';
 
 test('current native CI generation enqueues the original Task and appends once in its SQLite CAS',async t=>{
@@ -27,12 +27,13 @@ test('current native CI generation enqueues the original Task and appends once i
     event:{operation_id:uuid()}};
   sqlite.prepare('INSERT INTO proposals(owner_id,namespace,task_id,created_at,record,engine,version) VALUES(?,?,?,?,?,?,?)')
     .run(owner,namespace,task_id,'2026-12-11T00:00:01Z',JSON.stringify(task),JSON.stringify(engine),8);
-  const observed={status:'observed',prior:parent,candidate:head,tree,base:main,attempt_id,task_version:8,
+  const repair_id=attempt_id.slice(8);
+  const observed={status:'observed',operation_id:event_id,repair_id,proof_branch:'aads/integration/'+repair_id,prior:parent,candidate:head,tree,base:main,attempt_id,task_version:8,
     review_id,pr_number:32,branch:'aads/repair-pr/'+integration_id,lane_ruleset_id:71,task_id};
   const run={id:integration_id,version:11,repository,task:{id:task_id,attempt_id:initial_attempt},target:'main',head_sha:head,
     pr_number:32,state:'blocked',published_branch:observed.branch,same_pull_lane:{ruleset_id:71},
     policy:{approval:'verified_delivery_defaults',sequence:'pr_first',verifier_policy_id:policy_id},same_pull_advance:observed,
-    reviewed_source:{head_sha:head,tree_sha:tree,attempt_id,task_version:8,review_id}};
+    reviewed_source:{id:task_id,head_sha:head,tree_sha:tree,attempt_id,task_version:8,review_id}};
   sqlite.prepare('INSERT INTO integration_runs(owner_id,namespace,id,task_id,task_attempt_id,head_sha,pr_number,state,version,updated_at,record,event) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
     .run(owner,namespace,integration_id,task_id,initial_attempt,head,32,'blocked',11,'2026-12-11T00:00:01Z',JSON.stringify(run),JSON.stringify({operation_id:uuid()}));
   sqlite.prepare('INSERT INTO verifier_policies(owner_id,namespace,repository,task_id,id,configuration,expires_at) VALUES(?,?,?,?,?,?,?)')
@@ -42,9 +43,20 @@ test('current native CI generation enqueues the original Task and appends once i
     VALUES(?,?,?,?,?,?,?,?,?,'passed',?,?,?,?)`).run(owner,namespace,repository,review_id,task_id,8,attempt_id,head,policy_id,
       JSON.stringify({purpose:'full',base_revision:parent,revision:head,implementation_session:attempt_session,spec_version:2,published_binding:binding}),
       JSON.stringify({outcome:'passed',tree,session_id:verifier_session}),report_digest,now);
-  const seed={kind:'advance_observed',number:1,event_id,generation_id:uuid(),repository,integration_id,task_id,pr_number:32,
-    branch:observed.branch,head,tree,base_stop:main,attempt_id,task_version:8,lane_ruleset_id:71,policy_id,spent:1};
-  assert.ok(await appendGenerationEvent({db,owner,namespace,repository,integration_id,expected_version:11,expected_head:head,event:seed,previous_event_id:null}));
+  const observation=(input,head_sha=input.candidate,tree_sha=input.tree)=>({repository,pr_number:input.pr_number,branch:input.branch,
+    head_sha,tree_sha,base_sha:input.base,proof_branch:input.proof_branch,proof_head:input.candidate,proof_tree:input.tree});
+  const seedRequest=(override={})=>bootstrapObservedGeneration({db,owner,namespace,run,grant,now,
+    github:{samePullSource:async input=>observation(input)},active:async()=>true,...override});
+  assert.equal(await seedRequest({run:{...run,state:'merged'}}),null);
+  assert.equal(await seedRequest({github:{samePullSource:async input=>observation(input,parent)}}),null);
+  assert.equal(await seedRequest({github:{samePullSource:async input=>({...observation(input),proof_head:parent})}}),null);
+  assert.equal(await seedRequest({github:{samePullSource:async input=>observation(input,head,sha('9'))}}),null);
+  assert.equal(await seedRequest({active:async()=>false}),null);
+  const seeded=await Promise.all([seedRequest(),seedRequest()]);
+  assert.equal(seeded.filter(Boolean).length,1);
+  const seed=seeded.find(Boolean);
+  assert.equal(seed.event_id,event_id);
+  assert.equal(seed.report_digest,report_digest);
   const job={run_id:101,workflow_id:50,attempt:2,job_id:301,head_sha:head,conclusion:'failure',required_check:true,failed_steps:[{number:1}]};
   const evidence={reason:'ci_failure',policy_observed:true,check_source:'github_authenticated_check_runs',pr_number:32,observed_head:head,base_sha:main,
     jobs:[job],workflows:[{...job,same_repository:true,status:'completed'}]};
@@ -131,9 +143,52 @@ test('current native CI generation enqueues the original Task and appends once i
   sqlite.prepare('UPDATE verifier_reviews SET cancelled_at=1000 WHERE id=?').run(successor_review_id);
   assert.equal(await reserve(),null);
   sqlite.prepare('UPDATE verifier_reviews SET cancelled_at=NULL WHERE id=?').run(successor_review_id);
-  const reservers=await Promise.all([reserve(),reserve()]);
-  assert.equal(reservers.filter(Boolean).length,1);
+  let providerHead=head, writes=0;
+  const compare={
+    samePullSource:async input=>observation(input,providerHead,providerHead===head?tree:successor_tree),
+    repairDiffAllowed:github.repairDiffAllowed,
+  };
+  const publishExact=async ({branch,prior,candidate})=>{
+    assert.equal(branch,run.published_branch);
+    assert.equal(prior,head);
+    assert.equal(candidate,successor);
+    assert.equal(providerHead,prior);
+    writes++;
+    providerHead=candidate;
+    throw Error('response lost after exact update');
+  };
+  const publish=(override={})=>deliverCurrentGeneration({db,owner,namespace,run,history:[seed,active],policy,grant,now,review,
+    expected_generation:active.generation_id,event_id:uuid(),github:compare,active:async()=>true,publishExact,...override});
+  assert.equal(await publish({github:{...compare,samePullSource:async input=>observation(input,parent,tree)}}),null);
+  assert.equal(await publish({github:{...compare,samePullSource:async input=>({...observation(input,head,tree),proof_head:parent})}}),null);
+  assert.equal(await publish({github:{...compare,samePullSource:async input=>({...observation(input,head,tree),base_sha:parent})}}),null);
+  assert.equal(writes,0);
+  assert.equal(ledger().length,2);
+  const permits=await Promise.all([publish(),publish()]);
+  assert.equal(permits.filter(Boolean).length,1);
+  assert.equal(writes,1);
+  assert.equal(await publish(),null);
   assert.equal(ledger()[2].kind,'advance_reserved');
   assert.equal(ledger()[2].generation_id,active.generation_id);
   assert.equal(ledger()[2].review_id,successor_review_id);
+  const permit=permits.find(Boolean);
+  const reconcile=(override={})=>reconcileCurrentGeneration({db,owner,namespace,run,expected_generation:active.generation_id,
+    reservation_id:permit.reservation_id,event_id:uuid(),github:compare,now,...override});
+  assert.equal(await reconcile({expected_generation:seed.generation_id}),null);
+  assert.equal(await reconcile({reservation_id:seed.event_id}),null);
+  assert.equal(await reconcile({github:{samePullSource:async input=>observation(input,head,tree)}}),null);
+  assert.equal(await reconcile({github:{samePullSource:async input=>observation(input,successor,tree)}}),null);
+  assert.equal(await reconcile({github:{samePullSource:async input=>({...observation(input),proof_head:head})}}),null);
+  assert.equal(ledger().length,3);
+  const pair=await Promise.all([reconcile(),reconcile()]);
+  assert.equal(pair.filter(Boolean).length,1);
+  const observedNew=pair.find(Boolean);
+  assert.equal(observedNew.head_sha,successor);
+  assert.equal(observedNew.pr_number,run.pr_number);
+  assert.equal(observedNew.state,'checking','readback is not native green CI and cannot imply merge');
+  assert.deepEqual(observedNew.same_pull_advance,observed,'prior immutable proof survives');
+  assert.equal(ledger().length,4);
+  assert.deepEqual(ledger()[0],seed);
+  assert.equal(await reconcile(),null);
+  assert.equal(writes,1,'late or ambiguous response must never replay the provider write');
 });
