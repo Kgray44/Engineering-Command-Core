@@ -1,3 +1,6 @@
+import {reserveLatestGenerationMerge,sendLatestGenerationMerge,reconcileGenerationLanding} from './delivery-generation-merge.mjs';
+import {readLandedCIReceipts} from './landed-ci-receipts.mjs';
+import {discoverGenerationWork} from './delivery-generation-discovery.mjs';
 import {integrationOperation} from './integration-runs.mjs';
 import {freezeGenerationProof,transferGenerationAdvance} from '../../../scripts/agent/ecc-generation-delivery.mjs';
 import {githubExactRefPublisher} from '../../../scripts/agent/github-exact-ref.mjs';
@@ -34,7 +37,7 @@ test('current native CI generation enqueues the original Task and appends once i
   const observed={status:'observed',operation_id:event_id,repair_id,proof_branch:'aads/integration/'+repair_id,prior:parent,candidate:head,tree,base:main,attempt_id,task_version:8,
     review_id,pr_number:32,branch:'aads/repair-pr/'+integration_id,lane_ruleset_id:71,task_id};
   const run={id:integration_id,version:11,repository,task:{id:task_id,attempt_id:initial_attempt},target:'main',head_sha:head,
-    pr_number:32,state:'blocked',published_branch:observed.branch,same_pull_lane:{ruleset_id:71},
+    pr_number:32,state:'blocked',evidence:{reason:'ci_failure',base_sha:main,observed_head:head},published_branch:observed.branch,same_pull_lane:{ruleset_id:71},
     policy:{approval:'verified_delivery_defaults',sequence:'pr_first',verifier_policy_id:policy_id},same_pull_advance:observed,
     reviewed_source:{id:task_id,head_sha:head,tree_sha:tree,attempt_id,task_version:8,review_id}};
   sqlite.prepare('INSERT INTO integration_runs(owner_id,namespace,id,task_id,task_attempt_id,head_sha,pr_number,state,version,updated_at,record,event) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
@@ -55,9 +58,15 @@ test('current native CI generation enqueues the original Task and appends once i
   assert.equal(await seedRequest({github:{samePullSource:async input=>({...observation(input),proof_head:parent})}}),null);
   assert.equal(await seedRequest({github:{samePullSource:async input=>observation(input,head,sha('9'))}}),null);
   assert.equal(await seedRequest({active:async()=>false}),null);
-  const seeded=await Promise.all([seedRequest(),seedRequest()]);
-  assert.equal(seeded.filter(Boolean).length,1);
-  const seed=seeded.find(Boolean);
+  const discoveryAccess={automatic_delivery_enabled:true,publish_enabled:true,transfer_enabled:true,
+    automatic_delivery_tasks:[task_id],automatic_delivery_since:new Date(0).toISOString(),automatic_delivery_verifier_grant:grant};
+  const discover=(github,overrides={})=>discoverGenerationWork({db,owner,namespace,repository,access:discoveryAccess,now,
+    active:async()=>true,taskValidate:()=>true,operation_id:uuid(),github,...overrides});
+  assert.equal(await discover({samePullSource:async input=>observation(input)},{access:{...discoveryAccess,automatic_delivery_tasks:[]}}),null);
+  const seeded=await Promise.all([discover({samePullSource:async input=>observation(input)}),
+    discover({samePullSource:async input=>observation(input)})]);
+  assert.equal(seeded.filter(r=>r?.step==='bootstrap_generation_history').length,1);
+  const seed=JSON.parse(sqlite.prepare('SELECT record FROM delivery_generation_events').get().record);
   assert.equal(seed.event_id,event_id);
   assert.equal(seed.report_digest,report_digest);
   const job={run_id:101,workflow_id:50,attempt:2,job_id:301,head_sha:head,conclusion:'failure',required_check:true,failed_steps:[{number:1}]};
@@ -85,8 +94,13 @@ test('current native CI generation enqueues the original Task and appends once i
   sqlite.prepare('UPDATE verifier_policies SET expires_at=2000 WHERE id=?').run(policy_id);
   assert.equal(ledger().length,1);
   assert.equal(read().state,'verifying');
-  const results=await Promise.all([req(),req()]);
-  assert.deepEqual(results.map(entry=>entry.status).sort(),[200,409]);
+  const native={preview:async()=>evidence,
+    repairSource:async()=>({head_sha:head,base_sha:main,pr_number:32,paths:['src/item.mjs'],
+      jobs:[{run_id:101,workflow_id:50,run_attempt:2,job_id:301}]})};
+  assert.equal(await discover({...native,preview:async()=>({...evidence,observed_head:parent})}),null);
+  const results=await Promise.all([discover(native),discover(native)]);
+  assert.equal(results.filter(entry=>entry?.step==='generation_task_queued').length,1);
+  assert.equal(await discover(native),null,'queued implementation is not yet proof work');
   assert.equal(read().state,'queued');
   assert.equal(read().resume_attempt_id,attempt_id);
   assert.deepEqual(read().ci_source_repair,engine.ci_source_repair,'old receipt is immutable');
@@ -128,6 +142,7 @@ test('current native CI generation enqueues the original Task and appends once i
   assert.equal((await verifier({op:'events',id:claim.id,receipt,worker_id,
     events:[{id:uuid(),kind:'candidate_validated',tree:successor_tree}]},now+4)).status,200);
   assert.equal((await verifier({op:'report',id:claim.id,receipt,worker_id,report:result},now+5)).status,200);
+  assert.deepEqual((await discover(native)).generation_transfer,{id:integration_id,generation_id:active.generation_id,phase:'proof'});
   const successor_review_id=claim.id;
   const successor_digest=sqlite.prepare('SELECT report_digest FROM verifier_reviews WHERE id=?').get(claim.id).report_digest;
   const policy={id:policy_id,max_repairs:2,expires_at:2000};
@@ -200,6 +215,7 @@ test('current native CI generation enqueues the original Task and appends once i
   assert.equal((await request(discovery,{github:{...compare,samePullSource:async input=>({...observation(input,head,tree),proof_head:head})}})).body.observed,false);
   assert.equal((await request(discovery)).body.state,'proof_verified','a restarted worker reconciles without a send lease');
   assert.equal((await request(discovery)).body.state,'idle');
+  assert.deepEqual((await discover(native)).generation_transfer,{id:integration_id,generation_id:active.generation_id,phase:'advance'});
   assert.equal(uploads,1);
   assert.throws(()=>sqlite.prepare('UPDATE delivery_generation_proofs SET candidate=?').run(head),/immutable/u);
   assert.throws(()=>sqlite.prepare('DELETE FROM delivery_generation_proofs').run(),/immutable/u);
@@ -269,7 +285,7 @@ test('current native CI generation enqueues the original Task and appends once i
     pr_number:32,observed_head:successor,tree_sha:successor_tree,base_sha:main,checks:[{context:'verification',state:'passed'}],
     workflows:[{same_repository:true,head_sha:successor,status:'completed',conclusion:'success'}]};
   const inspect=evidence=>assessGenerationForMerge({db,owner,namespace,run:observedNew,grant,now,
-    github:{inspect:async next=>{
+    github:{preview:async next=>{
       assert.equal(next.reviewed_source.parent_sha,head);
       assert.equal(next.reviewed_source.tree_sha,successor_tree);
       assert.equal(next.expected_base,main);
@@ -279,10 +295,70 @@ test('current native CI generation enqueues the original Task and appends once i
     {...green,check_source:'github_public_check_runs'},{...green,checks:[{context:'verification',state:'failed'}]},
     {...green,workflows:[{...green.workflows[0],head_sha:head}]}])assert.equal(await inspect(invalid),null);
   assert.deepEqual(await inspect(green),{read_only:true,generation_id:active.generation_id,review_id:successor_review_id,
-    head_sha:successor,tree_sha:successor_tree,base_sha:main,checks:green.checks});
+    head_sha:successor,tree_sha:successor_tree,base_sha:main,checks:green.checks,queue_required:false});
   assert.equal(await assessGenerationForMerge({db,owner,namespace,run:observedNew,grant,now,
-    github:{inspect:async()=>{
+    github:{preview:async()=>{
       sqlite.prepare('UPDATE verifier_policies SET expires_at=1000 WHERE id=?').run(policy_id);
       return green;
     }}}),null,'a policy revoked during CI lookup cannot qualify');
+  sqlite.prepare('UPDATE verifier_policies SET expires_at=2000 WHERE id=?').run(policy_id);
+  let mergeWrites=0, nativeGreen=true, providerMerged=false, landedCorrect=false, prCheckHead=successor;
+  const landedCommit=sha('7');
+  const githubMerge={
+    preview:async()=>({...green,observed_head:prCheckHead,checks:[{context:'verification',state:nativeGreen?'passed':'failed'}]}),
+    requestMerge:async(number,commit,method,queue,base,authorize)=>{
+      assert.equal(number,32);
+      assert.equal(commit,successor);
+      assert.equal(method,'squash');
+      assert.equal(queue,false);
+      assert.equal(base,main);
+      assert.equal(await authorize(),true);
+      mergeWrites++;
+      providerMerged=true;
+      throw Error('merge response lost after provider effects');
+    },
+    inspect:async()=>({state:providerMerged?'merged':'checking',pr_number:32,observed_head:successor,
+      tree_sha:successor_tree,merged_sha:landedCommit}),
+    inspectLanded:async (head,tree,checks)=>{
+      assert.deepEqual(checks,[{context:'verification',app:null}]);
+      return {state:'passed',head:landedCorrect?head:parent,tree,runs:[812]};
+    },
+  };
+  const mergeArgs={db,owner,namespace,run:observedNew,grant,github:githubMerge,active:async()=>true,now};
+  const reserveNew=()=>reserveLatestGenerationMerge({...mergeArgs,operation_id:uuid()});
+  nativeGreen=false;
+  assert.equal(await reserveNew(),null);
+  nativeGreen=true;
+  prCheckHead=head;
+  assert.equal(await reserveNew(),null);
+  prCheckHead=successor;
+  const mergedPermits=await Promise.all([reserveNew(),reserveNew()]);
+  assert.equal(mergedPermits.filter(Boolean).length,1);
+  const reservation_id=mergedPermits.find(Boolean).reservation_id;
+  const sendMerge=()=>sendLatestGenerationMerge({...mergeArgs,operation_id:uuid(),reservation_id});
+  nativeGreen=false;
+  assert.equal(await sendMerge(),null);
+  assert.equal(mergeWrites,0);
+  nativeGreen=true;
+  const submitted=await Promise.all([sendMerge(),sendMerge()]);
+  assert.equal(submitted.filter(Boolean).length,1);
+  assert.equal(mergeWrites,1);
+  assert.equal(await sendMerge(),null);
+  const settle=()=>reconcileGenerationLanding({...mergeArgs,operation_id:uuid()});
+  assert.equal((await settle()).state,'awaiting_exact_landed_ci');
+  landedCorrect=true;
+  const outcomes=await Promise.all([settle(),settle()]);
+  assert.equal(outcomes.filter(Boolean).length,1);
+  const landed=outcomes.find(Boolean);
+  assert.equal(landed.state,'merged');
+  assert.equal(landed.landed_ci.head,landedCommit);
+  assert.deepEqual(landed.same_pull_advance,observed);
+  assert.deepEqual(landed.delivery_generation_advance,observedNew.delivery_generation_advance);
+  assert.equal(await settle(),null);
+  assert.equal(mergeWrites,1);
+  assert.equal(JSON.parse(sqlite.prepare('SELECT record FROM proposals WHERE task_id=?').get(task_id).record).owner_acceptance,'not_reviewed');
+  const receipts=await readLandedCIReceipts({db,owner,namespace,repository,taskRows:sqlite.prepare('SELECT task_id,record,engine FROM proposals').all()});
+  assert.equal(receipts.get(task_id).head,landedCommit);
+  assert.equal(receipts.get(task_id).attempt_id,successor_id);
+  assert.deepEqual(receipts.get(task_id).runs,[812]);
 });

@@ -193,7 +193,7 @@ export async function assessGenerationForMerge({db,owner,namespace,run,grant,git
     observed.head!==run.head_sha||observed.pr_number!==run.pr_number||observed.branch!==run.published_branch||
     observed.repository!==run.repository||observed.integration_id!==run.id||observed.policy_id!==run.policy?.verifier_policy_id||
     observed.task_id!==run.task?.id||grant?.task_id!==run.task?.id||grant.repository!==run.repository||
-    grant.lane_ruleset_id!==observed.lane_ruleset_id||grant.expires_at<=now||!github?.inspect)return null;
+    grant.lane_ruleset_id!==observed.lane_ruleset_id||!(grant.expires_at>now)||!github?.preview)return null;
   const query=(sql,...args)=>db.prepare(sql).bind(...args);
   const matched=await query(`SELECT p.engine,v.report,v.snapshot FROM delivery_generation_events h
     JOIN proposals p ON p.owner_id=h.owner_id AND p.namespace=h.namespace AND p.task_id=h.task_id
@@ -219,8 +219,8 @@ export async function assessGenerationForMerge({db,owner,namespace,run,grant,git
     attempt.revision!==observed.previous_head||snapshot.base_revision!==observed.previous_head||
     !same(snapshot.published_binding,{integration_id:run.id,pr_number:run.pr_number,head_sha:observed.previous_head,
       base_sha:observed.base_stop,lane_ruleset_id:grant.lane_ruleset_id},['integration_id','pr_number','head_sha','base_sha','lane_ruleset_id']))return null;
-  const evidence=await github.inspect({...run,reviewed_source:{id:run.task.id,branch:attempt.branch,
-    head_sha:observed.head,parent_sha:observed.previous_head,tree_sha:observed.tree},expected_base:observed.base_stop,preview:true});
+  const evidence=await github.preview({...run,reviewed_source:{id:run.task.id,branch:attempt.branch,
+    head_sha:observed.head,parent_sha:observed.previous_head,tree_sha:observed.tree},expected_base:observed.base_stop});
   if(evidence?.state!=='merge_ready'||evidence.policy_observed!==true||!evidence.queue_required&&!evidence.strict_base||
     evidence.check_source!=='github_authenticated_check_runs'||evidence.pr_number!==run.pr_number||
     evidence.observed_head!==observed.head||evidence.tree_sha!==observed.tree||evidence.base_sha!==observed.base_stop||
@@ -238,5 +238,6 @@ export async function assessGenerationForMerge({db,owner,namespace,run,grant,git
     owner,namespace,run.id,run.version,observed.head,observed.event_id,run.repository,observed.review_id,
     observed.report_digest,observed.policy_id,now).first();
   return unchanged?{read_only:true,generation_id:observed.generation_id,review_id:observed.review_id,
-    head_sha:observed.head,tree_sha:observed.tree,base_sha:observed.base_stop,checks:evidence.checks}:null;
+    head_sha:observed.head,tree_sha:observed.tree,base_sha:observed.base_stop,checks:evidence.checks,
+    queue_required:evidence.queue_required===true}:null;
 }

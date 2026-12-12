@@ -137,3 +137,53 @@ BEGIN SELECT RAISE(ABORT,'Generation proof receipt is immutable'); END;
 --> statement-breakpoint
 CREATE TRIGGER no_generation_proof_delete BEFORE DELETE ON delivery_generation_proofs
 BEGIN SELECT RAISE(ABORT,'Generation proof receipt is immutable'); END;
+--> statement-breakpoint
+CREATE TABLE delivery_generation_merges(
+  owner_id TEXT NOT NULL,
+  namespace TEXT NOT NULL,
+  repository TEXT NOT NULL,
+  integration_id TEXT NOT NULL,
+  generation_id TEXT NOT NULL,
+  reservation_id TEXT NOT NULL,
+  record TEXT NOT NULL CHECK(json_valid(record)),
+  send_event TEXT,
+  landed_sha TEXT,
+  landed_receipt TEXT CHECK(landed_receipt IS NULL OR json_valid(landed_receipt)),
+  PRIMARY KEY(owner_id,namespace,repository,integration_id,generation_id),
+  UNIQUE(owner_id,namespace,repository,reservation_id),
+  UNIQUE(owner_id,namespace,repository,send_event)
+);
+--> statement-breakpoint
+CREATE TRIGGER preserve_delivery_generation_merge_receipt BEFORE UPDATE ON delivery_generation_merges
+WHEN NEW.owner_id IS NOT OLD.owner_id OR NEW.namespace IS NOT OLD.namespace OR NEW.repository IS NOT OLD.repository
+ OR NEW.integration_id IS NOT OLD.integration_id OR NEW.generation_id IS NOT OLD.generation_id
+ OR NEW.reservation_id IS NOT OLD.reservation_id OR NEW.record IS NOT OLD.record
+ OR (OLD.send_event IS NOT NULL AND NEW.send_event IS NOT OLD.send_event)
+ OR (OLD.landed_sha IS NOT NULL AND NEW.landed_sha IS NOT OLD.landed_sha)
+ OR (OLD.landed_receipt IS NOT NULL AND NEW.landed_receipt IS NOT OLD.landed_receipt)
+BEGIN SELECT RAISE(ABORT,'Generation merge receipt is immutable'); END;
+--> statement-breakpoint
+CREATE TRIGGER no_delivery_generation_merge_delete BEFORE DELETE ON delivery_generation_merges
+BEGIN SELECT RAISE(ABORT,'Generation merge receipt is immutable'); END;
+--> statement-breakpoint
+CREATE TRIGGER delivery_generation_apply_landed AFTER UPDATE OF record ON integration_runs
+WHEN json_type(NEW.record,'$.delivery_generation_landed')='object'
+ AND json_extract(NEW.record,'$.delivery_generation_landed.event_id') IS NOT json_extract(OLD.record,'$.delivery_generation_landed.event_id')
+BEGIN
+  UPDATE delivery_generation_merges AS m
+  SET landed_sha=json_extract(NEW.record,'$.evidence.merged_sha'),landed_receipt=json_extract(NEW.record,'$.landed_ci')
+  WHERE m.owner_id=OLD.owner_id AND m.namespace=OLD.namespace AND m.integration_id=OLD.id
+    AND m.repository=json_extract(OLD.record,'$.repository')
+    AND m.generation_id=json_extract(OLD.record,'$.delivery_generation_advance.generation_id')
+    AND m.generation_id=json_extract(NEW.record,'$.delivery_generation_landed.generation_id')
+    AND m.reservation_id=json_extract(NEW.record,'$.delivery_generation_landed.reservation_id')
+    AND m.send_event=json_extract(NEW.record,'$.delivery_generation_landed.send_event') AND m.landed_sha IS NULL
+    AND NEW.state='merged' AND NEW.version=OLD.version+1 AND NEW.head_sha=OLD.head_sha AND NEW.pr_number=OLD.pr_number
+    AND OLD.head_sha=json_extract(m.record,'$.head_sha')
+    AND json_extract(NEW.record,'$.landed_ci.state')='passed'
+    AND json_extract(NEW.record,'$.landed_ci.head')=json_extract(NEW.record,'$.evidence.merged_sha')
+    AND json_extract(NEW.record,'$.landed_ci.tree')=json_extract(m.record,'$.tree_sha')
+    AND json_extract(NEW.record,'$.delivery_generation_advance')=json_extract(OLD.record,'$.delivery_generation_advance')
+    AND json_extract(NEW.record,'$.same_pull_advance')=json_extract(OLD.record,'$.same_pull_advance');
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'Generation landing fence changed') END;
+END;
