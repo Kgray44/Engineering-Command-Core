@@ -1,4 +1,4 @@
-import {collectLandedObservation} from './landed-observation.mjs';
+import {collectLandedObservation,landedObservationReader} from './landed-observation.mjs';
 import {generationTransferOperations} from './delivery-generation-worker.mjs';
 import { githubAppRepositoryReader } from './github-app-reader.mjs';
 import { readBounded } from './github.mjs';
@@ -100,13 +100,7 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
    if(!application||args.verification!==undefined||owner!==env.OBSERVATORY_TASK_ENGINE_OWNER_ID||
       env.ECC_LANDED_RECEIPT_COLLECTION_ENABLED!=='true')
      return result({status:403,error:'Private owner landed observation unavailable'},true);
-   const read=async()=>{
-    const token=await githubAppRepositoryReader({issuer:env.ECC_GITHUB_CHECKS_APP_ID,
-      installation:env.ECC_GITHUB_CHECKS_INSTALLATION_ID,secret:env.ECC_GITHUB_CHECKS_APP_PEM,repository,fetcher})();
-    if(!token)return null;
-    const {inspect,inspectLanded}=githubIntegration(fetcher,token,null,null,repository);
-    return {inspect,inspectLanded};
-   };
+   const read=()=>landedObservationReader({env,repository,fetcher});
    const response=await collectLandedObservation({db:env.DB,owner,namespace,repository,body:args,read,enabled:true});
    return result({status:response.status,...response.body},response.status>=400);
   }

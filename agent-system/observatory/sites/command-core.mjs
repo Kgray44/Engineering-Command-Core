@@ -16,6 +16,7 @@ import { readBounded } from './github.mjs';
 import { projectOperation } from './projects.mjs';
 import { ciAccess } from './ci-controls.mjs';
 import { integrationAccess } from './integration-runs.mjs';
+import { collectLandedObservation, landedObservationReader } from './landed-observation.mjs';
 import { generationTransferOperations } from './delivery-generation-worker.mjs';
 import { MAX_SYNC_BYTES } from './sync.mjs';
 import { isTaskWorkerKey } from './task-engine.mjs';
@@ -306,6 +307,21 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
         if (!await checkPartition(env, originRuntime, scoped)) return error('Application partition unavailable', 503);
         if (url.pathname === '/api/status' && request.method === 'GET') {
           return response({ status: 'ready', application: originRuntime.application, revision: workerOptions.sourceRevision ?? null });
+        }
+        if (url.pathname === '/api/landed-ci/v1') {
+          if (owner!==scoped.OBSERVATORY_TASK_ENGINE_OWNER_ID || request.headers.has('x-observatory-verification') ||
+              scoped.ECC_LANDED_RECEIPT_COLLECTION_ENABLED!=='true') return error('Application landed observation unavailable',403);
+          if (request.method!=='POST') return error('Method not allowed',405);
+          if (request.headers.get('origin')!==url.origin ||
+              ![null,'none','same-origin'].includes(request.headers.get('sec-fetch-site'))) return error('Same-origin request required',403);
+          if (request.headers.get('content-type')?.split(';')[0].trim().toLowerCase()!=='application/json') return error('Expected JSON',415);
+          let body;
+          try { body=JSON.parse(await readBounded(request.body,MAX_SYNC_BYTES)); }
+          catch { return error('Invalid landed observation request',400); }
+          const repository=originRuntime.application.repository;
+          const result=await collectLandedObservation({db:scoped.DB,owner,namespace:'live',repository,body,enabled:true,
+            read:()=>landedObservationReader({env,repository,fetcher:workerOptions.fetcher??fetch})});
+          return response(result.body,result.status);
         }
         if (url.pathname === '/api/intelligence') {
           const verification = request.headers.get('x-observatory-verification');

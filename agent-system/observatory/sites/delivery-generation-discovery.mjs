@@ -60,7 +60,8 @@ export async function discoverGenerationWork({db,owner,namespace,repository,acce
     tree_sha:receipt.tree,parent_sha:source.chain?.at(-2)??source.prior},expected_base:receipt.base_stop};
   let evidence;
   if(run.delivery_generation_advance) {
-    const mergeArgs={db,owner,namespace,run,grant,github,now,operation_id,active:activeMerge};
+    const mergeArgs={db,owner,namespace,run,grant,github,now,operation_id,active:activeMerge,
+      observeLanded:access.landed_collection_enabled===true};
     const pending=await query(`SELECT reservation_id,send_event FROM delivery_generation_merges WHERE owner_id=? AND namespace=?
       AND repository=? AND integration_id=? AND generation_id=?`,...scope,receipt.generation_id).first();
     if(pending?.send_event) {

@@ -3,13 +3,74 @@ const sha=value=>typeof value==='string'&&/^[a-f0-9]{40}$/u.test(value);
 const id=value=>typeof value==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[0-9a-f]{12}$/u.test(value);
 const scope=(owner,namespace,run)=>[owner,namespace,run.repository,run.id,run.delivery_generation_advance.generation_id];
 
-export async function reserveLatestGenerationMerge({db,owner,namespace,run,grant,github,active,now,operation_id}) {
+const landedObservationWindow=24*60*60_000;
+const currentObservationSubject=`json_extract(i.record,'$.repository')=m.repository
+  AND json_extract(p.record,'$.repository')=m.repository
+  AND json_extract(i.record,'$.target')='main' AND json_extract(i.record,'$.task.id')=i.task_id
+  AND i.state IN ('checking','blocked','merge_ready','merged')
+  AND json_extract(i.record,'$.delivery_generation_advance.kind')='advance_observed'
+  AND json_extract(i.record,'$.delivery_generation_advance.event_id')=json_extract(m.record,'$.source_event')
+  AND json_extract(i.record,'$.delivery_generation_advance.generation_id')=m.generation_id
+  AND json_extract(p.engine,'$.delivery_generation_id')=m.generation_id
+  AND p.version=json_extract(i.record,'$.delivery_generation_advance.task_version')
+  AND json_extract(p.engine,'$.attempts[#-1].id')=json_extract(i.record,'$.delivery_generation_advance.attempt_id')
+  AND json_extract(p.engine,'$.attempts[#-1].candidate_revision')=i.head_sha
+  AND i.head_sha=json_extract(m.record,'$.head_sha') AND i.pr_number=json_extract(m.record,'$.pr_number')
+  AND COALESCE(json_extract(i.record,'$.stopped'),0)=0
+  AND m.send_event IS NOT NULL AND m.terminal_observation IS NULL
+  AND EXISTS (SELECT 1 FROM delivery_generation_events h
+    WHERE h.owner_id=m.owner_id AND h.namespace=m.namespace AND h.repository=m.repository
+      AND h.integration_id=i.id AND h.task_id=i.task_id AND h.generation_id=m.generation_id
+      AND h.kind='advance_observed' AND h.event_id=json_extract(m.record,'$.source_event')
+      AND NOT EXISTS (SELECT 1 FROM delivery_generation_events next
+        WHERE next.owner_id=h.owner_id AND next.namespace=h.namespace AND next.repository=h.repository
+          AND next.integration_id=h.integration_id AND next.ordinal>h.ordinal))`;
+
+export async function collectSentGenerationLanding({db,owner,namespace,repository,integrationId,taskId,operation_id,read,clock}) {
+  if(namespace!=='live'||!id(operation_id)||typeof read!=='function')return null;
+  const now=clock();
+  if(!Number.isSafeInteger(now))return null;
+  const {results}=await db.prepare(`SELECT i.record AS integration,m.record AS reservation,m.landed_sha,m.landed_receipt
+    FROM delivery_generation_merges m
+    JOIN integration_runs i ON i.owner_id=m.owner_id AND i.namespace=m.namespace AND i.id=m.integration_id
+    JOIN proposals p ON p.owner_id=i.owner_id AND p.namespace=i.namespace AND p.task_id=i.task_id
+    WHERE m.owner_id=? AND m.namespace=? AND m.repository=?
+      AND (i.id=? OR (i.task_id=? AND m.landed_sha IS NULL)) AND ${currentObservationSubject}
+      AND json_extract(m.record,'$.landed_readback_until')>?
+    LIMIT 2`).bind(owner,namespace,repository,integrationId??null,taskId??null,now).all();
+  if(results.length!==1)return null;
+  const row=results[0], reservation=JSON.parse(row.reservation);
+  const expires=reservation.landed_readback_until;
+  if(!Number.isSafeInteger(reservation.reserved_at)||reservation.reserved_at>now||
+    expires!==reservation.reserved_at+landedObservationWindow)return null;
+  if(row.landed_sha) {
+    const receipt=JSON.parse(row.landed_receipt??'null');
+    return receipt?.state==='passed'&&receipt.head===row.landed_sha&&receipt.tree===reservation.tree_sha
+      ? {state:'passed',replayed:true}:null;
+  }
+  const run=JSON.parse(row.integration);
+  try {
+    const reader=await read();
+    if(!reader?.inspect||!reader.inspectLanded)return {state:'pending',reason:'authenticated_reader_unavailable'};
+    const {inspect,inspectLanded}=reader;
+    const outcome=await reconcileGenerationLanding({db,owner,namespace,run,github:{inspect,inspectLanded},now,operation_id,
+      observation:{expires,clock}});
+    if(outcome?.state==='merged')return {state:'passed'};
+    return {state:'pending',reason:outcome?.state??'exact_observation_changed',
+      ...(outcome?.provider_state?{provider_state:outcome.provider_state}:{})};
+  } catch {
+    return {state:'pending',reason:'authenticated_reader_unavailable'};
+  }
+}
+
+export async function reserveLatestGenerationMerge({db,owner,namespace,run,grant,github,active,now,operation_id,observeLanded=false}) {
   if(!id(operation_id)||typeof active!=='function'||!await active())return null;
   const valid=await assessGenerationForMerge({db,owner,namespace,run,grant,github,now});
   if(!valid||!await active())return null;
   const observed=run.delivery_generation_advance;
   const record={...valid,reservation_id:operation_id,pr_number:run.pr_number,source_event:observed.event_id,
-    integration_version:run.version,checks:valid.checks.map(({context,app})=>({context,app:app??null})),reserved_at:now};
+    integration_version:run.version,checks:valid.checks.map(({context,app})=>({context,app:app??null})),reserved_at:now,
+    ...(observeLanded ? {landed_readback_until:now+landedObservationWindow}:{})};
   return await db.prepare(`INSERT INTO delivery_generation_merges(owner_id,namespace,repository,integration_id,generation_id,reservation_id,record)
     SELECT i.owner_id,i.namespace,h.repository,i.id,h.generation_id,?,?
     FROM integration_runs i JOIN delivery_generation_events h ON h.owner_id=i.owner_id AND h.namespace=i.namespace AND h.integration_id=i.id
@@ -87,7 +148,7 @@ export async function sendLatestGenerationMerge({db,owner,namespace,run,grant,gi
   return {state:'awaiting_merge_readback',generation_id:stored.generation_id,reservation_id};
 }
 
-export async function reconcileGenerationLanding({db,owner,namespace,run,github,now,operation_id}) {
+export async function reconcileGenerationLanding({db,owner,namespace,run,github,now,operation_id,observation}) {
   const observed=run?.delivery_generation_advance;
   if(namespace!=='live'||!id(operation_id)||!observed||observed.head!==run.head_sha||run.target!=='main'||
     run.pr_number!==observed.pr_number||run.repository!==observed.repository||!github?.inspect||!github.inspectLanded)return null;
@@ -110,13 +171,23 @@ export async function reconcileGenerationLanding({db,owner,namespace,run,github,
   const next={...run,version:run.version+1,state:'merged',evidence,landed_ci:landed,
     merge_attempt:{id:row.reservation_id,head_sha:observed.head,base_sha:observed.base_stop,checks:reservation.checks,status:'merged',method:'squash'},
     delivery_generation_landed:{generation_id:observed.generation_id,reservation_id:row.reservation_id,send_event:row.send_event,event_id:operation_id}};
-  const at=new Date(now).toISOString();
-  try{
-    return await db.prepare(`UPDATE integration_runs SET record=?,state='merged',version=version+1,updated_at=?,event=?
+  const finished=observation ? observation.clock():now;
+  if(!Number.isSafeInteger(finished)||finished<now||observation&&finished>=observation.expires)return null;
+  const at=new Date(finished).toISOString();
+  // Recheck the independently scoped subject after the remote reads. The
+  // existing landing trigger settles the immutable send exactly once.
+  const current=observation ? `AND EXISTS (SELECT 1 FROM delivery_generation_merges m
+    JOIN proposals p ON p.owner_id=i.owner_id AND p.namespace=i.namespace AND p.task_id=i.task_id
+    WHERE m.owner_id=i.owner_id AND m.namespace=i.namespace AND m.integration_id=i.id AND m.repository=?
+      AND m.send_event=? AND m.landed_sha IS NULL AND json_extract(m.record,'$.landed_readback_until')>?
+      AND ${currentObservationSubject})`:'';
+  try {
+    return await db.prepare(`UPDATE integration_runs AS i SET record=?,state='merged',version=version+1,updated_at=?,event=?
       WHERE owner_id=? AND namespace=? AND id=? AND version=? AND head_sha=? AND state IN ('checking','blocked','merge_ready')
-      AND json_extract(record,'$.delivery_generation_advance.event_id')=? RETURNING record`)
+      AND json_extract(record,'$.delivery_generation_advance.event_id')=? ${current} RETURNING record`)
       .bind(JSON.stringify(next),at,JSON.stringify({operation_id,kind:'landed_ci_observed',source:'github-readback',at,
-        head_sha:run.head_sha,pr_number:run.pr_number}),owner,namespace,run.id,run.version,run.head_sha,observed.event_id).first()?next:null;
+        head_sha:run.head_sha,pr_number:run.pr_number}),owner,namespace,run.id,run.version,run.head_sha,observed.event_id,
+        ...(observation?[run.repository,row.send_event,finished]:[])).first()?next:null;
   }catch (error){
     if(String(error).includes('Generation landing fence changed'))return null;
     throw error;

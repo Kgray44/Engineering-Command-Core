@@ -1,5 +1,6 @@
 import {mintLandedObservation} from './landed-observation.mjs';
 import {discoverGenerationWork,generationDiscoveryScope} from './delivery-generation-discovery.mjs';
+import {collectSentGenerationLanding} from './delivery-generation-merge.mjs';
 import {generationTransferOperation,generationTransferOperations} from './delivery-generation-worker.mjs';
 import { initialPublicationPaths, initialPublicationReceipt } from './initial-publication-scope.mjs';
 import { taskOperation } from './task-engine.mjs';
@@ -337,6 +338,14 @@ async function tickDelivery(context) {
   if (!access.automatic_delivery_enabled||namespace!=='live') return errors(403,'Autonomous delivery worker unavailable');
   const scoped=scopedDeliveryTasks(access,requested);
   if (scoped?.length===0 || Date.parse(access.automatic_delivery_since)>now) return success({step:null});
+  if (access.landed_collection_enabled===true && body.supports_delivery_generations===true &&
+      requested?.length===1 && Array.isArray(access.automatic_delivery_tasks) &&
+      access.automatic_delivery_tasks.length===1 && scoped?.length===1) {
+    const {inspect,inspectLanded}=github??{};
+    const observation=await collectSentGenerationLanding({db,owner,namespace,repository,taskId:scoped[0],
+      operation_id:body.operation_id,clock,read:async()=>({inspect,inspectLanded})});
+    if(observation)return success({step:observation.state==='passed'?'merged':observation.reason});
+  }
   const policy=await deliveryPolicy({...context,worker:false,body:{op:'delivery_policy'}});
   if (policy.status!==200) return policy;
   const {settings,capabilities}=policy.body;

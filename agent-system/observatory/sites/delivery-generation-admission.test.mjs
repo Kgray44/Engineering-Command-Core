@@ -1,5 +1,6 @@
 import {reserveLatestGenerationMerge,sendLatestGenerationMerge,reconcileGenerationLanding} from './delivery-generation-merge.mjs';
 import {readLandedCIReceipts} from './landed-ci-receipts.mjs';
+import {collectLandedObservation} from './landed-observation.mjs';
 import {discoverGenerationWork,generationDiscoveryScope} from './delivery-generation-discovery.mjs';
 import {integrationOperation} from './integration-runs.mjs';
 import {freezeGenerationProof,transferGenerationAdvance} from '../../../scripts/agent/ecc-generation-delivery.mjs';
@@ -15,7 +16,7 @@ for(const repeat of [false,true])test('current native CI generation: '+(repeat?'
   const {sqlite,DB:db}=openPartition(':memory:');
   t.after(()=>sqlite.close());
   applyMigrations(sqlite);
-  const now=1000, owner='owner', namespace='live',repository='Owner/Repository', uuid=()=>crypto.randomUUID(), sha=c=>c.repeat(40);
+  const now=1000, owner='owner', namespace='live',repository=repeat?'Kgray44/treasurehuntSoT':'Kgray44/Aetherwake', uuid=()=>crypto.randomUUID(), sha=c=>c.repeat(40);
   const task_id='task_'+uuid(), attempt_id='attempt_'+uuid(), initial_attempt='attempt_'+uuid(), integration_id=uuid(), policy_id=uuid();
   const head=sha('d'), parent=sha('b'), main=sha('a'), tree=sha('e'), attempt_session=uuid(), verifier_session=uuid(), review_id=uuid();
   const report_digest='a'.repeat(64), event_id=uuid();
@@ -466,11 +467,83 @@ for(const repeat of [false,true])test('current native CI generation: '+(repeat?'
   assert.equal(raced.filter(r=>r.body.step==='awaiting_merge_readback').length>=1,true);
   assert.equal(mergeWrites,1);
   assert.equal((await tick(githubMerge)).body.step,'awaiting_exact_landed_ci');
+  assert.equal((await tick({...githubMerge,inspect:()=>assert.fail('An older reservation has no independent window')},
+    {now:grant.expires_at+1,access:{...opts,merge_enabled:true,landed_collection_enabled:true}})).body.step,null);
   landedCorrect=true;
   assert.equal((await tick(githubMerge)).body.step,'merged');
   assert.equal((await tick(githubMerge)).body.step,null);
   assert.equal(mergeWrites,1);
   sqlite.exec('ROLLBACK TO dispatchedmerge; RELEASE dispatchedmerge');
+
+  {
+    // Only a sent reservation created with the collector enabled can outlive
+    // the mutation grant, through the owner endpoint or the exact worker poll.
+    sqlite.exec('SAVEPOINT independentlanding');
+    const late=grant.expires_at+1;
+    const readbackAccess={...opts,merge_enabled:true,landed_collection_enabled:true};
+    const expiredAccess={...readbackAccess,automatic_delivery_verifier_grant:{...grant,expires_at:late-1}};
+    const privateCollector=(overrides={})=>collectLandedObservation({db,owner,namespace,repository,enabled:true,
+      body:{integration_id,operation_id:uuid()},clock:()=>late,read:async()=>githubMerge,...overrides});
+    mergeWrites=0;
+    providerMerged=false;
+    landedCorrect=false;
+    const permit=await reserveLatestGenerationMerge({db,owner,namespace,run:observedNew,grant,
+      github:githubMerge,now,active:async()=>true,operation_id:uuid(),observeLanded:true});
+    assert.equal(permit.landed_readback_until,now+24*60*60_000);
+    const deniedReader=async()=>assert.fail('No provider read without a current exact sent reservation');
+    assert.equal((await privateCollector({read:deniedReader})).status,404,'an unsent reservation grants no observation');
+    assert.equal((await tick(githubMerge,{access:readbackAccess})).body.step,'awaiting_merge_readback');
+    assert.equal(mergeWrites,1);
+    assert.equal((await privateCollector({enabled:false,read:deniedReader})).status,403);
+    assert.equal((await privateCollector({owner:'another-owner',read:deniedReader})).status,404);
+    assert.equal((await privateCollector({repository:repeat?'Kgray44/Aetherwake':'Kgray44/treasurehuntSoT',read:deniedReader})).status,404);
+    assert.equal((await privateCollector({clock:()=>permit.landed_readback_until,read:deniedReader})).status,404);
+    assert.equal((await tick({...githubMerge,inspect:deniedReader},{now:late,access:{...expiredAccess,landed_collection_enabled:false}})).body.step,null);
+    assert.equal((await tick({...githubMerge,inspect:deniedReader},{now:late,access:expiredAccess},
+      {task_ids:['task_'+uuid()]})).body.step,null);
+    const pending=await privateCollector();
+    assert.equal(pending.body.state,'pending');
+    assert.equal(pending.body.reason,'awaiting_exact_landed_ci');
+    assert.equal(mergeWrites,1);
+
+    landedCorrect=true;
+    const expiredDuringRead=await privateCollector({clock:(()=>{
+      let calls=0;
+      return ()=>++calls===1?late:permit.landed_readback_until;
+    })()});
+    assert.equal(expiredDuringRead.body.state,'pending');
+    assert.equal(sqlite.prepare('SELECT landed_sha FROM delivery_generation_merges').get().landed_sha,null);
+
+    sqlite.exec('SAVEPOINT changedTask');
+    const changedDuringRead=await privateCollector({read:async()=>({...githubMerge,inspectLanded:async(...args)=>{
+      sqlite.prepare('UPDATE proposals SET version=version+1 WHERE task_id=?').run(task_id);
+      return githubMerge.inspectLanded(...args);
+    }})});
+    assert.equal(changedDuringRead.body.state,'pending');
+    assert.equal(sqlite.prepare('SELECT landed_sha FROM delivery_generation_merges').get().landed_sha,null);
+    sqlite.exec('ROLLBACK TO changedTask; RELEASE changedTask');
+
+    assert.equal((await tick({...githubMerge,inspect:deniedReader},{now:late,access:expiredAccess},
+      {supports_delivery_generations:false})).body.step,null);
+    assert.equal((await tick({...githubMerge,inspect:deniedReader},
+      {now:late,access:{...expiredAccess,automatic_delivery_tasks:null}})).body.step,null);
+    const unchangedTask=sqlite.prepare('SELECT * FROM proposals WHERE task_id=?').get(task_id);
+    const result=repeat
+      ? (await privateCollector()).body.state
+      : (await tick({...githubMerge,requestMerge:deniedReader},{now:late,access:expiredAccess})).body.step;
+    assert.equal(result,repeat?'passed':'merged');
+    assert.equal(mergeWrites,1);
+    assert.equal(sqlite.prepare('SELECT landed_sha FROM delivery_generation_merges').get().landed_sha,landedCommit);
+    const receipts = sqlite.prepare("SELECT count(*) AS total FROM integration_events WHERE integration_id=? AND json_extract(event,'$.kind')='landed_ci_observed'")
+      .get(integration_id);
+    assert.equal(receipts.total,1);
+    assert.deepEqual((await privateCollector({read:deniedReader})).body,{state:'passed',replayed:true});
+    assert.deepEqual(sqlite.prepare('SELECT * FROM proposals WHERE task_id=?').get(task_id),unchangedTask);
+    const visible=await readLandedCIReceipts({db,owner,namespace,repository,taskRows:sqlite.prepare('SELECT task_id,record,engine FROM proposals').all()});
+    assert.equal(visible.get(task_id).head,landedCommit);
+    assert.equal(visible.get(task_id).attempt_id,successor_id);
+    sqlite.exec('ROLLBACK TO independentlanding; RELEASE independentlanding');
+  }
   mergeWrites=0; providerMerged=false; landedCorrect=false;
   const mergeArgs={db,owner,namespace,run:observedNew,grant,github:githubMerge,active:async()=>true,now};
   const reserveNew=()=>reserveLatestGenerationMerge({...mergeArgs,operation_id:uuid()});
