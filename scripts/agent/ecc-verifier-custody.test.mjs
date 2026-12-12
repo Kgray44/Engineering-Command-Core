@@ -422,43 +422,6 @@ test('a native CI repair reaches independent review with the task and patch base
   assert.equal(passed.status,200,JSON.stringify(passed.body));
 });
 
-test('two verified Git continuations preserve their first-parent chain and fast-forward without force',async t=>{
-  const f=await fixture(t);
-  const published=f.revision;
-  const bare=join(f.targetRoot,'pr.git');
-  git(f.targetRoot,'init','--bare',bare);
-  const remote=pathToFileURL(bare).href, lane='aads/repair-pr/'+crypto.randomUUID(), ref='refs/heads/'+lane;
-  git(f.upstream,'push',remote,'refs/heads/main:refs/heads/main');
-  git(f.workspace,'push',remote,published+':'+ref);
-  await writeFile(join(f.workspace,'src/item.txt'),'first unfinished revision\n');
-  git(f.workspace,'commit','-am','first continuation');
-  const middle=git(f.workspace,'rev-parse','HEAD');
-  await writeFile(join(f.workspace,'src/item.txt'),'completed revision\n');
-  git(f.workspace,'commit','-am','second continuation');
-  const candidate=git(f.workspace,'rev-parse','HEAD');
-  const claim={...f.claim,purpose:'full',revision:candidate,base_revision:middle,published_binding:{head_sha:published}};
-  const snapshot=await prepareVerifierCustody({...f.options,claim});
-  const read=args=>Promise.resolve(git(snapshot.cwd,...args));
-  const opts={branch:lane,prior:published,candidate,expectedTree:snapshot.tree,remote,read,chain:[middle,candidate],
-    authorize:async()=>true,publish:async()=>assert.fail('no non-atomic fallback'),
-    publishExact:async ({prior,candidate})=>{
-      assert.equal(git(bare,'rev-parse',ref),prior);
-      git(snapshot.cwd,'push',remote,candidate+':refs/heads/frozen');
-      assert.equal(git(bare,'merge-base','--is-ancestor',prior,candidate),'');
-      git(bare,'update-ref',ref,candidate,prior);
-    }};
-  assert.equal(git(bare,'rev-parse',ref),published);
-  const forged={...opts,chain:[f.base,candidate],publishExact:async()=>assert.fail('forged lineage must not push')};
-  assert.equal((await advanceReviewedPullHead(forged)).status,'failed');
-  const drift={...opts,read:async args=>args[0]==='ls-remote'?middle+'\t'+ref:read(args),
-    publishExact:async()=>assert.fail('a moved PR must not push')};
-  assert.equal((await advanceReviewedPullHead(drift)).status,'failed');
-  assert.equal(git(bare,'rev-parse',ref),published);
-  assert.equal((await advanceReviewedPullHead(opts)).status,'submitted');
-  assert.equal(git(bare,'rev-parse',ref),candidate);
-  assert.deepEqual(git(bare,'rev-list','--reverse','--first-parent',published+'..'+candidate).split(/\r?\n/),[middle,candidate]);
-});
-
 test('ordinary Verifier continuation retains the authenticated original baseline in bounded custody', async t=>{
   const f=await fixture(t);
   const voyage='Kgray44/treasurehuntSoT';
@@ -518,4 +481,45 @@ test('ordinary continuation rejects malformed, missing, unrelated or newer origi
     await assert.rejects(prepareVerifierCustody({...f.options,claim}),/ancestry|Git/i);
   }
   assert.equal(git(f.workspace,'remote','get-url','origin'),'https://github.com/'+repository+'.git');
+});
+
+test('two verified Git continuations preserve their first-parent chain and fast-forward without force',async t=>{
+  const f=await fixture(t);
+  const published=f.revision;
+  const bare=join(f.targetRoot,'pr.git');
+  git(f.targetRoot,'init','--bare',bare);
+  const remote=pathToFileURL(bare).href, lane='aads/repair-pr/'+crypto.randomUUID(), ref='refs/heads/'+lane;
+  git(f.upstream,'push',remote,'refs/heads/main:refs/heads/main');
+  git(f.workspace,'push',remote,published+':'+ref);
+  await writeFile(join(f.workspace,'src/item.txt'),'first unfinished revision\n');
+  git(f.workspace,'commit','-am','first continuation');
+  const middle=git(f.workspace,'rev-parse','HEAD');
+  await writeFile(join(f.workspace,'src/item.txt'),'completed revision\n');
+  git(f.workspace,'commit','-am','second continuation');
+  const candidate=git(f.workspace,'rev-parse','HEAD');
+  const claim={...f.claim,purpose:'full',revision:candidate,base_revision:middle,
+    task_base_revision:f.base,published_binding:{head_sha:published}};
+  const snapshot=await prepareVerifierCustody({...f.options,claim});
+  assert.equal((await readFile(join(snapshot.cwd,'.git','shallow'),'utf8')).trim(),f.base);
+  assert.equal(git(snapshot.cwd,'show',f.base+':src/item.txt'),'base');
+  await assert.rejects(prepareVerifierCustody({...f.options,claim:{...claim,published_binding:{head_sha:middle}}}),/seal/i);
+  const read=args=>Promise.resolve(git(snapshot.cwd,...args));
+  const opts={branch:lane,prior:published,candidate,expectedTree:snapshot.tree,remote,read,chain:[middle,candidate],
+    authorize:async()=>true,publish:async()=>assert.fail('no non-atomic fallback'),
+    publishExact:async ({prior,candidate})=>{
+      assert.equal(git(bare,'rev-parse',ref),prior);
+      git(snapshot.cwd,'push',remote,candidate+':refs/heads/frozen');
+      assert.equal(git(bare,'merge-base','--is-ancestor',prior,candidate),'');
+      git(bare,'update-ref',ref,candidate,prior);
+    }};
+  assert.equal(git(bare,'rev-parse',ref),published);
+  const forged={...opts,chain:[f.base,candidate],publishExact:async()=>assert.fail('forged lineage must not push')};
+  assert.equal((await advanceReviewedPullHead(forged)).status,'failed');
+  const drift={...opts,read:async args=>args[0]==='ls-remote'?middle+'\t'+ref:read(args),
+    publishExact:async()=>assert.fail('a moved PR must not push')};
+  assert.equal((await advanceReviewedPullHead(drift)).status,'failed');
+  assert.equal(git(bare,'rev-parse',ref),published);
+  assert.equal((await advanceReviewedPullHead(opts)).status,'submitted');
+  assert.equal(git(bare,'rev-parse',ref),candidate);
+  assert.deepEqual(git(bare,'rev-list','--reverse','--first-parent',published+'..'+candidate).split(/\r?\n/),[middle,candidate]);
 });

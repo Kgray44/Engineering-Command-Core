@@ -178,16 +178,17 @@ function custodyHistory(claim) {
     return {history_base_revision:original,ci_failed_revision:failed};
   }
   const anchor=claim.published_binding?.head_sha;
-  if(anchor!==undefined&&anchor!==claim.revision&&anchor!==claim.base_revision) {
-    if(!exact(anchor)||claim.purpose!=='full')throw Error('Verifier published ancestry is invalid');
+  if(anchor!==undefined && !exact(anchor)) throw Error('Verifier published ancestry is invalid');
+  if(anchor!==undefined && anchor!==claim.revision && anchor!==claim.base_revision) {
+    if(claim.purpose!=='full') throw Error('Verifier published ancestry is invalid');
     return {history_base_revision:original??anchor,pr_anchor_revision:anchor};
   }
   return original!==undefined && original!==claim.base_revision ? {history_base_revision:original} : {};
 }
 
 async function verifyHistory(git,cwd,identity) {
-  const {base_revision:base,revision,history_base_revision:original,ci_failed_revision,pr_anchor_revision}=identity;
-  const anchor=ci_failed_revision??pr_anchor_revision;
+  const {base_revision:base,revision,history_base_revision:original}=identity;
+  const anchor=identity.ci_failed_revision??identity.pr_anchor_revision;
   if(original!==undefined) {
     await git(cwd,['merge-base','--is-ancestor',original,anchor??base]);
     if(anchor!==undefined) await git(cwd,['merge-base','--is-ancestor',anchor,base]);
@@ -260,10 +261,10 @@ export async function readVerifierDeliveryObjects({targetRoot,application,reposi
   const cwd=await safeDir(join(home,'checkout'));
   const gitDir=await safeDir(join(cwd,'.git'));
   const boundary=prior.history_base_revision??claim.base_revision;
-  const anchor=prior.ci_failed_revision??prior.pr_anchor_revision;
+  const anchors=[prior.ci_failed_revision,prior.pr_anchor_revision].filter(value=>value!==undefined);
   if(!sha.test(boundary) || (prior.history_base_revision!==undefined && (typeof prior.history_base_revision!=='string'||boundary===claim.revision)) ||
-      (prior.ci_failed_revision!==undefined&&prior.pr_anchor_revision!==undefined) ||
-      (anchor!==undefined&&(prior.history_base_revision===undefined||typeof anchor!=='string'||!sha.test(anchor)||anchor===claim.revision)) ||
+      anchors.length>1 || anchors.some(anchor=>prior.history_base_revision===undefined ||
+        typeof anchor!=='string'||!sha.test(anchor)||anchor===claim.revision) ||
       await metadata(join(gitDir,'HEAD'),1024)!==claim.revision||
       await metadata(join(gitDir,'shallow'),4096)!==boundary||
       !await standaloneObjects(gitDir)) throw Error('Verifier delivery requires independent exact Git objects');
