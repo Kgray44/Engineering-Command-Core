@@ -373,7 +373,10 @@ test('Ask presents each active Task and follows a failure using refreshed Task r
     event:{operation_id:crypto.randomUUID(),at,kind:state==='failed'?'failed':'started',state}});
   const insert=part.sqlite.prepare('INSERT INTO proposals (owner_id,namespace,task_id,created_at,record,engine) VALUES (?,?,?,?,?,?)');
   ids.forEach((id,i)=>insert.run(owner,'live',id,at,JSON.stringify({title:names[i]+' — continuation',repository,state:'running'}),lifecycle('running')));
+  let openPlan={clarification:'subject',clarificationOptions:[],reads:[]};
   const provider=createMockProvider(({schemaName,input,sources})=>{
+    if(schemaName==='INT_08_plan'&&input.context.task) return {output:{data:{depth:'brief',cards:false,
+      ...openPlan},refs:[]}};
     if(schemaName==='INT_08_plan') return {output:{data:{depth:'brief',cards:false,
       clarification:input.history.length?'failure':'none',clarificationOptions:[],
       reads:input.history.length?[]:[
@@ -411,6 +414,15 @@ test('Ask presents each active Task and follows a failure using refreshed Task r
   const ambiguous=(await ask({question:'Which one got stopped by an error?',history,workspaceView:'tasks'})).body;
   assert.equal(ambiguous.presentation.heading,'Which failed Task?');
   assert.equal(ambiguous.presentation.visual.groups[0].items.length,2);
+  const opened=(await ask({question:'What did this attempt run into?',workspaceView:'tasks',taskId:ids[2]})).body;
+  assert.equal(opened.state,'READY',JSON.stringify(opened));
+  assert.equal(opened.presentation.reply.answer,'Checkout could not resolve the pinned baseline.');
+  assert.deepEqual(opened.sources.filter(source=>source.type==='task').map(source=>source.canonicalId),[ids[2]]);
+  openPlan={clarification:'none',clarificationOptions:[],
+    reads:[{view:'run',scope:'context',project:'',target:'',phase:0,query:''}]};
+  const unresolved=(await ask({question:'Can you tell why this run stopped?',workspaceView:'tasks',taskId:ids[2]})).body;
+  assert.equal(unresolved.presentation.reply.answer,'Checkout could not resolve the pinned baseline.');
+  assert.deepEqual(unresolved.sources.filter(source=>source.type==='task').map(source=>source.canonicalId),[ids[2]]);
 });
 
 test('Ask preserves a pull request answer with a note when its records change during generation', async t=>{
