@@ -66,8 +66,41 @@ test('workspace navigation preserves authorized context across search, history a
   assert.equal(await page.getByRole('link',{name:/Read exact browser receipt/}).count(),1);
 
   await page.getByRole('button',{name:'Collapse sidebar'}).click();
+  await page.goto(stage.origin+'/#settings/general');
+  const hydrated = page.waitForResponse(response=>new URL(response.url()).pathname==='/api/settings' && response.request().method()==='GET');
   await page.reload();
-  await page.getByRole('button',{name:'Expand sidebar'}).waitFor();
+  assert.equal((await hydrated).status(),200);
+  await page.getByLabel('Panel density').waitFor();
+  const rail = page.getByRole('button',{name:'Expand sidebar',exact:true});
+  assert.equal(await rail.count(),1,'The explicit rail choice survives Settings hydration');
+  const sidebar = page.getByRole('combobox',{name:/^Sidebar\b/});
+  assert.equal(await sidebar.inputValue(),'compact');
+  // Refreshing or saving unrelated settings must not take over the browser rail.
+  await page.getByLabel('Panel density').selectOption('compact');
+  await page.getByRole('button',{name:'Save changes'}).click();
+  await page.getByText('Settings saved.',{exact:true}).waitFor();
+  assert.equal(await rail.count(),1);
+  await page.getByRole('button',{name:'Refresh settings'}).click();
+  await page.getByText('Settings refreshed.',{exact:true}).waitFor();
+  assert.equal(await rail.count(),1);
+  // A successful explicit Settings change is authoritative on this browser too.
+  await sidebar.selectOption('expanded');
+  await page.getByRole('button',{name:'Save changes'}).click();
+  await page.getByText('Settings saved.',{exact:true}).waitFor();
+  await page.getByRole('button',{name:'Collapse sidebar',exact:true}).waitFor();
+  await page.reload();
+  await sidebar.waitFor();
+  assert.equal(await sidebar.inputValue(),'expanded');
+  assert.equal(await page.getByRole('button',{name:'Collapse sidebar',exact:true}).count(),1);
+  await sidebar.selectOption('compact');
+  await page.getByRole('button',{name:'Save changes'}).click();
+  await page.getByText('Settings saved.',{exact:true}).waitFor();
+  assert.equal((await stage.run('/api/settings')).body.preferences.values.sidebar,'compact');
+  await rail.waitFor();
+  await page.getByRole('button',{name:'Restore defaults'}).click();
+  await page.getByRole('button',{name:'Confirm restore'}).click();
+  await page.getByText('Category defaults restored.',{exact:true}).waitFor();
+  await page.getByRole('button',{name:'Collapse sidebar',exact:true}).waitFor();
   await page.setViewportSize({width:390,height:844});
   await page.getByRole('button',{name:'Open workspace navigation'}).click();
   await page.getByRole('navigation',{name:'Workspace navigation'}).getByRole('button',{name:'Projects',exact:true}).click();

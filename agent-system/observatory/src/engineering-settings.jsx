@@ -304,7 +304,7 @@ function CustomProjectTemplates({ templates, busy, onSave }) {
   </section>;
 }
 
-export function EngineeringSettings({ category, headers, settings, onSettings, github, dispatch, worker, execution, engine, demo, telemetryRecovery, Panel }) {
+export function EngineeringSettings({ category, headers, settings, onSettings, sidebarPreference, github, dispatch, worker, execution, engine, demo, telemetryRecovery, Panel }) {
   const reduced = useReducedMotion();
   const tileLayout = useRef(null);
   const active = categories.find(([id]) => id === category);
@@ -314,7 +314,9 @@ export function EngineeringSettings({ category, headers, settings, onSettings, g
   const [confirmReset, setConfirmReset] = useState(false);
   const fields = Object.entries(preferenceFields).filter(([, field]) => field.category === category);
   const saved = settings?.preferences;
-  const dirty = fields.some(([key]) => draft[key] !== undefined && draft[key] !== saved?.values[key]);
+  const currentValue = key => key === 'sidebar' ? (sidebarPreference ?? saved?.values[key]) : saved?.values[key];
+  const changed = key => draft[key] !== undefined && draft[key] !== currentValue(key);
+  const dirty = fields.some(([key]) => changed(key));
   useEffect(() => { setDraft({}); setMessage(''); setConfirmReset(false); }, [category]);
   async function update(op, customTemplates) {
     if (!saved || busy) return;
@@ -322,12 +324,13 @@ export function EngineeringSettings({ category, headers, settings, onSettings, g
     setMessage('');
     setConfirmReset(false);
     try {
-      const values = customTemplates ? { project_templates: customTemplates } : Object.fromEntries(fields.filter(([key]) => draft[key] !== undefined && saved.values[key] !== draft[key])
+      const values = customTemplates ? { project_templates: customTemplates } : Object.fromEntries(fields.filter(([key]) => changed(key))
         .map(([key]) => [key, draft[key]]));
+      const keys = op === 'save' ? Object.keys(values) : fields.map(([key]) => key);
       const result = await settingsRequest(headers, { op, expected_version: saved.version,
-        ...(op === 'save' ? { values } : { keys: fields.map(([key]) => key) }) });
+        ...(op === 'save' ? { values } : { keys }) });
       onSettings({ ...settings, preferences: result.preferences,
-        audit: [result.preferences, ...settings.audit].slice(0, 15) });
+        audit: [result.preferences, ...settings.audit].slice(0, 15) }, { sidebarChanged:keys.includes('sidebar') });
       if (!customTemplates) setDraft({});
       setMessage(customTemplates ? 'Custom templates saved.' : op === 'save' ? 'Settings saved.' : 'Category defaults restored.');
       return true;
@@ -381,7 +384,7 @@ export function EngineeringSettings({ category, headers, settings, onSettings, g
     {category === 'data' && settings && <DataChecks headers={headers} revision={settings.revision}/>}
     {settings && fields.length > 0 && <form className="form settings-preferences" onSubmit={event => { event.preventDefault(); if (dirty) update('save'); }}>
       {fields.map(([key, field]) => <label key={key}>{field.label}
-        <select value={draft[key] ?? saved.values[key]} onChange={event => setDraft({ ...draft, [key]: event.target.value })}>
+        <select value={draft[key] ?? currentValue(key)} onChange={event => setDraft({ ...draft, [key]: event.target.value })}>
           {Object.entries(field.choices).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>
       </label>)}

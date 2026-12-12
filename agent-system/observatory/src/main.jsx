@@ -31,7 +31,7 @@ import {readTaskScope,TaskScopeFields,TaskScopeSummary} from './task-scope.jsx';
 import {parseVerifierHref,verifierRunHref,verifierTaskHref} from './verifier-routes.mjs';
 import {intelligenceActions} from './intelligence-navigation.mjs';
 import {TaskIntelligence} from './task-intelligence.jsx';
-import {WorkspaceSearch, WorkspaceSidebar, WorkspaceToolbar, workspaceDestination, workspaceNavigation} from './workspace-shell.jsx';
+import {WorkspaceSearch, WorkspaceSidebar, WorkspaceToolbar, readSidebarOverride, persistSidebarOverride, workspaceDestination, workspaceNavigation} from './workspace-shell.jsx';
 import {workspaceSearchIndex} from './workspace-search.mjs';
 import {OperationsDashboard} from './operations-dashboard.jsx';
 import './styles.css';
@@ -151,6 +151,13 @@ const verifierRoute=parseVerifierHref(routeHash);
 const [application,setApplication]=useState(null);
 const [settings,setSettings]=useState(null);
 const preference=settings?.preferences.values??defaultPreferences;
+const [sidebarOverride,setSidebarOverride]=useState(readSidebarOverride);
+const sidebarPreference=sidebarOverride??preference.sidebar;
+const updateSidebarOverride=value=>{setSidebarOverride(value);persistSidebarOverride(value);};
+const acceptSettings=(result,{sidebarChanged=false}={})=>{
+  setSettings(current=>(current?.preferences.version??-1)>result.preferences.version?current:result);
+  if(sidebarChanged) updateSidebarOverride(null);
+};
 const [settingsError,setSettingsError]=useState('');
 const [settingsRefresh,setSettingsRefresh]=useState(0);
 const siteApplication=application?.id??document.documentElement.dataset.engineeringApplication;
@@ -210,7 +217,7 @@ useEffect(()=>{
   setSettingsError('');
   loadEngineeringSettings().then(({settingsRequest})=>settingsRequest(verificationHeaders,undefined,request.signal)).then(result=>{
     if(request.signal.aborted) return;
-    setSettings(result);
+    acceptSettings(result);
     const landing=result.preferences.values.landing_page;
     if(!startedAt&&window.location.hash===startedAt&&landing!=='overview'&&workspaceDestination[landing]) {
       window.location.replace(workspaceDestination[landing]);
@@ -598,7 +605,7 @@ return <div className="app-shell ecc-shell" data-workspace={activeNavigation} da
   event.preventDefault();
   document.getElementById('main-workspace')?.focus();
 }}>Skip to workspace</a>
-<WorkspaceSidebar active={activeNavigation} navigate={navigate} attention={work.issues} preference={settings?.preferences.values.sidebar}/>
+<WorkspaceSidebar active={activeNavigation} navigate={navigate} attention={work.issues} preference={sidebarPreference} onToggle={updateSidebarOverride}/>
 <main className="main ecc-main" id="main-workspace" tabIndex={-1}>
 <WorkspaceToolbar breadcrumbs={crumbs} repository={repository} application={application} headers={verificationHeaders} demo={demo} feedStatus={feedStatus}
   refreshedAt={refreshedAt} revision={revision} onMode={setMode} onRefresh={refreshWorkspace}
@@ -844,7 +851,7 @@ return <div className="app-shell ecc-shell" data-workspace={activeNavigation} da
 {page==='settings'&&<Suspense fallback={<p role="status">Loading Settings…</p>}>
   {settingsError&&<p className="notice" role="status">{settingsError}</p>}
   <EngineeringSettings category={settingsRoute?.[1]} headers={verificationHeaders} settings={settings}
-    onSettings={setSettings} github={github} dispatch={dispatchStatus} worker={engine.workerDispatch}
+    onSettings={acceptSettings} sidebarPreference={sidebarPreference} github={github} dispatch={dispatchStatus} worker={engine.workerDispatch}
     execution={execution} engine={engine} demo={demo} Panel={Panel}
     telemetryRecovery={!demo&&proposals&&<ExecutionFeed headers={verificationHeaders} onRefresh={()=>refresh(false)}
       automatic={telemetryScope?automaticTelemetry:null}/>}/>
