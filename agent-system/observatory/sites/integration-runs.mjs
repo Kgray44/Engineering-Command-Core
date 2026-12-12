@@ -122,6 +122,13 @@ export function integrationAccess(env, owner, namespace) {
     ...(namespace === 'live' && env.OBSERVATORY_INTEGRATION_SOURCE_REPAIR_OWNER_ID === owner ? { repair_enabled: true } : {}) };
 }
 
+// Command Core strips GitHub write credentials for UI and Verifier calls.
+// This internal metadata is only used for preferences and Verifier policy.
+export function reviewDeliveryAccess(env,owner,namespace) {
+  return namespace==='live' && owner===env.OBSERVATORY_TASK_ENGINE_OWNER_ID && env.deliveryPolicyMetadata
+    ? env.deliveryPolicyMetadata : integrationAccess(env,owner,namespace);
+}
+
 function acceptedCandidate(row, repository) {
   if (!row?.engine) return null;
   const task = JSON.parse(row.record);
