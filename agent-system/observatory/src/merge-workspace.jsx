@@ -29,8 +29,8 @@ export function TaskDeliveryDefaults() {
   return <DeliveryPolicyPreview request={policyRequest}/>;
 }
 
-export function TaskProfileDeliverySettings() {
-  return <DeliverySettings request={policyRequest}/>;
+export function TaskProfileDeliverySettings({taskId}) {
+  return <DeliverySettings request={policyRequest} taskId={taskId}/>;
 }
 
 export function useIntegrationRuns(headers, enabled, taskId) {

@@ -43,6 +43,7 @@ test('delivery preferences default on and persist independently on the Merge pag
   const preview=composer.getByRole('region',{name:'Delivery defaults'});
   await preview.getByText('Inherits repository defaults.',{exact:false}).waitFor();
   assert.equal(await preview.getByText('On · unavailable',{exact:true}).count(),3);
+  await preview.getByText('Automatic delivery is not configured for this repository.',{exact:false}).waitFor();
   const title=composer.getByLabel('Task title');
   await title.fill('Preserve the active Task draft');
   if(capture) await preview.screenshot({path:join(capture,'composer-defaults-mobile.png'),animations:'disabled'});
@@ -76,9 +77,12 @@ test('delivery preferences default on and persist independently on the Merge pag
   assert.equal(await merge.isChecked(),false);
   assert.equal(await completion.isChecked(),true);
   const persisted=await stage.run('/api/integrations/v1?delivery_policy');
-  assert.deepEqual(persisted,{status:200,body:{version:1,
+  const {readiness,...savedPolicy}=persisted.body;
+  assert.deepEqual({status:persisted.status,body:savedPolicy},{status:200,body:{version:1,
     settings:{auto_ci:true,auto_pr:true,auto_merge:false,pre_pr_completion_check:true},
     capabilities:{ci:false,pr:true,merge:false}}});
+  assert.deepEqual(readiness,{scope:'repository',state:'held',reason:'automatic_delivery_unconfigured'});
+  await page.getByText('Automatic delivery is not configured for this repository.',{exact:false}).waitFor();
   await composer.setViewportSize({width:1280,height:900});
   await openComposer();
   await preview.getByText('Eligible Tasks with an active publication grant get a focused completion check before their pull request.',{exact:false}).waitFor();
