@@ -95,17 +95,17 @@ function duration(start, end, now) {
   return Number.isFinite(first) && last >= first && last <= now ? last - first : null;
 }
 
-function dailyTrends(now, recordsKnown, {tasks, attempts, evidence, pulls, merged, ci}, {pullCreated, pullMerged, ciCreated}) {
+function dailyTrends(now, dayCount, recordsKnown, {tasks, attempts, evidence, pulls, merged, ci}, {pullCreated, pullMerged, ciCreated}) {
   const endDate = Math.floor(now / DAY_MS);
-  const days = Array.from({length:14}, (_, index) => ({
-    date: new Date((endDate - 13 + index) * DAY_MS).toISOString().slice(0, 10),
+  const days = Array.from({length:dayCount}, (_, index) => ({
+    date: new Date((endDate - dayCount + 1 + index) * DAY_MS).toISOString().slice(0, 10),
     tasks: recordsKnown ? 0 : null, attempts: recordsKnown ? 0 : null, evidence: recordsKnown ? 0 : null,
     prsCreated: pullCreated ? 0 : null, prsMerged: pullMerged ? 0 : null,
     ciRuns: ciCreated ? 0 : null, ciSucceeded: ciCreated ? 0 : null, ciFailed: ciCreated ? 0 : null,
   }));
   const add = (key, value) => {
     const timestamp = time(value);
-    const day = days[Math.floor(timestamp / DAY_MS) - (endDate - 13)];
+    const day = days[Math.floor(timestamp / DAY_MS) - (endDate - dayCount + 1)];
     if (typeof day?.[key] === 'number' && timestamp <= now) day[key]++;
   };
   for (const task of tasks) add('tasks', task.created_at);
@@ -176,10 +176,11 @@ function summarizeMetrics(records, events) {
 }
 
 /** A summary of the received projection and bounded GitHub collections. */
-export function buildEngineeringAnalytics({records, events, github, sessionBindings = [], experimentPairs = [], now = Date.now()} = {}) {
+export function buildEngineeringAnalytics({records, events, github, sessionBindings = [], experimentPairs = [], now = Date.now(), daysInTrend = 14} = {}) {
   const cutoff = new Date(now).getTime();
   if (!Number.isFinite(cutoff)) throw new RangeError('Invalid analytics clock');
 
+  if (!Number.isInteger(daysInTrend) || daysInTrend < 1 || daysInTrend > 90) throw new RangeError('Invalid analytics duration');
   const recordSource = Array.isArray(records);
   const traceSource = Array.isArray(events);
   const recordData = unique(recordSource ? records : [], record => typeof record.id === 'string' && record.id ?
@@ -216,7 +217,7 @@ export function buildEngineeringAnalytics({records, events, github, sessionBindi
   const pullMerged = pulls.status !== 'unavailable' && (!pulls.items.length ||
     (mergedKnown > 0 && (!merged.length || mergedDated > 0)));
   const ciCreated = ci.status !== 'unavailable' && (!ci.items.length || ciDated > 0);
-  const days = dailyTrends(cutoff, recordSource, {tasks, attempts, evidence, pulls, merged, ci}, {pullCreated, pullMerged, ciCreated});
+  const days = dailyTrends(cutoff, daysInTrend, recordSource, {tasks, attempts, evidence, pulls, merged, ci}, {pullCreated, pullMerged, ciCreated});
   const timeline = traceTimeline(eventData.items);
   const complete = timeline.spans.filter(span => span.complete);
   const spanCounts = counts(complete, span => span.phase);

@@ -1,10 +1,13 @@
 import { DeliveryPolicyPreview, DeliverySettings } from './delivery-settings.jsx';
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { GitMerge, GitPullRequest, RefreshCw } from 'lucide-react';
 import { motion, useReducedMotion } from 'motion/react';
 import { taskHref } from './task-workspace.mjs';
-import { integrationLogFact, integrationWorkflowTiming } from './integration-analytics.mjs';
+import { integrationLogFact, integrationMilestones, integrationWorkflowTiming } from './integration-analytics.mjs';
 import { codexThreadHref } from './task-engine-client.mjs';
+import { activityHref } from './github-activity.mjs';
+import { LandedCIEvidence } from './landed-ci-evidence.jsx';
+import { ExactValue, OperationalSections, OperationsSearch, operationDate } from './operations-controls.jsx';
 
 const endpoint = '/api/integrations/v1';
 const empty = { access: {}, runs: [], loading: true };
@@ -12,6 +15,35 @@ const labels = {
   awaiting_pr: 'Awaiting pull request', checking: 'Checking', blocked: 'Blocked', repairing: 'Repairing',
   merge_ready: 'Merge ready', merged: 'Merged into main', deployed: 'Deployed',
 };
+const integrationSections = [
+  ['overview', 'Overview'], ['source', 'Source & checks'], ['repair', 'Repair history'], ['history', 'Audit history'],
+];
+const activeIntegration = run => !run.stopped && ['awaiting_pr', 'checking', 'repairing', 'merge_ready'].includes(run.state);
+const operationLabel = value => String(value ?? 'Unavailable').replaceAll('_', ' ');
+const postedAt = run => run.updated_at ?? run.evidence?.observed_at ?? run.created_at;
+
+function integrationRoute(task, run, view) {
+  const query = new URLSearchParams();
+  if (task) query.set('task', task);
+  if (run) query.set('run', run);
+  if (view && view !== 'runs') query.set('view', view);
+  return '#merge' + (query.size ? '?' + query : '');
+}
+
+function DeliveryProgress({ run }) {
+  const milestones = integrationMilestones(run);
+  const stages = [
+    ['Accepted Task', milestones.acceptedAt && operationDate(milestones.acceptedAt)],
+    ['Candidate', run.head_sha && 'Exact revision recorded'],
+    ['Pull request', milestones.prCreatedAt ? operationDate(milestones.prCreatedAt) : run.pr_number && 'PR #' + run.pr_number],
+    ['Required checks', run.evidence?.checks?.length ? run.evidence.checks.length + ' observed' : null],
+    ['Protected integration', milestones.mergedAt ? operationDate(milestones.mergedAt) : run.merge_attempt && operationLabel(run.merge_attempt.status)],
+    ['Native post-merge CI', run.landed_ci && operationLabel(run.landed_ci.state)],
+  ];
+  return <ol className="ops-stage-list" aria-label="Recorded delivery milestones">{stages.map(([label, result]) => <li key={label} data-recorded={Boolean(result)}>
+    <strong>{label}</strong><small>{result || 'No receipt recorded'}</small>
+  </li>)}</ol>;
+}
 
 async function integrationRequest(headers, search = '', body) {
   const response = await fetch(endpoint + search, {
@@ -58,25 +90,32 @@ export function IntegrationTaskStatus({ runs, loading, error, attemptId, taskId 
     <strong>{loading ? 'Loading merge status' : error ? 'Merge status unavailable' : labels[run?.state] ?? 'Merge not requested'}</strong>
     {run?.evidence?.merged_sha && <code className="integration-sha">{run.evidence.merged_sha}</code>}
     {run?.landed_ci && <span>Post-merge CI: {run.landed_ci.state}</span>}
-    <a href={'#merge?task=' + encodeURIComponent(taskId)}>Open Merge Workspace</a>
+    <a href={integrationRoute(taskId, run?.id)}>Open Merge Workspace</a>
   </div>;
 }
 
 function Revisions({ run }) {
   return <dl className="integration-revisions">
-    {run.original_head_sha && <div><dt>Original head</dt><dd><code>{run.original_head_sha}</code></dd></div>}
-    <div><dt>Source head</dt><dd><code>{run.head_sha}</code></dd></div>
+    {run.original_head_sha && <div><dt>Original head</dt><dd><ExactValue value={run.original_head_sha}/></dd></div>}
+    <div><dt>Source head</dt><dd><ExactValue value={run.head_sha}/></dd></div>
     {run.evidence?.observed_head && run.evidence.observed_head !== run.head_sha &&
-      <div><dt>Current PR head</dt><dd><code>{run.evidence.observed_head}</code></dd></div>}
-    {run.task?.parent_sha && <div><dt>Candidate parent</dt><dd><code>{run.task.parent_sha}</code></dd></div>}
-    <div><dt>Target main</dt><dd><code>{run.evidence?.base_sha ?? 'Awaiting GitHub evidence'}</code></dd></div>
-    {run.evidence?.merged_sha && <div><dt>Verified merge</dt><dd><code>{run.evidence.merged_sha}</code></dd></div>}
+      <div><dt>Current PR head</dt><dd><ExactValue value={run.evidence.observed_head}/></dd></div>}
+    {run.task?.parent_sha && <div><dt>Candidate parent</dt><dd><ExactValue value={run.task.parent_sha}/></dd></div>}
+    <div><dt>Target main</dt><dd>{run.evidence?.base_sha ? <ExactValue value={run.evidence.base_sha}/> : 'Awaiting GitHub evidence'}</dd></div>
+    {run.evidence?.merged_sha && <div><dt>Verified merge</dt><dd><ExactValue value={run.evidence.merged_sha}/></dd></div>}
   </dl>;
 }
 
-export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, demo }) {
+export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, initialRun, initialView, demo, defaultRepairLimit = '3', defaultReadiness = 'all', tasks = acceptedTasks }) {
+  const view = initialView === 'settings' || initialView === 'start' ? initialView : 'runs';
   const [mode, setMode] = useState(initialTask ? 'task' : 'pr');
-  const [selected, setSelected] = useState(null);
+  const [selected, setSelected] = useState(initialRun || null);
+  const [section, setSection] = useState('overview');
+  const [query, setQuery] = useState('');
+  const [filter, setStateFilter] = useState(null);
+  const readyState = defaultReadiness === 'all' ? '' : defaultReadiness;
+  const stateFilter = filter ?? readyState;
+  const detailHeading = useRef(null);
   const [detail, setDetail] = useState(null);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState('');
@@ -85,6 +124,13 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
   const reduce = useReducedMotion();
   const { runs, access, loading, error, reload } = useIntegrationRuns(headers, !demo);
   const verification = headers?.['x-observatory-verification'];
+  const taskNames = useMemo(() => new Map(tasks.map(task => [task.id, task.title])), [tasks]);
+  const latestForTask = initialTask ? runs.find(run => run.task?.id === initialTask)?.id : null;
+  useEffect(() => {
+    setSelected(initialRun || latestForTask || null);
+    setConfirm(false);
+    setSection('overview');
+  }, [initialRun, latestForTask]);
   useEffect(() => {
     if (!selected) return;
     let active = true;
@@ -96,6 +142,24 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
     return () => { active = false; };
   }, [selected, verification, runs]);
   const run = detail?.run.id === selected ? detail.run : runs.find(item => item.id === selected);
+  const runId = run?.id;
+  useEffect(() => {
+    if (runId && view === 'runs' && window.matchMedia('(max-width: 820px)').matches) {
+      detailHeading.current?.focus({ preventScroll: true });
+      detailHeading.current?.scrollIntoView({ block: 'start' });
+    }
+  }, [runId, view]);
+  const visibleRuns = runs.map(item => item.id === run?.id ? run : item).filter(item =>
+    (!stateFilter || item.state === stateFilter || (stateFilter === 'merged' && item.state === 'deployed')) && [
+      item.id, item.repository, item.task?.id, taskNames.get(item.task?.id), item.pr_number && '#' + item.pr_number,
+      item.head_sha, labels[item.state], item.evidence?.reason,
+    ].filter(Boolean).join(' ').toLowerCase().includes(query.trim().toLowerCase()));
+  const selectRun = id => {
+    setConfirm(false);
+    setSection('overview');
+    setSelected(id);
+    window.location.hash = integrationRoute(initialTask, id);
+  };
   const transientJobs = run?.evidence?.jobs?.filter(job => job.infrastructure) ?? [];
   const sourceRepair = run?.source_repairs?.at(-1);
   const sourceActive = ['queued','claimed','running','awaiting_review'].includes(sourceRepair?.status);
@@ -130,7 +194,7 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
     try {
       const result = await integrationRequest(headers, '', { operation_id: crypto.randomUUID(), ...body });
       setConfirm(false);
-      setSelected(result.run.id);
+      if (selected !== result.run.id || view === 'start') selectRun(result.run.id);
       setDetail({ run: result.run, events: [] });
       reload();
     } catch (cause) {
@@ -142,10 +206,18 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
   }
   const change = (op, fields = {}) => act({ op, id: run.id, expected_version: run.version, ...fields });
   if (demo) return <p className="notice">Switch to Live to view integration evidence.</p>;
-  if (error) return <p className="notice" role="alert">{error}</p>;
-  return <div className="integration-workspace">
-    {!verification && <DeliverySettings request={policyRequest}/>}
-    <section className="panel integration-intake" aria-labelledby="integration-start-title">
+  const tabs = [
+    ['runs', 'Integration runs'], ['start', 'Start integration'], ...(!verification ? [['settings', 'Delivery settings']] : []),
+  ];
+  return <div className="integration-workspace ops-delivery-workspace" data-inspecting={Boolean(run && view === 'runs')}>
+    <div className="ops-delivery-top">
+      <OperationalSections label="Delivery workspace" selected={view}
+        sections={tabs.map(([key, name]) => [key, name, integrationRoute(initialTask, initialRun, key)])}/>
+      {view === 'settings' && (!verification ? <DeliverySettings request={policyRequest}/> :
+        <p className="notice">Delivery settings apply to the live application owner scope.</p>)}
+    </div>
+    {error && <p className="notice integration-message" role="alert">{error} <button className="quiet-button" onClick={reload}>Try again</button></p>}
+    <section hidden={view !== 'start'} className="panel integration-intake ops-delivery-intro" aria-labelledby="integration-start-title">
       <h2 id="integration-start-title">Start integration</h2>
       <div className="integration-actions" role="group" aria-label="Integration source">
         <button type="button" className="quiet-button" aria-pressed={mode === 'pr'} onClick={() => setMode('pr')}>
@@ -165,45 +237,83 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
         {mode === 'task' ? <label>Accepted Task<select name="task" required defaultValue={initialTask ?? ''}>
           <option value="">Select a Task</option>
           {acceptedTasks.map(task => <option key={task.id} value={task.id}>{task.title}</option>)}
-        </select></label> : <>
+        </select>{!acceptedTasks.length && <small className="low">No owner-accepted Tasks are available in the current registry.</small>}</label> : <>
           <label>Pull request number<input name="pr" inputMode="numeric" pattern="[1-9][0-9]*" list="integration-pulls" required/></label>
           <datalist id="integration-pulls">{pulls.map(pr => <option key={pr.number} value={pr.number} label={pr.title}/>)}</datalist>
           <label>Reviewed head SHA<input name="head" pattern="[0-9a-f]{40}" spellCheck={false} autoComplete="off" required/></label>
         </>}
-        <label>Integration repair limit<select name="repair_limit" defaultValue="3">
+        <label>Integration repair limit<select name="repair_limit" defaultValue={defaultRepairLimit}>
           {[1, 2, 3, 4, 5].map(limit => <option key={limit} value={limit}>{limit}</option>)}
         </select></label>
         <button className="primary-button" disabled={busy || loading}>Inspect source</button>
       </form>
     </section>
-    <section className="panel integration-runs" aria-labelledby="integration-runs-title">
-      <h2 id="integration-runs-title">Integration runs</h2>
-      {loading && <p role="status">Loading integration runs…</p>}
-      {!loading && !runs.length && <p className="muted">No integration runs recorded.</p>}
-      <ul>{runs.map(item => <li key={item.id}><button className="quiet-button" aria-pressed={selected === item.id} onClick={() => {
-        setConfirm(false);
-        setSelected(item.id);
-      }}>
-        {item.pr_number ? 'PR #' + item.pr_number : 'Task candidate ' + item.head_sha.slice(0, 8)}
-        <span>{labels[item.id === run?.id ? run.state : item.state]}</span>
-      </button></li>)}</ul>
-    </section>
+    {view === 'runs' && <section className="panel integration-runs" aria-labelledby="integration-runs-title">
+      <div className="panel-heading"><h2 id="integration-runs-title">Integration runs</h2><span className="panel-meta">{visibleRuns.length} of {runs.length}</span></div>
+      {loading ? <p role="status">Loading integration runs…</p> : <dl className="ops-stats">
+        <div><dt>Active</dt><dd>{runs.filter(activeIntegration).length}</dd></div>
+        <div><dt>Blocked</dt><dd>{runs.filter(item => item.state === 'blocked').length}</dd></div>
+        <div><dt>Merged or deployed</dt><dd>{runs.filter(item => ['merged','deployed'].includes(item.state)).length}</dd></div>
+        <div><dt>Post-merge CI passed</dt><dd>{runs.filter(item => item.landed_ci?.state === 'passed').length}</dd></div>
+      </dl>}
+      <div className="form ops-delivery-search">
+        <OperationsSearch label="Search runs" placeholder="Task, PR number or candidate" value={query} onChange={setQuery}/>
+        <label>State <select value={stateFilter} onChange={event => setStateFilter(event.target.value)}>
+          <option value="">All states</option>{Object.entries(labels).map(([state, label]) => <option key={state} value={state}>{label}</option>)}
+        </select></label>
+      </div>
+      {!loading && !visibleRuns.length && <p className="muted">{runs.length ? 'No runs match these filters.' : 'No integration runs recorded.'}</p>}
+      <ul>{visibleRuns.map(item => <li key={item.id}>
+        <button className="quiet-button ops-run" aria-pressed={selected === item.id} aria-current={selected === item.id ? 'true' : undefined}
+          type="button" onClick={() => selectRun(item.id)}>
+          <span><strong>{item.pr_number ? 'PR #' + item.pr_number : 'Task candidate ' + item.head_sha.slice(0, 8)}</strong>
+            {item.task && ' · ' + (taskNames.get(item.task.id) ?? item.task.id)}</span>
+          <span>{item.stopped ? 'Stopped · ' : ''}{labels[item.state] ?? operationLabel(item.state)}</span>
+          <small>{[item.repository, postedAt(item) && operationDate(postedAt(item))].filter(Boolean).join(' · ')}</small>
+        </button>
+      </li>)}</ul>
+    </section>}
     <div role="status" aria-live="polite" className="integration-message">{message}</div>
-    {run && <motion.section key={run.id} initial={reduce ? false : { opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }}
+    {view === 'runs' && !run && <section className="panel" aria-label="Integration details">
+      <h2>Integration details</h2>
+      <p className="low">{selected ? 'Reading the selected run or its record is outside the available scope.' :
+        'Select a run to inspect its candidate, checks, repair history and post-merge receipts.'}</p>
+    </section>}
+    {view === 'runs' && run && <motion.section key={run.id} initial={reduce ? false : { opacity: 0, y: 8 }} animate={{ opacity: 1, y: 0 }}
       transition={{ duration: reduce ? 0 : 0.18 }} className="panel integration-details" aria-labelledby="integration-detail-title">
-      <div className="integration-heading"><h2 id="integration-detail-title">{labels[run.state]}</h2>
+      <a className="back ops-delivery-back" href={integrationRoute()}>Back to integration runs</a>
+      <div className="integration-heading"><h2 id="integration-detail-title" tabIndex={-1} ref={detailHeading}>{labels[run.state]}</h2>
         <div className="integration-actions">
           {run.task && <a href={taskHref(run.task.id)}>Implementation Task</a>}
+          {run.pr_number && <a href={activityHref('pulls', run.pr_number)}>PR #{run.pr_number} in ECC</a>}
           {run.evidence?.url && run.pr_number && <>
             <a href={run.evidence.url}>PR #{run.pr_number} on GitHub</a>
             <a href={run.evidence.url + '/files'}>View changes</a>
           </>}
         </div>
       </div>
-      <Revisions run={run}/>
+      <div className="ops-vitals">
+        <p>{[run.repository, run.task && (taskNames.get(run.task.id) ?? run.task.id), run.stopped && 'Inspection stopped'].filter(Boolean).join(' · ')}</p>
+        {run.evidence?.detail && <p><strong>{run.evidence.detail}</strong></p>}
+        {run.evidence?.reason && <p className="low">Evidence condition · {operationLabel(run.evidence.reason)}</p>}
+        {sourceActive && <p>Source repair · <strong>{operationLabel(sourceRepair.status)}</strong></p>}
+      </div>
+      <OperationalSections label="Integration evidence sections" sections={integrationSections} selected={section} onSelect={setSection}/>
+      <div hidden={section !== 'overview'}>
+      {run.landed_ci && <section className="ops-landed-evidence" aria-label="Landed evidence"><h3>Post-merge evidence</h3>
+        <LandedCIEvidence receipt={run.landed_ci}/>
+      </section>}
+      <DeliveryProgress run={run}/>
+      {run.merge_attempt && <p>Merge request <strong>{run.merge_attempt.status}</strong>{typeof run.merge_attempt.method==='string' && ' · ' + run.merge_attempt.method.replaceAll('_', ' ')}</p>}
+      {run.evidence?.merged_sha && <p>Verified merge <ExactValue value={run.evidence.merged_sha}/></p>}
+      {!run.landed_ci && ['merged','deployed'].includes(run.state) && <section aria-label="Landed evidence"><h3>Post-merge evidence</h3>
+        <LandedCIEvidence receipt={run.landed_ci}/>
+      </section>}
+      </div>
+      <div hidden={section !== 'source'}>
+      {section === 'source' && <Revisions run={run}/>}
       {run.evidence?.policy_observed && <p>{run.evidence.queue_required ? 'GitHub merge queue required' : 'GitHub branch protections observed'}
         {run.evidence.required_approvals > 0 && ' · ' + run.evidence.required_approvals + ' required approvals'}</p>}
-      {run.evidence?.detail && <p className="notice">{run.evidence.detail}</p>}
       {run.publication && <p>PR publication <strong>{run.publication.status}</strong></p>}
       {run.transfer && <p>Candidate transfer <strong>{run.transfer.status}</strong>
         {run.transfer.reason==='initial_inventory_not_verified'&& <>. The initial Git inventory could not be verified against the authorized files.</>}
@@ -215,7 +325,6 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
       {autoCI && <p>Automatic CI reruns <strong>{autoCI.status}</strong>
         {autoCI.reason && <small> {autoCI.reason.replaceAll('_',' ')}</small>}
         {autoCI.status==='armed' && !access.ci_enabled && <small> CI write authorization is unavailable.</small>}</p>}
-      {run.merge_attempt && <p>Merge request <strong>{run.merge_attempt.status}</strong>{typeof run.merge_attempt.method==='string' && ' · ' + run.merge_attempt.method.replaceAll('_', ' ')}</p>}
       {!!run.evidence?.checks?.length && <section><h3>Required checks</h3><ul className="integration-evidence">
         {run.evidence.checks.map(check => <li key={JSON.stringify([check.context, check.app, check.source])}>
           <span>{check.context}</span><strong>{check.state}</strong>
@@ -223,7 +332,8 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
       </ul></section>}
       {!!(run.workflow_history ?? run.evidence?.workflows)?.length && <section><h3>GitHub Actions</h3><ul className="integration-evidence">
         {integrationWorkflowTiming(run).map(workflow => <li key={workflow.run_id + ':' + workflow.attempt}>
-          <span><a href={workflow.url}>{workflow.name ?? 'Workflow ' + workflow.workflow_id} · attempt {workflow.attempt}</a>
+          <span><a href={activityHref('runs', workflow.run_id)}>{workflow.name ?? 'Workflow ' + workflow.workflow_id} · attempt {workflow.attempt}</a>
+            {workflow.url && <small><a href={workflow.url}>Open workflow on GitHub</a></small>}
             {workflow.queueMs !== null && <small>Queue {Math.round(workflow.queueMs / 1000)} s</small>}
             {workflow.wallMs !== null && <small>Start to GitHub update {Math.round(workflow.wallMs / 1000)} s</small>}</span>
           <strong>{workflow.conclusion ?? workflow.status}</strong>
@@ -236,7 +346,10 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
           <strong>{job.conclusion}</strong>
         </li>)}
       </ul></section>}
-      {!!run.repair_attempts?.length && <section><h3>CI rerun history</h3><ol className="integration-evidence">
+      {!run.evidence?.checks?.length && <p className="low">No required-check observations have been recorded.</p>}
+      </div>
+      <div hidden={section !== 'repair' && section !== 'overview'}>
+      {!!run.repair_attempts?.length && <section hidden={section !== 'repair'}><h3>CI rerun history</h3><ol className="integration-evidence">
         {run.repair_attempts.map(repair => <li key={repair.id}><span>Job {repair.job_id} · workflow attempt {repair.run_attempt}</span>
           <strong>{repair.authorization_id ? 'Automatic · ' : ''}{repair.status}</strong></li>)}
       </ol></section>}
@@ -254,7 +367,7 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
           </div></li>
         ))}</ul>
       </section>}
-      {!!run.source_repairs?.length && <section><h3>Codex source repairs</h3><ol className="integration-evidence">
+      {!!run.source_repairs?.length && <section hidden={section !== 'repair'}><h3>Codex source repairs</h3><ol className="integration-evidence">
         {run.source_repairs.map(repair => <li key={repair.id}><span>
           <strong>{repair.status.replaceAll('_', ' ')}</strong>
           <small>Source <code>{repair.head_sha}</code></small>
@@ -266,6 +379,9 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
             {!repair.usage.complete && ' · observed lower bound'}</small>}
         </span></li>)}
       </ol></section>}
+      {section === 'repair' && !run.repair_attempts?.length && !run.source_repairs?.length && !run.log_diagnostics &&
+        <p className="low">No rerun, source repair, or diagnostic history is recorded.</p>}
+      </div>
       {run.delivery_generation_merge && <p role="status">
         {run.delivery_generation_merge.state==='merge_rejected'
           ? `GitHub rejected the exact merge request (HTTP ${run.delivery_generation_merge.http_status}).`
@@ -276,7 +392,8 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
         Required CI failed on this exact PR revision after all authorized continuation attempts were used.
         No further automatic write will occur. The original PR and candidate are preserved.
       </p>}
-      {!run.delivery_generation_merge && !run.delivery_generation_disposition && !['merged', 'deployed'].includes(run.state) && <div className="integration-controls">
+      {!run.delivery_generation_merge && !run.delivery_generation_disposition && !['merged', 'deployed'].includes(run.state) && <div hidden={section !== 'overview'} className="integration-controls">
+        <h3>Integration controls</h3>
         {!run.pr_number && !run.stopped && (run.task || run.reviewed_source) && access.publish_enabled && <form onSubmit={event => {
           event.preventDefault();
           change('publish', { head_sha: run.head_sha });
@@ -377,7 +494,8 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
             <button className="primary-button" disabled={busy || !confirm}>{run.evidence.queue_required ? 'Submit to merge queue' : 'Request protected merge'}</button>
           </form> : <p className="muted">Protected merge write authorization or strict base protection is unavailable.</p>)}
       </div>}
-      {!!detail?.events?.length && detail.run.id === run.id && <section><h3>Audit history</h3>
+      {section === 'history' && (!detail?.events?.length || detail.run.id !== run.id) && <p className="low">No audit events are available for this record.</p>}
+      {!!detail?.events?.length && detail.run.id === run.id && <section hidden={section !== 'history'}><h3>Audit history</h3>
         <ol className="integration-evidence">{detail.events.map(event => <li key={event.version}>
           <span>{event.kind.replaceAll('_', ' ')} · {labels[event.state]}{event.feedback && <small>{event.feedback}</small>}</span>
           <time dateTime={event.at}>{new Date(event.at).toLocaleString()}</time>

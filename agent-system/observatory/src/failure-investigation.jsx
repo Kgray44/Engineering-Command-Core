@@ -81,6 +81,7 @@ export function RunFailureInvestigation({ run, records, events, github, headers,
   const { history, jobs, changes, traces } = finding;
   const runUrl = run.url || githubItemHref('runs', run.id, ui.repository);
   const original = runUrl + '/attempts/' + run.attempt;
+  const runRepository = runUrl.match(/^https:\/\/github\.com\/([^/]+\/[^/]+)\/actions\/runs\//)?.[1];
   return <Rise><Panel title="Failure investigation" kicker="GITHUB ACTIONS">
     <div className="failure-investigation">
     <p>GitHub reported {run.conclusion.replaceAll('_', ' ')} for attempt {run.attempt} at run head <Revision sha={run.head?.sha}/>.</p>
@@ -115,8 +116,8 @@ export function RunFailureInvestigation({ run, records, events, github, headers,
       : <p className="low">No earlier matching conclusion appears in the available window.</p>}
     <h3>Changes and local observations</h3>
     <PullLinks rows={finding.exactPulls}/>
-    {finding.passingRevision && run.head?.sha && finding.passingRevision !== run.head.sha &&
-      <p><a href={'https://github.com/Kgray44/Aetherwake/compare/' + finding.passingRevision + '...' + run.head.sha} target="_blank" rel="noreferrer">Compare run head revisions on GitHub</a></p>}
+    {runRepository && finding.passingRevision && run.head?.sha && finding.passingRevision !== run.head.sha &&
+      <p><a href={'https://github.com/' + runRepository + '/compare/' + finding.passingRevision + '...' + run.head.sha} target="_blank" rel="noreferrer">Compare run head revisions on GitHub</a></p>}
     <details className="github-job" onToggle={event => { if (event.currentTarget.open) setCompare(true); }}>
       <summary>Read comparable jobs and changed files</summary>
       <div className="github-job-content">

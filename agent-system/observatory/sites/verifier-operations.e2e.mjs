@@ -154,7 +154,8 @@ test('rendered Verifier dispatches through the persisted queue, workers, live in
   page.setDefaultTimeout(12_000);
   await page.goto(stage.origin+'/#verifier');
   await page.getByRole('heading',{name:'The Verifier',exact:true}).waitFor();
-  await page.getByText('VOYAGEWRIGHT / ENGINEERING OBSERVATORY',{exact:true}).waitFor();
+  await page.getByRole('button',{name:'Engineering Command Core home',exact:true}).waitFor();
+  await page.getByLabel('Repository scope: '+repository).waitFor();
   assert.equal((await stage.run(endpoint+'?view=history')).body.total,0);
   assert.equal((await stage.run(endpoint+'?view=operations')).body.workers.length,0);
   await page.getByRole('button',{name:/new verification/i}).click();
@@ -295,6 +296,7 @@ test('timestamp boundary repair preserves and reuses source-linked engineering k
     extraHTTPHeaders:{authorization:'Bearer '+stage.proof}});
   page.setDefaultTimeout(10_000);
   await page.goto(stage.origin+'/#tasks/'+task_id);
+  await page.getByRole('navigation',{name:'Task sections'}).getByRole('link',{name:'Activity',exact:true}).click();
   const notes=page.locator('#task-development-notes');
   const finding=notes.locator('summary').filter({hasText:'Independent Verifier found a failed requirement'});
   await finding.click().catch(async error=>{

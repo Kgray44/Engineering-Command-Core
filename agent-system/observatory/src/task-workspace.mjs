@@ -40,6 +40,27 @@ export function taskAttemptHref(id, attemptId) {
   return taskHref(id) + '?attempt=' + encodeURIComponent(attemptId).replaceAll('%3A', ':');
 }
 
+export function taskEvidenceHref(id, evidenceId) {
+  return taskHref(id) + '?evidence=' + encodeURIComponent(evidenceId).replaceAll('%3A', ':');
+}
+
+export const taskSections = {
+  overview: 'Overview',
+  activity: 'Activity',
+  execution: 'Execution controls',
+  attempts: 'Attempts',
+  evidence: 'Acceptance & evidence',
+  telemetry: 'Telemetry',
+  delivery: 'Delivery',
+  dependencies: 'Dependencies',
+  specification: 'Specification',
+};
+
+export function taskSectionHref(id, section) {
+  const route = taskHref(id);
+  return section !== 'overview' && Object.hasOwn(taskSections, section) ? route + '?section=' + section : route;
+}
+
 function decodeEvent(value) {
   try {
     const event = decodeURIComponent(value);
@@ -55,8 +76,12 @@ export function parseTaskHref(hash) {
   const id = path.startsWith('#tasks/') && path.slice(7);
   if(!id || !idPattern.test(id)) return null;
   if(!hash.includes('?')) return {id};
+  const section = query?.startsWith('section=') && query.slice(8);
+  if (section && Object.hasOwn(taskSections, section) && hash === path + '?section=' + section) return {id,section};
   const eventId = query?.startsWith('event=') && decodeEvent(query.slice(6));
   if (eventId) return {id,eventId};
+  const evidenceId = query?.startsWith('evidence=') && query.slice(9);
+  if (evidenceId && idPattern.test(evidenceId) && hash === path + '?evidence=' + evidenceId) return {id,evidenceId};
   const attemptId = query?.startsWith('attempt=') && query.slice(8);
   return attemptId && idPattern.test(attemptId) && hash === path+'?attempt='+attemptId ? {id,attemptId} : null;
 }
@@ -72,7 +97,11 @@ export function organizeTasks(tasks, filters, controls = {}, workByTask) {
     (filters.source !== 'private' || hasControl(task) && controls[task.id].source !== 'published') &&
     (!filters.work||filters.work==='all'||workByTask?.get(task.id)===filters.work) &&
     ((!filters.state||filters.state==='all') ? task.state!=='archived'||filters.work==='archived' : task.state===filters.state) &&
-    [task.title, task.objective, task.id, task.classification?.primary].join(' ').toLowerCase().includes(query));
+    (!filters.repository || filters.repository === task.repository) &&
+    (!filters.project || filters.project === task.projectId) &&
+    (!filters.priority || filters.priority === controls[task.id]?.priority) &&
+    (!filters.category || filters.category === task.classification?.primary) &&
+    [task.title, task.objective, task.id, task.classification?.primary, task.repository, task.projectName].join(' ').toLowerCase().includes(query));
   visible.sort((a, b) => {
     const newest = String(b.created_at ?? '').localeCompare(String(a.created_at ?? ''));
     if (filters.sort === 'oldest') return -newest || a.id.localeCompare(b.id);

@@ -1,4 +1,7 @@
 import { IconIntelligence } from './task-intelligence.jsx';
+import { projectTemplates } from './project-templates.mjs';
+import { defaultPreferences } from './workspace-preferences.mjs';
+import { ProjectInsight } from './command-intelligence.jsx';
 import { CategoryIconPicker, WorkspaceIcon, WorkspaceIconPicker } from './category-icon-picker.jsx';
 import { loadedWorkspaceIcons } from './workspace-icon-manifest.mjs';
 import { LandedCIEvidence } from './landed-ci-evidence.jsx';
@@ -7,16 +10,16 @@ import { useEffect, useRef, useState } from 'react';
 import { motion } from 'motion/react';
 import { Activity, ArrowLeft, Boxes, ChevronDown, ChevronRight, Filter, GitBranch, Pencil, Plus, Search, ShieldCheck } from 'lucide-react';
 import { useCardMotion } from './card-motion.jsx';
-import { StickySectionAside } from './sticky-section-aside.jsx';
 import { taskHref } from './task-workspace.mjs';
+import { AssociateProjectTask, ProjectArtifacts, ProjectCard, ProjectCoverage, ProjectDependencyList, ProjectHistory,
+  ProjectRoadmap, ProjectTaskList, projectHref, projectSections, progressTitle, useProjectPreference } from './project-presentation.jsx';
+import './projects-experience.css';
 
 const stages = ['planned', 'active', 'paused', 'archived'];
 const priorities = ['low', 'normal', 'high', 'urgent'];
 const milestoneStages = ['planned', 'verified', 'integrated', 'accepted'];
 const number = value => value === null || value === undefined ? 'Unavailable' : value.toLocaleString();
 const object = form => Object.fromEntries(new FormData(form));
-
-import {ProjectInsight} from './command-intelligence.jsx';
 
 export async function projectRequest(body, headers = {}, { id, signal } = {}) {
   const response = await fetch('/api/projects' + (id ? '/' + id : ''), {
@@ -33,7 +36,7 @@ function Options({ values }) {
   return values.map(value => <option key={value} value={value}>{value}</option>);
 }
 
-function ProjectForm({ project = {}, projects = [], categories = [], onSave, busy, fixedParent, hierarchyReady = true, headers }) {
+function ProjectForm({ project = {}, projects = [], categories = [], onSave, busy, fixedParent, hierarchyReady = true, headers, preferences = defaultPreferences }) {
   const [parent, setParent] = useState(project.parent_project_id ?? '');
   const [category, setCategory] = useState(project.category_id ?? '');
   const excluded = new Set(project.id ? [project.id] : []);
@@ -46,10 +49,29 @@ function ProjectForm({ project = {}, projects = [], categories = [], onSave, bus
   for (const id of excluded) for (const child of children.get(id) ?? []) excluded.add(child);
   const parents = projects.filter(item => !excluded.has(item.id) && (item.status !== 'archived' || item.id === parent));
   const parentId = fixedParent?.id ?? parent;
+  const templates = [...projectTemplates, ...preferences.project_templates];
+  const [planning, setPlanning] = useState(() => ({
+    scope: project.scope ?? '',
+    acceptance: project.acceptance ?? '',
+    milestone_suggestions: (project.milestone_suggestions ?? []).join('\n'),
+  }));
+  const edited = useRef(new Set());
+  const editPlanning = ({ currentTarget: { name, value } }) => {
+    edited.current.add(name);
+    setPlanning(previous => ({ ...previous, [name]: value }));
+  };
+  const applyTemplate = id => {
+    const template = templates.find(item => item.id === id);
+    const values = { scope: template?.scope ?? '', acceptance: template?.acceptance ?? '',
+      milestone_suggestions: template?.milestones.join('\n') ?? '' };
+    setPlanning(previous => ({ ...previous, ...Object.fromEntries(
+      Object.entries(values).filter(([field]) => !edited.current.has(field))) }));
+  };
   return <form className="form" onSubmit={event => {
     event.preventDefault();
-    const { participants, ...fields } = object(event.currentTarget);
+    const { participants, milestone_suggestions, ...fields } = object(event.currentTarget);
     onSave({ ...fields, participants: participants.split(',').map(value => value.trim()).filter(Boolean),
+      milestone_suggestions: milestone_suggestions.split('\n').map(value => value.trim()).filter(Boolean),
       parent_project_id: parentId || null, category_id: parentId ? null : category || null });
   }}>
     <WorkspaceIconPicker type="project" defaultValue={project.icon ?? (project.id ? '' : 'boxes')} preserve={Boolean(project.id)} workspaceIcons={loadedWorkspaceIcons(projects,categories)} assist={onApply => <IconIntelligence type="project" headers={headers} onApply={onApply}/>}/>
@@ -68,12 +90,18 @@ function ProjectForm({ project = {}, projects = [], categories = [], onSave, bus
     </div>}
     <label>Objective <textarea name="objective" defaultValue={project.objective} required maxLength={16000}/></label>
     <label>Description <textarea name="description" defaultValue={project.description} maxLength={4000}/></label>
-    <label>Scope <textarea name="scope" defaultValue={project.scope} maxLength={16000}/></label>
-    <label>Acceptance requirements <textarea name="acceptance" defaultValue={project.acceptance} maxLength={16000}/></label>
+    {!project.id && <label>Project template <select defaultValue="" onChange={event => applyTemplate(event.target.value)}>
+      <option value="">Blank project</option>
+      {templates.map(template => <option key={template.id} value={template.id}>{template.label}</option>)}
+    </select></label>}
+    <label>Scope <textarea name="scope" value={planning.scope} onChange={editPlanning} maxLength={16000}/></label>
+    <label>Acceptance requirements <textarea name="acceptance" value={planning.acceptance} onChange={editPlanning} maxLength={16000}/></label>
+    <label>Suggested milestones <textarea name="milestone_suggestions" value={planning.milestone_suggestions}
+      onChange={editPlanning} rows={3} maxLength={1812}/></label>
     <div className="form-grid">
       <label>Start date <input type="date" name="start_date" defaultValue={project.start_date}/></label>
       <label>Target date <input type="date" name="target_date" defaultValue={project.target_date}/></label>
-      <label>Priority <select name="priority" defaultValue={project.priority ?? 'normal'}><Options values={priorities}/></select></label>
+      <label>Priority <select name="priority" defaultValue={project.priority ?? preferences.project_priority}><Options values={priorities}/></select></label>
       <label>Participants <input name="participants" defaultValue={project.participants?.join(', ')} placeholder="Comma-separated names"/></label>
       <label>Technical completion <select name="technical_state" defaultValue={project.technical_state ?? ''}><Options values={['', 'in_progress', 'verified', 'integrated', 'delivered']}/></select></label>
       <label>Owner review <select name="owner_review" defaultValue={project.owner_review ?? ''}><Options values={['', 'pending', 'accepted', 'declined']}/></select></label>
@@ -105,13 +133,16 @@ const projectViews = [
   ['accepted', 'Accepted', project => project.status !== 'archived' && project.owner_review === 'accepted'],
   ['archived', 'Archived', project => project.status === 'archived'],
 ];
-const projectHref = id => '#projects/' + id;
 const shortDate = value => value ? new Date(value).toLocaleDateString() : 'Unavailable';
 
 const uncategorized = 'uncategorized';
 const rootCategory = item => item.category_id ?? uncategorized;
 const byPosition = (a, b) => (a.position ?? 0) - (b.position ?? 0) || a.id.localeCompare(b.id);
-const progressTitle = progress => progress?.tasks ? progress.tasks.completed + '/' + progress.tasks.total + ' Tasks complete' : '';
+function projectOrder(manualOrder) {
+  const ranks = new Map((manualOrder?.project_ids ?? []).map((id, index) => [id, index]));
+  return (a, b) => (a.position ?? 0) - (b.position ?? 0) ||
+    (ranks.get(a.id) ?? Infinity) - (ranks.get(b.id) ?? Infinity) || byPosition(a, b);
+}
 
 function CategoryForm({ category, onSave, busy, workspaceIcons, headers }) {
   const createId = useRef(crypto.randomUUID());
@@ -131,14 +162,19 @@ function CategoryForm({ category, onSave, busy, workspaceIcons, headers }) {
   </form>;
 }
 
-function ProjectExplorer({ application, projects, categories, unassigned, filters, setFilters, Panel, Status, Metric, editing, onEdit, children, busy, submit, headers }) {
+function ProjectExplorer({ application, projects, categories, unassigned, filters, setFilters, Panel, Status, Metric, editing, onEdit, children, busy, submit, headers, preferences, manualOrder }) {
   const interaction = useCardMotion(true);
   const [categoryEdit, setCategoryEdit] = useState(null);
-  const [collapsed, setCollapsed] = useState(new Set());
-  const [openBranches, setOpenBranches] = useState({});
+  const [collapsed, setCollapsed] = useProjectPreference('ecc.project.categories', []);
+  const [openBranches, setOpenBranches] = useProjectPreference('ecc.project.branches', {});
+  const [preferredMode, setMode] = useProjectPreference('ecc.project.presentation', null, 'localStorage');
+  const modes = [['grid', 'Grid'], ['list', 'List'], ['tree', 'Tree'], ['roadmap', 'Roadmap']];
+  const mode = modes.some(([id]) => id === preferredMode) ? preferredMode : preferences.project_layout;
   const [dragging, setDragging] = useState(null);
   const [dropTarget, setDropTarget] = useState(null);
+  const [showFilters, setShowFilters] = useState(false);
   const orderedCategories = [...categories].sort(byPosition);
+  const siblingOrder = projectOrder(manualOrder);
   const categoryLookup = new Map(categories.map(item => [item.id, item]));
   const projectLookup = new Map(projects.map(item => [item.id, item]));
   const branches = new Map();
@@ -156,7 +192,7 @@ function ProjectExplorer({ application, projects, categories, unassigned, filter
     return item;
   };
   const views = projectViews.map(([id, label, matches]) => [id, label, projects.filter(matches)]);
-  const viewItems = views.find(([id]) => id === filters.view)[2];
+  const viewItems = (views.find(([id]) => id === filters.view) ?? views[0])[2];
   const query = filters.query.trim().toLowerCase();
   const items = (filters.state && filters.view === 'all' ? projects : viewItems).filter(project => {
     const category = rootCategory(rootOf(project));
@@ -174,7 +210,8 @@ function ProjectExplorer({ application, projects, categories, unassigned, filter
     }
   }
   const sorters = {
-    manual: byPosition,
+    manual: siblingOrder,
+    recent: (a, b) => b.updated_at.localeCompare(a.updated_at),
     newest: (a, b) => b.created_at.localeCompare(a.created_at),
     oldest: (a, b) => a.created_at.localeCompare(b.created_at),
     priority: (a, b) => priorities.indexOf(b.priority) - priorities.indexOf(a.priority),
@@ -182,9 +219,7 @@ function ProjectExplorer({ application, projects, categories, unassigned, filter
   };
   const field = ({ currentTarget: { name, value } }) => setFilters(previous => ({ ...previous, [name]: value }));
   const toggle = id => setCollapsed(previous => {
-    const next = new Set(previous);
-    if (next.has(id)) next.delete(id); else next.add(id);
-    return next;
+    return previous.includes(id) ? previous.filter(item => item !== id) : [...previous, id];
   });
   const dragProject = projectLookup.get(dragging);
   const canDrop = id => !busy && dragProject && !dragProject.parent_project_id && rootCategory(dragProject) !== id;
@@ -196,46 +231,45 @@ function ProjectExplorer({ application, projects, categories, unassigned, filter
     void submit({ op: 'update', id: dragProject.id, expected_version: dragProject.version,
       fields: { category_id: id === uncategorized ? null : id } });
   };
-  const renderRows = (siblings, parent = null, category = null) => {
-    const ordered = [...siblings].sort(byPosition);
-    const shown = ordered.filter(item => visible.has(item.id)).sort(sorters[filters.sort]);
+  const renderRows = (siblings, parent = null, category = null, depth = 0) => {
+    const ordered = [...siblings].sort(siblingOrder);
+    const sort = sorters[filters.sort] ?? byPosition;
+    const shown = ordered.filter(item => visible.has(item.id)).sort((a, b) =>
+      (preferences.project_group === 'state' && filters.sort !== 'manual' ? a.status.localeCompare(b.status) : 0) || sort(a, b));
     if (!shown.length) return null;
     const groupKey = JSON.stringify([parent, category]);
     const childrenOf = id => (branches.get(id) ?? []).filter(item => visible.has(item.id));
     const selected = shown.find(item => item.id === openBranches[groupKey]) ??
       (query && !Object.hasOwn(openBranches, groupKey) ? shown.find(item => childrenOf(item.id).length) : null);
+    const branchKey = id => JSON.stringify(['tree', id]);
+    const isExpanded = item => mode === 'tree' ? (openBranches[branchKey(item.id)] ?? Boolean(query)) : selected?.id === item.id;
+    const expanded = shown.filter(item => isExpanded(item) && childrenOf(item.id).length > 0);
+    const toggleBranch = item => setOpenBranches(previous => mode === 'tree'
+      ? { ...previous, [branchKey(item.id)]: !isExpanded(item) }
+      : { ...previous, [groupKey]: isExpanded(item) ? null : item.id });
+    const layout = mode === 'grid' && !parent ? 'grid' : 'list';
     const canReorder = filters.sort === 'manual' && filters.view === 'all' && !query && !filters.state;
     return <>
-      <ScopedProjectOrder rows={shown} locked={busy} layout={parent ? 'list' : 'grid'} vertical={Boolean(parent)}
-        className={parent ? 'project-branch-list' : 'project-card-grid'}
+      <ScopedProjectOrder rows={shown} locked={busy} layout={layout} vertical={layout === 'list'}
+        className={layout === 'list' ? 'project-branch-list' : 'project-card-grid'}
         onOrder={canReorder ? ids => submit({ op: 'project_reorder', parent_project_id: parent, category_id: parent ? null : category, project_ids: projectOrderWithHidden(ordered, ids) }) : undefined}
         render={(item, controls) => {
           const descendants = childrenOf(item.id);
-          return <div className={parent ? 'project-branch-item' : 'project-card project-root-card'}>
-            {parent
-              ? <a href={projectHref(item.id)} aria-label={item.name} {...controls.draggable()}><WorkspaceIcon id={item.icon} size={16}/><span>{item.name}</span><Status value={item.status}/></a>
-              : <motion.a className="project-card-link" href={projectHref(item.id)} {...interaction}
-                {...controls.draggable(() => setDragging(item.id), clearDrag)}>
-                <WorkspaceIcon id={item.icon}/><strong className="project-card-name">{item.name}</strong>
-                {item.description && <small className="project-card-description">{item.description}</small>}
-                <span className="project-card-status"><Status value={item.status}/> <small>{item.priority} priority</small></span>
-                {item.progress && <small>{progressTitle(item.progress)} · {item.progress.tasks.active} running · {item.progress.tasks.blocked} blocked · {item.progress.milestones.accepted}/{item.progress.milestones.total} milestones accepted</small>}
-                {item.owner_review === 'pending' && <small>Owner review pending</small>}
-                <span className="project-card-action">Open project <ChevronRight size={15} aria-hidden="true"/></span>
-              </motion.a>}
-            {controls.grip}
-            {descendants.length > 0 && <button type="button" className="quiet-button project-branch-toggle"
-              aria-label={'Subprojects of ' + item.name} aria-expanded={selected?.id === item.id}
-              onClick={() => setOpenBranches(previous => ({ ...previous, [groupKey]: selected?.id === item.id ? null : item.id }))}>
-              <GitBranch size={15} aria-hidden="true"/>{descendants.length} {descendants.length === 1 ? 'subproject' : 'subprojects'}
-            </button>}
-          </div>;
+          const branch = descendants.length > 0 && <button type="button" className="quiet-button project-branch-toggle"
+            aria-label={'Subprojects of ' + item.name} aria-expanded={isExpanded(item)}
+            onClick={() => toggleBranch(item)}>
+            <GitBranch size={15} aria-hidden="true"/>{descendants.length} {descendants.length === 1 ? 'subproject' : 'subprojects'}
+          </button>;
+          return <ProjectCard item={item} mode={layout} Status={Status} depth={mode === 'tree' ? depth : 0}
+            interaction={layout === 'grid' ? interaction : undefined} branch={branch} grip={controls.grip}
+            drag={parent ? controls.draggable() : controls.draggable(() => setDragging(item.id), clearDrag)}/>;
         }}/>
-      {selected && <section className="project-branch-drawer" aria-label={'Subprojects of ' + selected.name}>
-        <div className="project-branch-heading"><strong>{selected.name} subprojects</strong>
-          <small>{progressTitle(selected.aggregate_progress)} including subprojects</small></div>
-        {renderRows(branches.get(selected.id) ?? [], selected.id)}
-      </section>}
+      {expanded.map(item => <section key={item.id} className={'project-branch-drawer' + (mode === 'tree' ? ' project-tree-branch' : '')}
+        aria-label={'Subprojects of ' + item.name}>
+        <div className="project-branch-heading"><strong>{item.name} subprojects</strong>
+          <small>{progressTitle(item.aggregate_progress)} including subprojects</small></div>
+        {renderRows(branches.get(item.id) ?? [], item.id, category, depth + 1)}
+      </section>)}
     </>;
   };
   return <>
@@ -245,7 +279,7 @@ function ProjectExplorer({ application, projects, categories, unassigned, filter
       <Metric name="Awaiting review" value={views[3][2].length} meta="Pending owner decision" Icon={ShieldCheck} index={2}/>
       <Metric name="Unassigned Tasks" value={unassigned} meta="Tasks without a Project" Icon={GitBranch} index={3}/>
     </div>
-    <Panel title="Project explorer" right={<div className="project-library-actions">
+    <Panel className="project-explorer" title="Project explorer" right={<div className="project-library-actions">
       <button type="button" className="quiet-button" aria-expanded={categoryEdit === 'new'}
         onClick={() => setCategoryEdit(categoryEdit === 'new' ? null : 'new')}>
         <Plus size={15} aria-hidden="true"/>{categoryEdit === 'new' ? 'Close category form' : 'New category'}
@@ -265,6 +299,12 @@ function ProjectExplorer({ application, projects, categories, unassigned, filter
         <label>Search <span className="search"><Search size={16} aria-hidden="true"/>
           <input aria-label="Search projects" name="query" type="search" value={filters.query} onChange={field} placeholder="Name, category, objective, or ID"/>
         </span></label>
+        <button type="button" className="quiet-button project-filter-toggle" aria-controls="project-select-filters"
+          aria-expanded={showFilters} onClick={() => setShowFilters(!showFilters)}>
+          <Filter size={14} aria-hidden="true"/> Filters &amp; sort
+          {Boolean(filters.state || filters.category || filters.sort !== 'manual') && <span className="project-filter-active">Active</span>}
+        </button>
+        <div className="project-select-filters" id="project-select-filters" data-show={showFilters || undefined}>
         <label>State <select name="state" value={filters.state} onChange={field}>
           <option value="">{filters.view === 'all' ? 'Current Projects' : 'Any state in view'}</option><Options values={stages}/>
         </select></label>
@@ -274,16 +314,21 @@ function ProjectExplorer({ application, projects, categories, unassigned, filter
           <option value={uncategorized}>Uncategorized</option>
         </select></label>
         <label>Sort <select name="sort" value={filters.sort} onChange={field}>
-          <option value="manual">Manual order</option><option value="newest">Newest first</option><option value="oldest">Oldest first</option>
+          <option value="manual">Manual order</option><option value="recent">Recently active</option><option value="newest">Newest first</option><option value="oldest">Oldest first</option>
           <option value="priority">Highest priority</option><option value="title">Title</option>
         </select></label>
+        </div>
       </div>
-      <div className="task-result-bar">
+      <div className="task-result-bar project-view-toolbar">
+        <div className="project-mode-picker" role="group" aria-label="Project presentation">
+          {modes.map(([id, label]) => <button type="button" className="quiet-button" key={id} aria-pressed={mode === id}
+            onClick={() => setMode(id)}>{label}</button>)}
+        </div>
         <span role="status"><Filter size={14} aria-hidden="true"/> {items.length} of {projects.length} Projects</span>
-        {filters !== defaultFilters && <button type="button" className="text-button" onClick={() => setFilters(defaultFilters)}>Reset filters</button>}
+        {Object.keys(defaultFilters).some(key => filters[key] !== defaultFilters[key]) && <button type="button" className="text-button" onClick={() => setFilters(defaultFilters)}>Reset filters</button>}
       </div>
       {!items.length && <p>{projects.length ? 'No Projects match these filters.' : 'No Projects in the current feed.'}</p>}
-      <ScopedProjectOrder rows={[...orderedCategories, { id: uncategorized, name: 'Uncategorized', reorderable: false }].filter(item =>
+      {mode === 'roadmap' ? <ProjectRoadmap items={items} Status={Status}/> : <ScopedProjectOrder rows={[...orderedCategories, { id: uncategorized, name: 'Uncategorized', reorderable: false }].filter(item =>
         (!filters.category || filters.category === item.id) &&
         (!(filters.view !== 'all' || filters.state || query) || dragging || (branches.get(null) ?? []).some(project =>
           rootCategory(project) === item.id && visible.has(project.id))))}
@@ -294,7 +339,7 @@ function ProjectExplorer({ application, projects, categories, unassigned, filter
         const { id, name } = category;
         const synthetic = id === uncategorized;
         const siblings = (branches.get(null) ?? []).filter(project => rootCategory(project) === id);
-        const closed = collapsed.has(id);
+        const closed = collapsed.includes(id);
         return <section key={id} className={'task-group project-category' + (dropTarget === id ? ' project-drop-target' : '')}
           aria-label={name} style={category.color ? { '--category-color': category.color } : undefined}
           onDragOver={event => { if (canDrop(id)) { event.preventDefault(); event.dataTransfer.dropEffect = 'move'; setDropTarget(id); } }}
@@ -320,16 +365,27 @@ function ProjectExplorer({ application, projects, categories, unassigned, filter
             {renderRows(siblings, null, synthetic ? null : id) ?? <p className="project-category-description">No Projects here yet.</p>}
           </>}
         </section>;
-      }}/>
+      }}/>}
     </Panel>
   </>;
 }
 
-export function ProjectsWorkspace({ projectId, headers, Panel, Status, Metric, DetailLine, onNewTask, onJump, refreshVersion, demo }) {
+export function ProjectsWorkspace({ projectId, projectSection, initialCategory, onCatalog, headers, Panel, Status, Metric, DetailLine, onNewTask, refreshVersion, demo, preferences = defaultPreferences }) {
   const [data, setData] = useState(null);
   const [error, setError] = useState('');
-  const [filters, setFilters] = useState(defaultFilters);
+  const [savedFilters, setFilters] = useProjectPreference('ecc.project.filters', null);
+  const filters = savedFilters ?? { ...defaultFilters, view: preferences.project_view,
+    state: preferences.project_state, sort: preferences.project_sort };
+  const preferredSection = preferences.project_section === 'acceptance' ? 'overview' : preferences.project_section;
+  const activeSection = projectSections.some(([id]) => id === projectSection) ? projectSection : preferredSection;
+  const explorerFilters = initialCategory ? { ...filters, category: initialCategory } : filters;
+  function changeExplorerFilters(change) {
+    const next = typeof change === 'function' ? change(explorerFilters) : change;
+    if (initialCategory && next.category !== initialCategory) window.location.hash = '#projects';
+    setFilters(next);
+  }
   const [edit, setEdit] = useState(false);
+  const [editSnapshot, setEditSnapshot] = useState(null);
   const [addingSubproject, setAddingSubproject] = useState(false);
   const [busy, setBusy] = useState(false);
   const [addingMilestone, setAddingMilestone] = useState(false);
@@ -339,11 +395,24 @@ export function ProjectsWorkspace({ projectId, headers, Panel, Status, Metric, D
   const createId = useRef(crypto.randomUUID());
   const pending = useRef(false);
   const readVersion = useRef(0);
+  const workspace = useRef(null);
+  const previousSection = useRef(activeSection);
+  useEffect(() => {
+    const sectionNav = workspace.current?.querySelector('.project-section-nav');
+    const currentLink = sectionNav?.querySelector('[aria-current="page"]');
+    if (currentLink && currentLink.offsetLeft + currentLink.offsetWidth - sectionNav.scrollLeft > sectionNav.clientWidth) {
+      sectionNav.scrollLeft = currentLink.offsetLeft;
+    }
+    if (previousSection.current === activeSection) return;
+    previousSection.current = activeSection;
+    workspace.current?.querySelector('#project-' + activeSection + ' h2')?.focus({ preventScroll: true });
+  }, [activeSection, Boolean(data?.project)]);
   const load = async signal => {
     const version = ++readVersion.current;
     const next = await projectRequest(null, headers, { id: projectId, signal });
     if (!signal?.aborted && version === readVersion.current) {
       setData(next);
+      if (!projectId) onCatalog?.(next);
       setError('');
     }
   };
@@ -356,7 +425,12 @@ export function ProjectsWorkspace({ projectId, headers, Panel, Status, Metric, D
       if (!controller.signal.aborted && version === readVersion.current) setError(error.message);
     });
     if (projectId) {
-      void projectRequest(null, headers, { signal: controller.signal }).then(setTaskList).catch(() => {});
+      void projectRequest(null, headers, { signal: controller.signal }).then(next => {
+        if (!controller.signal.aborted) {
+          setTaskList(next);
+          onCatalog?.(next);
+        }
+      }).catch(() => {});
     }
     return () => controller.abort();
   }, [projectId, demo, headers, refreshVersion]);
@@ -379,8 +453,13 @@ export function ProjectsWorkspace({ projectId, headers, Panel, Status, Metric, D
       onSuccess?.(result);
       if (request.op !== 'create') {
         await load();
-        if (projectId && request.op === 'update') setTaskList(await projectRequest(null, headers));
+        if (projectId && request.op === 'update') {
+          const next = await projectRequest(null, headers);
+          setTaskList(next);
+          onCatalog?.(next);
+        }
       }
+      return result;
     } catch (error) {
       setError(error.message);
     } finally {
@@ -390,7 +469,25 @@ export function ProjectsWorkspace({ projectId, headers, Panel, Status, Metric, D
   };
   if (demo) return <p className="notice">Use Live mode to open your Projects.</p>;
   const { application, projects = [], categories = [], project, tasks = [], milestones = [], telemetry, history = [], dependencies = [], task_milestones = [], artifacts = [], github = [], progress, aggregate_progress, breadcrumbs = [], integrations = [], landed_ci_receipts = [] } = data ?? {};
-  const children = project ? (taskList?.projects ?? []).filter(item => item.parent_project_id === project.id).sort(byPosition) : [];
+  const children = project ? (taskList?.projects ?? []).filter(item => item.parent_project_id === project.id)
+    .sort(projectOrder(taskList?.manual_order)) : [];
+  const milestoneOrder = new Map((project?.milestone_order ?? []).map((id, index) => [id, index]));
+  const orderedMilestones = [...milestones].sort((a, b) =>
+    (milestoneOrder.get(a.id) ?? Infinity) - (milestoneOrder.get(b.id) ?? Infinity) || 0);
+  const destinations = taskList?.projects?.filter(item => item.id !== projectId && item.status !== 'archived') ?? [];
+  const moveTask = event => {
+    event.preventDefault();
+    const { task_id, destination } = object(event.currentTarget);
+    const task = tasks.find(item => item.id === task_id);
+    if (task) void submit({ op: 'move_task', id: destination, source_project_id: project.id,
+      task_id, expected_version: task.version });
+  };
+  const moveMilestone = (position, offset) => {
+    const ids = orderedMilestones.map(item => item.id);
+    const [id] = ids.splice(position, 1);
+    ids.splice(position + offset, 0, id);
+    void submit({ op: 'reorder_milestones', milestone_ids: ids, expected_version: project.version });
+  };
   const root = (taskList?.projects ?? []).find(item => item.id === breadcrumbs[0]?.id);
   const category = (taskList?.categories ?? []).find(item => item.id === (project?.category_id ?? root?.category_id));
   const createProject = fields => submit({ op: 'create', id: createId.current, fields }, result => {
@@ -399,16 +496,16 @@ export function ProjectsWorkspace({ projectId, headers, Panel, Status, Metric, D
     setAddingSubproject(false);
     window.location.hash = projectHref(result.project.id);
   });
-  return <div className="projects-workspace">
+  return <div className="projects-workspace" ref={workspace}>
     {error && <p className="notice error" role="alert">{error}</p>}
     {!data && !error && <p role="status">Loading Projects…</p>}
     {application && !projectId && <ProjectExplorer headers={headers} application={application} projects={projects} categories={categories} unassigned={data.unassigned_tasks}
-      filters={filters} setFilters={setFilters} Panel={Panel} Status={Status} Metric={Metric} editing={edit} onEdit={() => setEdit(!edit)} busy={busy} submit={submit}>
-      {edit && <div className="project-create"><ProjectForm headers={headers} busy={busy} projects={projects} categories={categories} onSave={createProject}/></div>}
+      filters={explorerFilters} setFilters={changeExplorerFilters} Panel={Panel} Status={Status} Metric={Metric} editing={edit} onEdit={() => setEdit(!edit)} busy={busy} submit={submit} preferences={preferences} manualOrder={data?.manual_order}>
+      {edit && <div className="project-create"><ProjectForm headers={headers} busy={busy} projects={projects} categories={categories} preferences={preferences} onSave={createProject}/></div>}
     </ProjectExplorer>}
     {project && <>
       <div className="task-detail-toolbar">
-        <a href="#projects" className="back" aria-label="All projects"><ArrowLeft size={15} aria-hidden="true"/> Back to Project Control Center</a>
+        <a href="#projects" className="back" aria-label="All projects"><ArrowLeft size={15} aria-hidden="true"/> All projects</a>
         {project.status !== 'archived' && <button type="button" className="primary-button" onClick={() => onNewTask(project)}>
           <Plus size={16} aria-hidden="true"/> New project task
         </button>}
@@ -418,101 +515,151 @@ export function ProjectsWorkspace({ projectId, headers, Panel, Status, Metric, D
         {breadcrumbs.map(item => <a href={projectHref(item.id)} key={item.id}>{item.name}</a>)}
         <span aria-current="page">{project.name}</span>
       </nav>}
-      <nav className="task-section-nav" aria-label="Jump to Project section">
-        {[
-          ['overview', 'Project overview'], ['subprojects', 'Subprojects'], ['tasks', 'Tasks'], ['milestones', 'Milestones'], ['dependencies', 'Dependencies'],
-          ['telemetry', 'Telemetry'], ['verification', 'Verification'], ['evidence', 'Evidence'], ['history', 'History'],
-        ].map(([id, label]) => <button type="button" className="quiet-button" key={id} onClick={() => onJump('project-' + id)}>{label}</button>)}
-      </nav>
-      {project.owner_review === 'accepted' && <div className="task-completion" role="status">
-        <ShieldCheck size={24} aria-hidden="true"/><div><strong>Project accepted</strong><small>Owner accepted the Project.</small></div>
-      </div>}
-      <div className="detail-layout">
-        <div className="detail-left">
-          <Panel id="project-overview" title={project.name} kicker={project.id} right={<Status value={project.status}/>}>
-            <div className="objective">{project.objective}</div>
-            {project.description && <p className="objective">{project.description}</p>}
-            {project.scope && <DetailLine name="Scope" value={project.scope}/>}
-            <div className="task-tags"><span>{project.priority} priority</span></div>
-            <div className="project-actions">
-              <button className="quiet-button" aria-expanded={edit} onClick={() => setEdit(!edit)}>{edit ? 'Close form' : 'Edit project'}</button>
-              {stages.filter(stage => stage !== 'planned' && stage !== project.status).map(stage =>
-                <button className="quiet-button" key={stage} disabled={busy} onClick={() => submit({ op: 'update', expected_version: project.version, status: stage })}>
-                  {{active:'Activate', paused:'Pause', archived:'Archive'}[stage]}
-                </button>)}
-            </div>
-            {edit && <ProjectForm headers={headers} key={project.version} project={project} busy={busy} hierarchyReady={Boolean(taskList)}
-              projects={taskList?.projects} categories={taskList?.categories} onSave={fields => submit({ op: 'update', expected_version: project.version, fields }, () => setEdit(false))}/>}
-          </Panel>
-          <Panel title="Acceptance requirements" kicker="REQUIRED OUTCOMES">
-            <div className="objective">{project.acceptance || 'Unspecified'}</div>
-          </Panel>
+      <section className="project-identity" aria-labelledby="project-name">
+        <WorkspaceIcon id={project.icon} size={30}/>
+        <div className="project-identity-text">
+          <h2 id="project-name">{project.name}</h2>
+          <p>{project.repositories?.join(', ') || 'Repository unavailable'}</p>
         </div>
-        <StickySectionAside className="detail-right">
-          <Panel title="Project record">
-            <DetailLine name="Repository" value={project.repositories?.join(', ') || 'Unavailable'}/>
-            <DetailLine name="Created" value={shortDate(project.created_at)}/>
-            <DetailLine name="Start date" value={project.start_date || 'Unspecified'}/>
-            <DetailLine name="Target date" value={project.target_date || 'Unspecified'}/>
-            <DetailLine name="Participants" value={project.participants?.join(', ') || 'Unspecified'}/>
-            <DetailLine name="Technical completion" value={project.technical_state?.replaceAll('_', ' ') || 'Unspecified'}/>
-            <DetailLine name="Owner review" value={project.owner_review || 'Unspecified'}/>
-            <DetailLine name="Linked Tasks" value={tasks.length}/>
-            <DetailLine name="Milestones" value={milestones.length}/>
-          </Panel>
-        </StickySectionAside>
+        <div className="project-identity-state"><Status value={project.status}/><small>{project.priority} priority</small></div>
+        <details className="project-management">
+          <summary>Manage project</summary>
+          <div className="project-actions">
+            <button className="quiet-button" aria-expanded={edit} onClick={event => {
+              event.currentTarget.closest('details').open = false;
+              setEditSnapshot(project);
+              setEdit(!edit);
+            }}>{edit ? 'Close form' : 'Edit project'}</button>
+            {stages.filter(stage => stage !== 'planned' && stage !== project.status).map(stage =>
+              <button className="quiet-button" key={stage} disabled={busy} onClick={() => submit({ op: 'update', expected_version: project.version, status: stage })}>
+                {{active:'Activate', paused:'Pause', archived:'Archive'}[stage]}
+              </button>)}
+          </div>
+        </details>
+        <ul className="project-identity-stats">
+          <li><a href={projectHref(project.id, 'tasks')}><b>{progress.tasks.completed}/{progress.tasks.total}</b> Tasks complete</a></li>
+          <li><a href={projectHref(project.id, 'tasks')}><b>{progress.tasks.active}</b> running</a></li>
+          <li><a href={projectHref(project.id, 'tasks')}><b>{progress.tasks.blocked}</b> blocked</a></li>
+          <li><a href={projectHref(project.id, 'milestones')}><b>{progress.milestones.accepted}/{progress.milestones.total}</b> milestones accepted</a></li>
+          {children.length > 0 && <li><a href={projectHref(project.id, 'subprojects')}><b>{children.length}</b> {children.length === 1 ? 'subproject' : 'subprojects'}</a></li>}
+        </ul>
+      </section>
+      {edit && editSnapshot && <Panel title="Edit project" className="project-edit-panel"
+        right={<button type="button" className="quiet-button" onClick={() => setEdit(false)}>Close editor</button>}>
+        {project.version !== editSnapshot.version && <div className="notice" role="status">
+          Project changed while you were editing. Your draft is still available.
+          <button type="button" className="text-button" onClick={() => setEditSnapshot(project)}>Load latest version</button>
+        </div>}
+        <ProjectForm headers={headers} key={editSnapshot.version} project={editSnapshot} busy={busy}
+          hierarchyReady={Boolean(taskList) && project.version === editSnapshot.version}
+          projects={taskList?.projects} categories={taskList?.categories}
+          onSave={fields => submit({ op: 'update', expected_version: editSnapshot.version, fields }, () => setEdit(false))}/>
+      </Panel>}
+      <nav className="project-section-nav" aria-label="Project sections">
+        {projectSections.map(([id, label]) => <a key={id} href={projectHref(project.id, id)}
+          aria-current={activeSection === id ? 'page' : undefined}>{label}</a>)}
+      </nav>
+      <div className="project-section-content" hidden={activeSection !== 'overview'}>
+        {project.owner_review === 'accepted' && <div className="task-completion" role="status">
+          <ShieldCheck size={24} aria-hidden="true"/><div><strong>Project accepted</strong><small>Owner accepted the Project.</small></div>
+        </div>}
+        <div className="project-overview-layout">
+          <div>
+            <Panel id="project-overview" title="Objective">
+              <div className="objective">{project.objective}</div>
+              {project.description && <p className="objective">{project.description}</p>}
+              {project.scope && <DetailLine name="Scope" value={project.scope}/>}
+            </Panel>
+            <Panel title="Acceptance requirements">
+              <div className="objective">{project.acceptance || 'Unspecified'}</div>
+            </Panel>
+            <Panel title="Project work" right={<a className="text-button" href={projectHref(project.id, 'tasks')}>View all Tasks <ChevronRight size={15} aria-hidden="true"/></a>}>
+              <p>{progress.tasks.completed} of {progress.tasks.total} Tasks complete · {progress.tasks.active} running · {progress.tasks.blocked} blocked · {progress.tasks.verifying} verifying</p>
+              <ul className="project-record-list">
+                {[...tasks].sort((a, b) => Number(['running', 'blocked', 'verifying'].includes(b.state)) -
+                  Number(['running', 'blocked', 'verifying'].includes(a.state))).slice(0, 5).map(task =>
+                  <li key={task.id}><a href={taskHref(task.id)}>{task.title}</a><Status value={task.state}/></li>)}
+              </ul>
+              {!tasks.length && <p>No linked Tasks.</p>}
+            </Panel>
+          </div>
+          <div>
+            <Panel title="Project record">
+              <DetailLine name="Repository" value={project.repositories?.join(', ') || 'Unavailable'}/>
+              <DetailLine name="Created" value={shortDate(project.created_at)}/>
+              <DetailLine name="Start date" value={project.start_date || 'Unspecified'}/>
+              <DetailLine name="Target date" value={project.target_date || 'Unspecified'}/>
+              <DetailLine name="Participants" value={project.participants?.join(', ') || 'Unspecified'}/>
+              <DetailLine name="Technical completion" value={project.technical_state?.replaceAll('_', ' ') || 'Unspecified'}/>
+              <DetailLine name="Owner review" value={project.owner_review || 'Unspecified'}/>
+              <DetailLine name="Linked Tasks" value={tasks.length}/>
+              <DetailLine name="Milestones" value={milestones.length}/>
+              <details className="project-record-id"><summary>Technical identity</summary>
+                <DetailLine name="Project ID" value={<code>{project.id}</code>}/>
+                <DetailLine name="Revision" value={project.version}/>
+                <DetailLine name="Last updated" value={project.updated_at ? new Date(project.updated_at).toLocaleString() : 'Unavailable'}/>
+              </details>
+            </Panel>
+          </div>
+        </div>
       </div>
-      <ProjectInsight detail={project} headers={headers} Panel={Panel} refreshVersion={refreshVersion}/>
+      {activeSection==='overview'&&<ProjectInsight detail={project} headers={headers} Panel={Panel} refreshVersion={refreshVersion}/>}
+      <div className="project-section-content" hidden={activeSection !== "subprojects"}>
       <Panel id="project-subprojects" title="Subprojects" right={project.status !== 'archived' &&
         <button className="quiet-button" type="button" aria-expanded={addingSubproject} onClick={() => setAddingSubproject(!addingSubproject)}>
           {addingSubproject ? 'Close subproject form' : 'New subproject'}
         </button>}>
-        {children.length > 0 && <ul className="project-list">{children.map(item => <li key={item.id}>
-          <a className="text-button" href={projectHref(item.id)}>{item.name}</a><Status value={item.status}/>
-          <small>{progressTitle(item.aggregate_progress ?? item.progress)}</small>
-        </li>)}</ul>}
+        {children.length > 0 && <ScopedProjectOrder rows={children} locked={busy} layout="grid" className="project-card-grid"
+          onOrder={project.status !== 'archived' ? ids => submit({ op: 'project_reorder', parent_project_id: project.id, category_id: null, project_ids: ids }) : undefined}
+          render={(item, controls) => <ProjectCard item={item} Status={Status} drag={controls.draggable()} grip={controls.grip}/>}/>}
         {children.length > 0 && aggregate_progress && <p>Including this project and its descendants: {progressTitle(aggregate_progress)}.</p>}
         {!children.length && taskList && <p>No subprojects yet.</p>}
-        {addingSubproject && <ProjectForm headers={headers} busy={busy} fixedParent={project} projects={taskList?.projects} categories={taskList?.categories} onSave={createProject}/>}
+        {addingSubproject && <ProjectForm headers={headers} busy={busy} fixedParent={project} projects={taskList?.projects} categories={taskList?.categories} preferences={preferences} onSave={createProject}/>}
       </Panel>
+      </div>
+      <div className="project-section-content" hidden={activeSection !== "tasks"}>
       <Panel id="project-tasks" title="Tasks">
-        <ul className="project-list">{tasks.map(task => <li key={task.id}>
-          <a className="text-button" href={taskHref(task.id)}>{task.title}</a> <Status value={task.state}/>
-          {task.branch && <small>{task.branch}</small>}
-          {task.blockers.map(item => <small key={item.type + ':' + item.id}>
-            {item.type === 'milestone' ? dependencies.find(gate => gate.milestone_id === item.id)?.name ?? item.id :
-              item.type === 'project' ? project.name : tasks.find(related => related.id === item.id)?.title ?? item.id} · {item.state}
-          </small>)}
-          {task_milestones.filter(link => link.task_id === task.id).map(link => <small key={link.milestone_id}>{milestones.find(item => item.id === link.milestone_id)?.name}</small>)}
-        </li>)}</ul>
-        {!tasks.length && <p>No linked tasks.</p>}
-        {project.status !== 'archived' && <details><summary>Associate an existing Task</summary>
-          <form className="form" onSubmit={event => {
-            event.preventDefault();
-            const fields = object(event.currentTarget);
-            submit({ op: 'link_task', task_id: fields.task_id, expected_version: Number(fields.version) });
-          }}>
-            <label>Task ID <input name="task_id" required/></label>
-            <label>Current Task version <input name="version" type="number" min="1" required/></label>
-            <button className="quiet-button" disabled={busy}>Link Task</button>
+        <ProjectTaskList tasks={tasks} dependencies={dependencies} project={project} taskMilestones={task_milestones}
+          milestones={milestones} Status={Status}/>
+        {project.status !== 'archived' && tasks.length > 0 && destinations.length > 0 && <details>
+          <summary>Move a Task to another Project</summary>
+          <form className="form" onSubmit={moveTask}>
+            <label>Task to move <select name="task_id" required>{tasks.map(task =>
+              <option key={task.id} value={task.id}>{task.title}</option>)}</select></label>
+            <label>Destination Project <select name="destination" required><option value="">Select a Project</option>
+              {destinations.map(item => <option key={item.id} value={item.id}>{item.name}</option>)}</select></label>
+            <button className="quiet-button" disabled={busy}>Move Task</button>
           </form>
         </details>}
+        {project.status !== 'archived' && <AssociateProjectTask headers={headers} busy={busy} submit={submit} repository={project.repositories?.join(', ')}/>}
       </Panel>
+      </div>
+      <div className="project-section-content" hidden={activeSection !== "milestones"}>
       <Panel id="project-milestones" title="Milestones" right={project.status !== 'archived' && <button className="quiet-button" aria-expanded={addingMilestone} onClick={() => setAddingMilestone(!addingMilestone)}>
         {addingMilestone ? 'Close form' : 'New milestone'}</button>}>
-        {milestones.map(milestone => <details key={milestone.id}>
+        {orderedMilestones.map((milestone, index) => <details key={milestone.id}>
           <summary>{milestone.name} <Status value={milestone.status}/></summary>
           <p>{milestone.acceptance}</p>
+          <small>Updated <time dateTime={milestone.updated_at}>{shortDate(milestone.updated_at)}</time></small>
+          <ul className="project-record-list">{task_milestones.filter(link => link.milestone_id === milestone.id).map(link =>
+            <li key={link.task_id}><a href={taskHref(link.task_id)}>{tasks.find(task => task.id === link.task_id)?.title ?? link.task_id}</a></li>)}</ul>
+          {project.status !== 'archived' && orderedMilestones.length > 1 && <div className="integration-actions">
+            <button type="button" className="quiet-button" disabled={busy || index === 0}
+              onClick={() => moveMilestone(index, -1)}>Move earlier</button>
+            <button type="button" className="quiet-button" disabled={busy || index === orderedMilestones.length - 1}
+              onClick={() => moveMilestone(index, 1)}>Move later</button>
+          </div>}
           {project.status !== 'archived' && <MilestoneForm key={milestone.version} milestone={milestone} busy={busy} onSave={fields => submit({ op: 'milestone', ...fields })}/>}
         </details>)}
         {!milestones.length && <p>No milestones recorded.</p>}
         {addingMilestone && <MilestoneForm busy={busy} onSave={fields => submit({ op: 'milestone', ...fields }, () => setAddingMilestone(false))}/>}
       </Panel>
+      </div>
+      <div className="project-section-content" hidden={activeSection !== "dependencies"}>
       <Panel id="project-dependencies" title="Dependencies">
-        <ul className="project-list">{dependencies.map(item => <li key={item.task_id + item.milestone_id}>
-          <a className="text-button" href={taskHref(item.task_id)}>{tasks.find(task => task.id === item.task_id)?.title}</a>
-          <a className="text-button" href={'#projects/' + item.project_id}>{item.name}</a> <Status value={item.status}/>
-        </li>)}</ul>
+        <ProjectDependencyList dependencies={dependencies} tasks={tasks} Status={Status}
+          onRemoveGate={project.status === 'archived' ? undefined : gate => submit({ op: 'remove_milestone_gate', ...gate })}
+          busy={busy}/>
         {!dependencies.length && <p>No milestone gates recorded.</p>}
         {project.status !== 'archived' && tasks.length > 0 && <details><summary>Link a milestone</summary>
           <form className="form" onSubmit={event => {
@@ -530,11 +677,15 @@ export function ProjectsWorkspace({ projectId, headers, Panel, Status, Metric, D
           </form>
         </details>}
       </Panel>
+      </div>
+      <div className="project-section-content" hidden={activeSection !== "verification"}>
       <Panel id="project-verification" title="GitHub and verification">
         <p>{progress.integrations.merged} of {progress.integrations.tracked} tracked integrations merged · {progress.integrations.deployed} deployed</p>
         <ul className="project-list">{integrations.map(item => <li key={item.id}>
           {item.pr_number ? <a className="text-button" href={'https://github.com/' + item.repository + '/pull/' + item.pr_number} target="_blank" rel="noreferrer">PR #{item.pr_number}</a> : <small>{item.head_sha.slice(0, 12)}</small>}
           <Status value={item.state}/>
+          {item.task_id && <a className="text-button" href={taskHref(item.task_id)}>{tasks.find(task => task.id === item.task_id)?.title ?? 'Associated Task'}</a>}
+          {item.task_id && <a className="text-button" href={'#merge?task=' + encodeURIComponent(item.task_id)}>Integration</a>}
         </li>)}</ul>
         <ul className="project-list">{github.map((item, index) => <li key={item.task_id + item.uri + index}>
           <a className="text-button" href={item.uri} target="_blank" rel="noreferrer">{item.kind || 'GitHub evidence'}</a>
@@ -547,14 +698,16 @@ export function ProjectsWorkspace({ projectId, headers, Panel, Status, Metric, D
             {tasks.find(task => task.id === receipt.task_id)?.title ?? 'Associated Task'}</a>
             <LandedCIEvidence receipt={receipt}/></li>)}</ul> : <LandedCIEvidence/>}
       </Panel>
+      </div>
+      <div className="project-section-content" hidden={activeSection !== "evidence"}>
       <Panel id="project-evidence" title="Artifacts and reports">
-        <ul className="project-list">{artifacts.map((item, index) => <li key={item.task_id + index}>
-          <a className="text-button" href={taskHref(item.task_id)}>{item.name ?? item.kind ?? 'Task artifact'}</a>
-        </li>)}</ul>
-        <p>Open a linked Task to inspect its evidence or export its report.</p>
+        <ProjectArtifacts artifacts={artifacts} tasks={tasks}/>
       </Panel>
+      </div>
+      <div className="project-section-content" hidden={activeSection !== "telemetry"}>
       <Panel id="project-telemetry" title="Execution and telemetry">
         <p>{progress.tasks.completed} of {progress.tasks.total} Tasks complete · {progress.tasks.active} running · {progress.tasks.blocked} blocked · {progress.tasks.verifying} verifying</p>
+        <ProjectCoverage progress={progress} telemetry={telemetry}/>
         <dl className="project-metrics">
           <dt>Tasks</dt><dd>{tasks.length}</dd>
           <dt>Accepted Tasks</dt><dd>{tasks.filter(task => task.owner_acceptance === 'accepted').length}</dd>
@@ -563,7 +716,7 @@ export function ProjectsWorkspace({ projectId, headers, Panel, Status, Metric, D
           <dt>Retries</dt><dd>{telemetry.retries}</dd>
           <dt>Failed or orphaned</dt><dd>{telemetry.failures}</dd>
           <dt>Attempts with recorded token usage</dt><dd>{telemetry.measured_attempts}</dd>
-          <dt>Recorded attempt duration</dt><dd>{telemetry.execution_ms === null ? 'Unavailable' : number(Math.round(telemetry.execution_ms / 1000)) + ' s'}</dd>
+          <dt>Recorded attempt duration</dt><dd>{telemetry.execution_ms === null ? 'Unavailable' : number(telemetry.execution_ms) + ' ms'}</dd>
           <dt>Execution cost</dt><dd>{number(telemetry.costs)}</dd>
           <dt>CI usage</dt><dd>{number(telemetry.ci_usage)}</dd>
           <dt>Input tokens</dt><dd>{number(telemetry.input_tokens)}</dd>
@@ -571,11 +724,12 @@ export function ProjectsWorkspace({ projectId, headers, Panel, Status, Metric, D
           <dt>Output tokens</dt><dd>{number(telemetry.output_tokens)}</dd>
         </dl>
       </Panel>
+      </div>
+      <div className="project-section-content" hidden={activeSection !== "history"}>
       <Panel id="project-history" title="History">
-        <ol className="project-list">{history.map(item => <li key={[item.kind, item.milestone_id, item.event_id ?? item.version].join(':')}>
-          {item.status && <Status value={item.status}/>} <span>{item.name ?? item.kind.replaceAll('_', ' ')}</span> <time dateTime={item.occurred_at}>{new Date(item.occurred_at).toLocaleString()}</time>
-        </li>)}</ol>
+        <ProjectHistory history={history} tasks={tasks} Status={Status}/>
       </Panel>
+      </div>
     </>}
   </div>;
 }

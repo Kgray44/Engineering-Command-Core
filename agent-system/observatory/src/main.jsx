@@ -1,7 +1,7 @@
 import React,{lazy,Suspense,useCallback,useEffect,useMemo,useRef,useState} from 'react';
 import {createRoot} from 'react-dom/client';
 import {MotionConfig,motion,useReducedMotion} from 'motion/react';
-import {Activity,ArrowLeft,ArrowRight,BarChart3,Boxes,CheckCircle2,CircleX,CircleAlert,Clock3,GitPullRequest,Layers3,ListTodo,Plus,Radio,RefreshCw,ShieldCheck,Settings2,Workflow} from 'lucide-react';
+import {Activity,ArrowLeft,ArrowRight,CheckCircle2,Boxes,CircleX,CircleAlert,Plus,Radio,ShieldCheck} from 'lucide-react';
 import {demoRecords} from './demo-data.js';
 import {observedTaskTraceCoverage} from './trace-timeline.mjs';
 import {ExecutionFeed,TraceWaterfall} from './execution-feed.jsx';
@@ -10,11 +10,12 @@ import {useAutomaticTelemetry} from './automatic-telemetry.jsx';
 import {ownerReviewByCriterion} from './evidence-status.mjs';
 import {GitHubFeed} from './github-feed.jsx';
 import {ProposalControls} from './proposal-controls.jsx';
+import {TaskPrerequisitePicker,TaskProjectPicker} from './task-authoring.jsx';
 import {activityHref,parseActivityHref} from './github-activity.mjs';
 import {IntegrationTaskStatus,MergeWorkspace,TaskDeliveryDefaults,TaskProfileDeliverySettings,useIntegrationRuns} from './merge-workspace.jsx';
 import {proposalChecks} from '../intake.mjs';
-import {PrerequisiteChecks,RawTaskRecord,TaskAcceptanceMatrix,TaskActivityLabel,TaskAttemptHistory,TaskEvidenceLedger,TaskCapabilitySummary,TaskDependencies,TaskExplorer,TaskRows,defaultTaskFilters,useTaskFilters} from './task-workspace.jsx';
-import {dependencyGraph,parseTaskHref,overviewTaskResults,taskActivity,taskHref,workspaceActivity} from './task-workspace.mjs';
+import {PrerequisiteChecks,RawTaskRecord,TaskAcceptanceMatrix,TaskAttemptComparison,TaskAttemptHistory,TaskEvidenceLedger,TaskCapabilitySummary,TaskDependencies,TaskDevelopmentNotes,TaskExplorer,TaskIdentity,TaskLifecycleHistory,TaskRows,TaskSection,TaskSectionNav,TaskTechnicalValue,defaultTaskFilters,useTaskFilters} from './task-workspace.jsx';
+import {dependencyGraph,parseTaskHref,overviewTaskResults,taskActivity,taskAttemptHref,taskHref,taskSectionHref,workspaceActivity} from './task-workspace.mjs';
 import {useTaskEngineDetail} from './use-task-engine-detail.jsx';
 import {codexThreadHref,hasLiveTaskWork,taskEngineRequest,taskNextAction,workerDispatchStatus} from './task-engine-client.mjs';
 import { taskExecutionStatus } from './task-timeline.mjs';
@@ -29,13 +30,29 @@ import {mergeTaskAttempts} from './task-attempts.mjs';
 import {readTaskScope,TaskScopeFields,TaskScopeSummary} from './task-scope.jsx';
 import {parseVerifierHref,verifierRunHref,verifierTaskHref} from './verifier-routes.mjs';
 import {intelligenceActions} from './intelligence-navigation.mjs';
-import {AskECC,Changelog,CommitIntelligence,EngineeringBriefing,EngineeringTerm} from './command-intelligence.jsx';
 import {TaskIntelligence} from './task-intelligence.jsx';
+import {WorkspaceSearch, WorkspaceSidebar, WorkspaceToolbar, workspaceDestination, workspaceNavigation} from './workspace-shell.jsx';
+import {workspaceSearchIndex} from './workspace-search.mjs';
+import {OperationsDashboard} from './operations-dashboard.jsx';
 import './styles.css';
+import './workspace-shell.css';
+import './voyagewright-engineering.css';
+import { defaultPreferences } from './workspace-preferences.mjs';
 
+const EngineeringAttention=lazy(()=>import('./engineering-attention.jsx').then(module=>({default:module.EngineeringAttention})));
+const loadEngineeringSettings=()=>import('./engineering-settings.jsx');
+const EngineeringSettings=lazy(()=>loadEngineeringSettings().then(module=>({default:module.EngineeringSettings})));
 const IntelligenceSettings=lazy(()=>import('./intelligence-settings.jsx').then(module=>({default:module.IntelligenceSettings})));
 const loadTaskControls=()=>import('./task-engine-controls.jsx');
+const loadCommandIntelligence=()=>import('./command-intelligence.jsx');
+const AskECC=lazy(()=>loadCommandIntelligence().then(module=>({default:module.AskECC})));
+const Changelog=lazy(()=>loadCommandIntelligence().then(module=>({default:module.Changelog})));
+const CommitIntelligence=lazy(()=>loadCommandIntelligence().then(module=>({default:module.CommitIntelligence})));
+const EngineeringBriefing=lazy(()=>loadCommandIntelligence().then(module=>({default:module.EngineeringBriefing})));
+const WorkerObservations=lazy(()=>loadCommandIntelligence().then(module=>({default:module.WorkerObservations})));
+const EngineeringTerm=lazy(()=>loadCommandIntelligence().then(module=>({default:module.EngineeringTerm})));
 const EngineeringMemory=lazy(()=>import('./engineering-memory.jsx').then(module=>({default:module.EngineeringMemory})));
+
 const TaskEngineControls=lazy(()=>loadTaskControls().then(module=>({default:module.TaskEngineControls})));
 const TaskCompletionRecap=lazy(()=>import('./verifier-intelligence.jsx').then(module=>({default:module.TaskCompletionRecap})));
 const TaskDeliveryEvidence=lazy(()=>import('./task-engine-controls.jsx').then(module=>({default:module.TaskDeliveryEvidence})));
@@ -53,7 +70,6 @@ const GitHubActivityDetails=lazy(()=>import('./github-activity-pages.jsx').then(
 const GitHubActivityList=lazy(()=>import('./github-activity-pages.jsx').then(m=>({default:m.GitHubActivityList})));
 
 const types=['visual','bug','backend','performance','security','research','documentation','feature','maintenance','integration'];
-const nav=[['overview','Overview',Activity],['projects','Projects',Boxes],['tasks','Task Control Center',ListTodo],['verifier','The Verifier',ShieldCheck],['merge','Merge Workspace',GitPullRequest],['analytics','Engineering analytics',BarChart3],['pulls','Pull requests',GitPullRequest],['runs','CI runs',Workflow],['memory','Engineering Memory',Layers3],['create','New task',Plus],['intelligence','Intelligence settings',Settings2]];
 const fmt=v=>v&&!Number.isNaN(Date.parse(v))?new Date(v).toLocaleString(undefined,{month:'short',day:'numeric',hour:'2-digit',minute:'2-digit'}):'Unavailable';
 const date=v=>v&&!Number.isNaN(Date.parse(v))?new Date(v).toLocaleDateString(undefined,{month:'short',day:'numeric'}):'Unavailable';
 const short=v=>v?String(v).slice(0,10):'Unavailable';
@@ -62,7 +78,6 @@ const ease=[.22,1,.36,1];
 const verification = new URLSearchParams(window.location.search).get('verification');
 const verificationHeaders = verification ? {'x-observatory-verification': verification} : {};
 const fade={initial:{opacity:0,y:15,filter:'blur(5px)'},animate:{opacity:1,y:0,filter:'blur(0px)',transitionEnd:{filter:'none'}},exit:{opacity:0,y:-10,filter:'blur(3px)'}};
-function Ambient(){const canvas=useRef(null),reduce=useReducedMotion();useEffect(()=>{if(reduce)return;const el=canvas.current,ctx=el.getContext('2d',{alpha:true});if(!ctx)return;let raf=0,w=0,h=0,dpr=1,last=0;const rnd=(a,b)=>a+Math.random()*(b-a);let motes=Array.from({length:42},()=>({x:Math.random(),y:Math.random(),r:rnd(.45,1.6),v:rnd(.0008,.003),phase:rnd(0,6.28)}));let sparks=[];function resize(){w=window.innerWidth;h=window.innerHeight;dpr=Math.min(1.5,window.devicePixelRatio||1);el.width=Math.floor(w*dpr);el.height=Math.floor(h*dpr);el.style.width=w+'px';el.style.height=h+'px';ctx.setTransform(dpr,0,0,dpr,0,0)}function frame(t){if(document.hidden){raf=requestAnimationFrame(frame);return}if(t-last<33){raf=requestAnimationFrame(frame);return}const dt=Math.min(50,t-last||33);last=t;ctx.clearRect(0,0,w,h);for(const m of motes){m.y-=m.v*dt/1000;m.x+=Math.sin(t*.00011+m.phase)*.000007;if(m.y<-.02)m.y=1.02;ctx.globalAlpha=.16+.26*(.5+.5*Math.sin(t*.001+m.phase));ctx.fillStyle='#8bcdd8';ctx.beginPath();ctx.arc(m.x*w,m.y*h,m.r,0,Math.PI*2);ctx.fill()}ctx.globalAlpha=1;if(Math.random()<.012&&sparks.length<5){sparks.push({x:rnd(w*.2,w*.96),y:rnd(h*.15,h*.8),vx:rnd(-.5,.45),vy:rnd(-1,-.2),life:1})}sparks=sparks.filter(s=>s.life>0);for(const s of sparks){ctx.strokeStyle='rgba(244,184,113,'+(.43*s.life)+')';ctx.lineWidth=.7;ctx.beginPath();ctx.moveTo(s.x,s.y);ctx.lineTo(s.x-s.vx*12,s.y-s.vy*12);ctx.stroke();s.x+=s.vx*dt*.05;s.y+=s.vy*dt*.05;s.life-=dt/850}raf=requestAnimationFrame(frame)}resize();raf=requestAnimationFrame(frame);window.addEventListener('resize',resize);return()=>{cancelAnimationFrame(raf);window.removeEventListener('resize',resize)}},[reduce]);return <><div className="atmosphere" aria-hidden="true"><div className="haze haze-a"/><div className="haze haze-b"/><div className="scan-grid"/></div><canvas ref={canvas} className="ambient-canvas" aria-hidden="true"/></>}
 function Rise({as,children,delay=0,className='',...rest}){const reduce=useReducedMotion();const Surface=as==='a'?motion.a:motion.div;return <Surface className={className} initial={reduce?false:fade.initial} animate={reduce?undefined:fade.animate} exit={reduce?{opacity:0}:fade.exit} transition={{duration:reduce?.02:.53,delay:reduce?0:delay,ease}} {...rest}>{children}</Surface>}
 function Status({value='unavailable'}){return <span className={'status status-'+value}><span className="status-light"/>{String(value).replaceAll('_',' ')}</span>}
 function Panel({title,kicker,right,children,className='',id}){return <section id={id} className={'panel '+className}><div className="panel-heading"><div>{kicker&&<div className="kicker">{kicker}</div>}<h2 tabIndex={id?-1:undefined}>{title}</h2></div>{right}</div>{children}</section>}
@@ -70,7 +85,22 @@ function Empty({title='No records available',body='Create a task or connect a co
 function Metric({name,value,meta,Icon,index,href,onClick}){
   const interaction=useCardMotion(Boolean(href));
   return <Rise as={href?'a':undefined} href={href} className={'metric'+(href?' metric-link':'')} delay={index*.055} onClick={onClick} {...interaction}><div className="metric-top"><span>{name}</span><Icon size={17} aria-hidden="true"/></div><strong>{value}</strong><small>{meta}</small><span className="metric-rule"/></Rise>}
-function Timeline({values}){const max=Math.max(1,...values);const coords=values.map((v,i)=>[i/(Math.max(1,values.length-1))*720,138-v/max*115]);const line=coords.map(([x,y],i)=>(i?'L':'M')+x+' '+y).join(' ');return <div className="timeline-chart"><svg viewBox="0 0 720 155" preserveAspectRatio="none" role="img" aria-label="Engineering tasks created over the last fourteen days"><defs><linearGradient id="graph-fill" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stopColor="#74d2e6" stopOpacity=".24"/><stop offset="1" stopColor="#74d2e6" stopOpacity="0"/></linearGradient></defs>{[30,65,100,138].map(y=><line key={y} x1="0" x2="720" y1={y} y2={y} stroke="rgba(255,255,255,.07)"/>)}<path d={line+' L720 155 L0 155Z'} fill="url(#graph-fill)"/><motion.path d={line} fill="none" stroke="#84dfea" strokeWidth="2.7" vectorEffect="non-scaling-stroke" initial={{pathLength:0}} animate={{pathLength:1}} transition={{duration:1.3,ease}}/>{coords.map(([x,y],i)=><circle key={i} cx={x} cy={y} r={values[i]?3:1.5} fill="#b4ecf3" opacity={values[i]?1:.2}/>)}</svg></div>}
+function Timeline({values}){
+  const max=Math.max(1,...values.map(day=>day.count));
+  return <div className="ecc-arrivals">
+    <div className="ecc-arrivals-chart" aria-hidden="true">
+      {values.map(day=><div className="ecc-arrivals-day" key={day.date} title={day.date+': '+day.count+' Tasks created'}>
+        <span style={{'--amount':100*day.count/max+'%'}}/>
+      </div>)}
+    </div>
+    <div className="ecc-arrivals-axis" aria-hidden="true"><span>{values[0]?.date}</span><span>{values.at(-1)?.date}</span></div>
+    <details><summary>Daily totals (UTC)</summary>
+      <table><thead><tr><th>Date</th><th>Tasks created</th></tr></thead>
+        <tbody>{values.map(day=><tr key={day.date}><th scope="row">{day.date}</th><td>{day.count}</td></tr>)}</tbody>
+      </table>
+    </details>
+  </div>;
+}
 function DetailLine({name,value}){return <div className="detail-line"><span>{name}</span><strong>{value??'Unavailable'}</strong></div>}
 const initialDraft = { primary: 'visual', profile_id: 'visual-gpu', visibility: 'private' };
 const githubProposalFolder = 'https://github.com/Kgray44/Aetherwake/tree/observatory-proposed-tasks/Proposed%20Tasks';
@@ -110,7 +140,7 @@ function TaskAdmission({checks,draft,tasks,summaries,publicIntake,publicationCon
   </Panel>;
 }
 
-function App(){const reduce=useReducedMotion(),[records,setRecords]=useState([]),[demo,setDemo]=useState(false),[localPage,setPage]=useState('overview'),[revision,setRevision]=useState(null),[error,setError]=useState(''),[loading,setLoading]=useState(true),[formError,setFormError]=useState(''),[saving,setSaving]=useState(false);
+function App(){const reduce=useReducedMotion(),[records,setRecords]=useState([]),[demo,setDemo]=useState(false),[revision,setRevision]=useState(null),[error,setError]=useState(''),[loading,setLoading]=useState(true),[formError,setFormError]=useState(''),[saving,setSaving]=useState(false);
 const [filters,setFilters]=useTaskFilters();
 const heading=useRef(null);
 const [execution,setExecution]=useState(null);
@@ -118,37 +148,81 @@ const [telemetryScope,setTelemetryScope]=useState(null);
 const [hasLiveFeed,setHasLiveFeed]=useState(false);
 const [routeHash,setRouteHash]=useState(()=>window.location.hash);
 const verifierRoute=parseVerifierHref(routeHash);
-const [applicationName,setApplicationName]=useState(null);
-const showingVerifier=Boolean(verifierRoute);
+const [application,setApplication]=useState(null);
+const [settings,setSettings]=useState(null);
+const preference=settings?.preferences.values??defaultPreferences;
+const [settingsError,setSettingsError]=useState('');
+const [settingsRefresh,setSettingsRefresh]=useState(0);
+const siteApplication=application?.id??document.documentElement.dataset.engineeringApplication;
 useEffect(()=>{
-  if (!showingVerifier) return;
+  if(siteApplication) document.documentElement.dataset.engineeringApplication=siteApplication;
+},[siteApplication]);
+useEffect(()=>{
+  setFilters(filters=>({...filters,sort:preference.task_sort,group:preference.task_group}));
+},[preference.task_sort,preference.task_group,setFilters]);
+const [searchOpen,setSearchOpen]=useState(false);
+const [projectCatalog,setProjectCatalog]=useState(null);
+const [catalogState,setCatalogState]=useState('idle');
+const [refreshedAt,setRefreshedAt]=useState(null);
+const catalogRequest=useRef(null);
+useEffect(()=>{
   const stop=new AbortController();
-  fetch('/api/status',{cache:'no-store',signal:stop.signal}).then(response=>response.ok?response.json():null)
-    .then(data=>{
-      if (!stop.signal.aborted && typeof data?.application?.name==='string') setApplicationName(data.application.name);
-    }).catch(()=>{});
+  fetch('/api/status',{cache:'no-store',headers:verificationHeaders,signal:stop.signal})
+    .then(response=>response.ok?response.json():null)
+    .then(data=>{if(!stop.signal.aborted && data?.application) setApplication(data.application)})
+    .catch(()=>{});
   return ()=>stop.abort();
-},[showingVerifier]);
-const brandName=showingVerifier?(applicationName??'Engineering Command Core'):'Aetherwake';
+},[]);
+useEffect(()=>{
+  const keyboard=event=>{
+    if((event.ctrlKey||event.metaKey)&&!event.altKey&&event.key.toLowerCase()==='k'&&!event.repeat){
+      event.preventDefault();
+      setSearchOpen(previous=>!previous);
+    }
+  };
+  window.addEventListener('keydown',keyboard);
+  return ()=>window.removeEventListener('keydown',keyboard);
+},[]);
 const githubView=parseActivityHref(routeHash);
 const memoryRoute=/^#memory(?:\/(lesson_[0-9a-f]{32}))?$/.exec(routeHash);
 const commitRoute=/^#commits\/([a-f0-9]{40})(?:\?pr=([1-9]\d{0,14}))?$/.exec(routeHash);
-const commandPage=memoryRoute?'memory':commitRoute?'commit':routeHash==='#changelog'?'changelog':routeHash==='#engineering-briefing'?'overview':null;
 const taskRoute=parseTaskHref(routeHash);
-const projectRoute=/^#projects(?:\/([a-f0-9-]+))?$/.exec(routeHash);
+const projectRoute=/^#projects(?:\/([a-f0-9-]+)(?:\/([a-z-]+))?)?(?:\?([^#]*))?$/.exec(routeHash);
 const [newTaskProject,setNewTaskProject]=useState(null);
 const taskFormRef=useRef(null);
 const [activeWorkstream,setActiveWorkstream]=useState(null);
 const [workstreamReceipts,setWorkstreamReceipts]=useState({});
 const [completedWorkstream,setCompletedWorkstream]=useState(null);
 const mergeRoute=/^#merge(?:\?(.*))?$/.exec(routeHash);
-const [githubFilters,setGitHubFilters]=useState({
-  pulls:{query:'',state:'',group:'',oldest:false},
-  runs:{query:'',state:'',group:'',oldest:false}
-});
-const page=routeHash==='#intelligence'?'intelligence':commandPage??(verifierRoute ? (verifierRoute.run?'verifier-run':'verifier') : projectRoute ? 'projects' : mergeRoute ? 'merge' : githubView ? (githubView.id ? 'github-detail' : githubView.kind) : taskRoute ? (taskRoute.id ? 'detail' : 'tasks') : localPage);
+const [githubFilters,setGitHubFilters]=useState({ runs:{query:'',state:'',group:'',oldest:false} });
+const defaultPullFilters = { query:'', group:'', state:settings&&preference.merge_state!=='all'?preference.merge_state:'',
+  review:preference.merge_review_requests, oldest:preference.merge_sort==='oldest' };
+const routeName=routeHash.slice(1).split('?')[0];
+const settingsRoute=/^#settings(?:\/([a-z]+))?$/.exec(routeHash);
+const page=settingsRoute?'settings':verifierRoute ? (verifierRoute.run?'verifier-run':'verifier') : projectRoute ? 'projects'
+  : mergeRoute ? 'merge' : githubView ? (githubView.id ? 'github-detail' : githubView.kind)
+    : taskRoute ? (taskRoute.id ? 'detail' : 'tasks')
+      : memoryRoute ? 'memory' : commitRoute ? 'commit' : ['operations','activity','analytics','create','intelligence','changelog'].includes(routeName) ? routeName : 'overview';
+useEffect(()=>{
+  if(demo) return;
+  const request=new AbortController();
+  const startedAt=window.location.hash;
+  setSettingsError('');
+  loadEngineeringSettings().then(({settingsRequest})=>settingsRequest(verificationHeaders,undefined,request.signal)).then(result=>{
+    if(request.signal.aborted) return;
+    setSettings(result);
+    const landing=result.preferences.values.landing_page;
+    if(!startedAt&&window.location.hash===startedAt&&landing!=='overview'&&workspaceDestination[landing]) {
+      window.location.replace(workspaceDestination[landing]);
+    }
+  }).catch(error=>{
+    if(!request.signal.aborted) setSettingsError(error.message);
+  });
+  return ()=>request.abort();
+},[demo,settingsRefresh]);
 const onTaskDetail=page==='detail';
-const activeNavigation=githubView?.kind ?? (onTaskDetail?'tasks':page==='verifier-run'?'verifier':page);
+const activeNavigation=githubView?.kind ?? (onTaskDetail?'tasks':page==='verifier-run'?'verifier'
+  :page==='merge'&&new URLSearchParams(mergeRoute?.[1]).get('view')==='settings'?'delivery-settings':page);
 useEffect(()=>{
   const sync=()=>setRouteHash(window.location.hash);
   window.addEventListener('hashchange',sync);
@@ -158,14 +232,52 @@ useEffect(()=>{
     window.removeEventListener('popstate',sync);
   };
 },[]);
+const scrollByRoute=useRef(new Map());
+const taskExplorerHash=useRef('#tasks');
+useEffect(()=>{if(page==='tasks')taskExplorerHash.current=routeHash;},[page,routeHash]);
 useEffect(()=>{
-  if(taskRoute?.eventId) return;
-  if(githubView||taskRoute||projectRoute||verifierRoute||routeHash==="#intelligence") window.scrollTo(0,0);
-  if(taskRoute||projectRoute||verifierRoute||routeHash==="#intelligence") heading.current?.focus({preventScroll:true});
-  if(routeHash==='#intelligence'&&window.matchMedia('(max-width: 720px)').matches) {
-    document.querySelector('.nav-link.selected')?.scrollIntoView({block:'nearest',inline:'nearest'});
-  }
+  const remember=()=>{
+    const positions=scrollByRoute.current;
+    if(positions.size>=80&&!positions.has(routeHash))positions.delete(positions.keys().next().value);
+    positions.set(routeHash,window.scrollY);
+  };
+  window.addEventListener('scroll',remember,{passive:true});
+  return ()=>window.removeEventListener('scroll',remember);
 },[routeHash]);
+useEffect(()=>{
+  if(taskRoute?.eventId||taskRoute?.attemptId||taskRoute?.evidenceId||taskRoute?.section||projectRoute?.[2]||githubView?.job)return;
+  const offset=scrollByRoute.current.get(routeHash)??0;
+  const frame=requestAnimationFrame(()=>{
+    if(routeHash==='#engineering-briefing'){
+      document.getElementById('engineering-briefing')?.scrollIntoView();
+      return;
+    }
+    window.scrollTo(0,offset);
+    heading.current?.focus({preventScroll:true});
+  });
+  return ()=>cancelAnimationFrame(frame);
+},[routeHash]);
+const wantsCatalog=!demo&&(searchOpen||['tasks','detail','analytics','create'].includes(page));
+const recordCatalog=useCallback(data=>{
+  if(!Array.isArray(data?.projects)||!Array.isArray(data?.categories))return;
+  setProjectCatalog(data);
+  setCatalogState('ready');
+},[]);
+useEffect(()=>{
+  if(!wantsCatalog||projectCatalog||catalogRequest.current)return;
+  const stop=new AbortController();
+  catalogRequest.current=stop;
+  setCatalogState('loading');
+  void import('./projects-workspace.jsx')
+    .then(({projectRequest})=>projectRequest(null,verificationHeaders,{signal:stop.signal}))
+    .then(data=>{if(!stop.signal.aborted)recordCatalog(data)})
+    .catch(()=>{if(!stop.signal.aborted)setCatalogState('error')})
+    .finally(()=>{if(catalogRequest.current===stop)catalogRequest.current=null});
+  return ()=>{
+    stop.abort();
+    if(catalogRequest.current===stop)catalogRequest.current=null;
+  };
+},[wantsCatalog,Boolean(projectCatalog),recordCatalog]);
 const [engine,setEngine]=useState({status:'checking',tasks:[]});
 const [github,setGitHub]=useState(null),[proposals,setProposals]=useState(null);
 const [draft,setDraft]=useState(initialDraft),[publishError,setPublishError]=useState('');
@@ -207,6 +319,7 @@ const refresh=async(mode=demo,{quiet=false,signal}={})=>{
     const showFeed=j=>{
       if(signal?.aborted||id!==refreshId.current)return false;
       setHasLiveFeed(true);
+      setRefreshedAt(Date.now());
       setRecords(Array.isArray(j.records)?j.records:[]);
       setRevision(j.revision);
       setDeployedRevision(j.deployed_revision??null);
@@ -237,7 +350,7 @@ useEffect(()=>{
 },[page]);
 const [legacyHistory,setLegacyHistory]=useState(null);
 const [deployedRevision,setDeployedRevision]=useState(null);
-const watchingTasks=(Boolean(taskRoute)||page==='overview'||page==='merge')&&!demo;
+const watchingTasks=(Boolean(taskRoute)||['overview','merge','operations','activity','settings'].includes(page))&&!demo;
 const watchingExecution=watchingTasks&&engine.status==='available'&&(Boolean(engine.workerDispatch)||hasLiveTaskWork(engine.tasks));
 useEffect(()=>{
   if(!watchingExecution)return;
@@ -281,14 +394,27 @@ const displayTasks=useMemo(()=>demo?tasks:tasks.map(task=>{
   const lifecycle=summaries.get(task.id)?.lifecycle;
   return lifecycle?{...task,state:lifecycle.state,contractState:task.state}:task;
 }),[demo,tasks,summaries]);
-const attempts=by('attempt'),evidence=by('evidence'),profiles=by('verification_profile');
+const attempts=useMemo(()=>records.filter(record=>record.record_type==='attempt'),[records]),evidence=by('evidence'),profiles=by('verification_profile');
 const related=(id,type)=>records.filter(r=>r.record_type===type&&r.task_id===id);
 const activity=useMemo(()=>workspaceActivity(tasks,attempts,demo?new Map():summaries),[tasks,records,summaries,demo]);
 const work=activity.counts;
 const resetMetricFilters=event=>{
   if(!event.ctrlKey&&!event.metaKey&&!event.altKey&&!event.shiftKey)setFilters(defaultTaskFilters);
 };
-const chart=useMemo(()=>Array.from({length:14},(_,i)=>{const d=new Date();d.setHours(0,0,0,0);d.setDate(d.getDate()-13+i);return tasks.filter(t=>String(t.created_at).slice(0,10)===d.toISOString().slice(0,10)).length}),[tasks]);
+const chart=useMemo(()=>{
+  const counts=new Map();
+  for(const task of tasks){
+    const day=String(task.created_at??'').slice(0,10);
+    counts.set(day,(counts.get(day)??0)+1);
+  }
+  const now=new Date();
+  return Array.from({length:14},(_,i)=>{
+    const day=new Date(now);
+    day.setUTCDate(day.getUTCDate()-13+i);
+    const date=day.toISOString().slice(0,10);
+    return {date,count:counts.get(date)??0};
+  });
+},[tasks]);
 const traceCoverage=useMemo(()=>page==='overview'&&!demo
   ? observedTaskTraceCoverage(tasks,records.filter(record=>record.record_type==='attempt'),execution?.events??[]):null,
   [page,demo,tasks,records,execution?.events]);
@@ -302,7 +428,8 @@ const privateControls=!demo&&hasLiveFeed ? {...proposals?.controls,...Object.fro
 const workerAccess=!demo&&engine.status==='available'&&['configured','not_configured'].includes(engine.workerAccess)?engine.workerAccess:undefined;
 const activityFor=task=>taskActivity(task,related(task.id,'attempt'),execution?.events??[],demo?null:summaries.get(task.id)?.lifecycle,workerAccess);
 const current=tasks.find(t=>t.id===taskRoute?.id);
-const integrationRuns=useIntegrationRuns(verificationHeaders,!demo&&Boolean(current&&hasLiveFeed),current?.id);
+const integrationRuns=useIntegrationRuns(verificationHeaders,!demo&&
+  (page==='activity'||Boolean(current&&hasLiveFeed)),page==='activity'?undefined:current?.id);
 const publication=current?proposals?.publication?.[current.id]:null;
 const engineSummary=!demo&&current&&publication!=='pending'?summaries.get(current.id):null;
 const dependencyRevision=JSON.stringify((engineSummary?.task.prerequisites.task_ids??[]).map(id=>{
@@ -345,43 +472,20 @@ const select=id=>{
   setRouteHash(window.location.hash);
 };
 const proposalControls=current&&!demo&&Object.hasOwn(proposals?.controls??{},current.id)?proposals.controls[current.id]:null;
-const navigate=id=>{
-  if(id==='intelligence'){window.location.hash='#intelligence';return;}
-  setNewTaskProject(null);
-  if(id==='verifier'){
-    window.location.hash='#verifier';
-    return;
-  }
-  if(id==='projects'){
-    window.location.hash='#projects';
-    return;
-  }
-  if(id==='memory'){
-    window.location.hash='#memory';
-    return;
-  }
-  if(id==='merge'){
-    window.location.hash='#merge';
-    return;
-  }
-  if(id==='pulls'||id==='runs'){
-    window.location.hash=activityHref(id);
-    return;
-  }
-  if(id==='tasks'){
-    setFormError('');setPublishError('');
-    setPage('overview');
-    window.location.hash=taskHref();
-    setRouteHash(window.location.hash);
-    return;
-  }
-  if(routeHash){
-    window.history.pushState(null,'',window.location.pathname+window.location.search);
-    setRouteHash('');
-  }
-  setPage(id);setFormError('');setPublishError('');
+const navigate=(id,project=null)=>{
+  if(id==='detail')return;
+  setFormError('');
+  setPublishError('');
   if(id==='analytics'&&demo){setDemo(false);refresh(false)}
-  if(id==='create'){setDraft(initialDraft);proposalRequest.current=null;setActiveWorkstream(null);setCompletedWorkstream(null)}
+  if(id==='create'){
+    setDraft(initialDraft);
+    proposalRequest.current=null;
+    setActiveWorkstream(null);
+    setCompletedWorkstream(null);
+    setNewTaskProject(project);
+  }
+  const href=id==='task-return'?taskExplorerHash.current:workspaceDestination[id]??'#overview';
+  if(window.location.hash!==href)window.location.hash=href;
 };
 const create=async e=>{
   e.preventDefault();
@@ -442,9 +546,43 @@ const retryPublication=async()=>{
 const [projectRefresh,setProjectRefresh]=useState(0);
 const [verifierRefresh,setVerifierRefresh]=useState(0);
 const [verifierActionSlot,setVerifierActionSlot]=useState(null);
-const title=({overview:'Engineering overview',projects:'Project Control Center',tasks:'Task Control Center',verifier:'The Verifier','verifier-run':'Verification run',detail:current?.title??'Task inspection',merge:'Merge Workspace',analytics:'Engineering analytics',create:'Create task',intelligence:'Intelligence settings',pulls:'Pull requests',runs:'CI runs','github-detail':githubView?.kind==='pulls'?'Pull request':'CI run',memory:'Engineering Memory',commit:'Repository change',changelog:'Release notes'})[page],desc=({overview:'Systems intelligence / Engineering operations',projects:'Manage milestones and engineering work by project',tasks:'Create and manage private proposals. Inspect Tasks and their execution records.',verifier:'Independent verification and engineering assurance','verifier-run':'',detail:'Complete execution trace and acceptance evidence',merge:'Inspect pull requests, required checks, and verified merges into main',analytics:'Delivery, verification, and execution observations',create:'Structured engineering task intake',intelligence:'Connection, privacy and spending controls',pulls:'Find changes and inspect their GitHub details',runs:'Inspect workflow outcomes, jobs, and steps','github-detail':'Kgray44 / Aetherwake'})[page];
-useEffect(()=>{document.title=title+' · Aetherwake Observatory'},[title]);
-const githubUi={Metric,Panel,Rise,Status};
+const title=({overview:'Engineering overview',operations:'Execution',activity:'Activity and attention',memory:'Engineering Memory',commit:'Repository change',changelog:'Release notes',projects:'Project Control Center',tasks:'Task Control Center',verifier:'The Verifier','verifier-run':'Verification run',detail:current?.title??'Task inspection',merge:'Merge Workspace',analytics:'Engineering analytics',create:'Create task',intelligence:'Intelligence settings',settings:'Settings',pulls:'Pull requests',runs:'CI runs','github-detail':githubView?.kind==='pulls'?'Pull request':'CI run'})[page],desc=({overview:'',operations:'Worker availability and recorded execution',projects:'Manage milestones and engineering work by project',tasks:'Create and manage private proposals. Inspect Tasks and their execution records.',verifier:'Independent verification and engineering assurance','verifier-run':'',detail:'Complete execution trace and acceptance evidence',merge:'Inspect pull requests, required checks, and verified merges into main',analytics:'Delivery, verification, and execution observations',create:'Structured engineering task intake',intelligence:'Connection, privacy and spending controls',pulls:'Find changes and inspect their GitHub details',runs:'Inspect workflow outcomes, jobs, and steps','github-detail':''})[page];
+useEffect(()=>{document.title=title+' · '+(application?.name??'Engineering Command Core')},[title,application?.name]);
+const repository=application?.repository??github?.repository??null;
+const githubUi={Metric,Panel,Rise,Status,repository};
+const crumbs = useMemo(()=>{
+  if(page==='detail') {
+    const project=projectCatalog?.projects.find(item=>item.id===summaries.get(current?.id)?.project_id);
+    return [{label:'Tasks',href:'#tasks'},...(project?[{label:project.name,href:'#projects/'+project.id}]:[]),
+      {label:current?.title??'Task'}];
+  }
+  if(projectRoute?.[1]) {
+    const project=projectCatalog?.projects.find(item=>item.id===projectRoute[1]);
+    return [{label:'Projects',href:'#projects'},{label:project?.name??'Project'}];
+  }
+  if(page==='github-detail')return [{label:githubView.kind==='pulls'?'Pull requests':'CI runs',
+    href:activityHref(githubView.kind)},{label:'#'+githubView.id}];
+  if(page==='verifier-run')return [{label:'The Verifier',href:verifierTaskHref(verifierRoute.task)},{label:'Run profile'}];
+  return [{label:title}];
+},[page,projectCatalog,summaries,current,routeHash,title]);
+const searchEntries=useMemo(()=>searchOpen?workspaceSearchIndex({
+  destinations:[...workspaceNavigation.flatMap(([,rows])=>rows.map(([id,label])=>[id,label,workspaceDestination[id]])),
+    ['create','New task',workspaceDestination.create]],
+  tasks:displayTasks,summaries:demo?new Map():summaries,catalog:demo?null:projectCatalog,
+  github:demo?null:github,evidence,repository,
+}):[],[searchOpen,displayTasks,summaries,demo,projectCatalog,github,records,repository]);
+const setMode=mode=>{
+  if(mode===demo)return;
+  setDemo(mode);
+  refresh(mode);
+};
+const refreshWorkspace=()=>{
+  if(page==='settings')setSettingsRefresh(version=>version+1);
+  else if(page==='projects')setProjectRefresh(version=>version+1);
+  else if(verifierRoute)setVerifierRefresh(version=>version+1);
+  else refresh();
+};
+const feedStatus=error?(hasLiveFeed?'stale':'offline'):loading?'loading':hasLiveFeed?'current':'offline';
 const jumpToSection=id=>{
   const panel=document.getElementById(id);
   panel?.querySelector('h2,h3')?.focus({preventScroll:true});
@@ -455,25 +593,85 @@ const dispatchObservation=!demo&&watchingTasks&&engine.status==='available'&&
   <div className="notice"><Radio size={16}/><span>{dispatchStatus.label}{Number.isInteger(engine.workerDispatch?.total_slots)&&
     <> · {engine.workerDispatch.active_slots} of {engine.workerDispatch.total_slots} execution slots in use</>}{dispatchStatus.at&&
     <> · Last verified worker heartbeat <time dateTime={dispatchStatus.at}>{new Date(dispatchStatus.at).toLocaleString()}</time></>}</span></div>;
-return <div className="app-shell"><Ambient/><aside className="sidebar"><div className="brand"><span className="brand-logo"><Layers3 size={21} strokeWidth={1.6}/></span><div><b>{brandName.toUpperCase()}</b><small>ENGINEERING SYSTEMS</small></div></div><div className="rail-caption">OPERATIONS</div><nav>{nav.map(([id,label,Icon])=><motion.button key={id} className={'nav-link '+((activeNavigation===id)?'selected':'')} onClick={()=>navigate(id)} whileHover={{x:3}} whileTap={{scale:.98}}><Icon size={17} strokeWidth={1.7}/>{label}{(activeNavigation===id)&&<motion.span className="nav-indicator" layoutId="nav-indicator" transition={{type:'spring',stiffness:350,damping:30}}/>}</motion.button>)}</nav><div className="sidebar-bottom"><div className="connect-label"><span className="live-dot"/> {proposals?'PRIVATE SITES HOST':'LOCAL CONTROL PLANE'}</div><div className="mono">{short(revision)}</div><div>CONTRACT v1.0 · PHASE E</div></div></aside><main className="main"><header className="topbar"><div><div className="overline"><span className="overline-line"/>{brandName.toUpperCase()} / ENGINEERING OBSERVATORY</div>{page!=='verifier-run'&&<h1 ref={heading} tabIndex={-1}>{title}</h1>}{desc&&<p>{desc}</p>}</div><div className="header-actions" ref={setVerifierActionSlot}>{demo&&<span className="demo-flag">SIMULATED DATA</span>}{page==='analytics'?<span className="connect-label"><span className="live-dot"/> Live sources</span>:<div className="mode-toggle">{['Live','Demo'].map(m=><button key={m} className={(demo===(m==='Demo'))?'on':''} onClick={()=>{const v=m==='Demo';setDemo(v);refresh(v)}}>{m}</button>)}</div>}<motion.button className="icon-button" aria-label="Refresh records" title="Refresh" whileTap={reduce?undefined:{rotate:160}} onClick={()=>{if(page==='projects')setProjectRefresh(version=>version+1);else if(verifierRoute)setVerifierRefresh(version=>version+1);else refresh()}}><RefreshCw size={17}/></motion.button>{page==='overview'&&<button className="quiet-button" onClick={()=>navigate('tasks')}>Browse Tasks <ArrowRight size={13}/></button>}{!verifierRoute&&<motion.button className="primary-button" whileHover={{y:-2}} whileTap={{scale:.97}} onClick={()=>navigate('create')}><Plus size={16}/> New task</motion.button>}</div></header>
-<AskECC headers={verificationHeaders} demo={demo} projectId={projectRoute?.[1]} currentTaskId={taskRoute?.id??verifierRoute?.task}
-  actions={intelligenceActions({page,demo,projectId:projectRoute?.[1],githubKind:githubView?.kind,githubId:githubView?.id,lessonId:memoryRoute?.[1]})}/>
-{!demo&&proposals?.verification&&<div className="notice"><ShieldCheck size={16}/>Isolated verification proposals</div>}{error&&<div className="notice error" role="status"><CircleAlert size={17}/>{error}</div>}{loading&&<div className="notice"><Radio size={16}/>Synchronizing engineering record feed…</div>}{watchingTasks&&engine.status==='error'&&engine.tasks.length>0&&<div className="notice" role="status"><Radio size={16}/>Task registry refresh failed. Showing the last known execution state.</div>}<motion.div key={page+(taskRoute?.id?'-'+taskRoute.id:'')+(projectRoute?.[1]?'-'+projectRoute[1]:'')+(githubView?.id?'-'+githubView.kind+'-'+githubView.id:'')+(demo?'-demo':'-live')} initial={reduce?false:{opacity:0,y:14}} animate={{opacity:1,y:0}} transition={{duration:reduce?.01:.3,ease}} className="view">
-{dispatchObservation}
-{page==='overview'&&!demo&&proposals&&<EngineeringBriefing headers={verificationHeaders} Panel={Panel} refresh={revision}/>}
-{page==='memory'&&<Suspense fallback={<p role="status">Loading Engineering Memory…</p>}><EngineeringMemory key={memoryRoute?.[1]??'list'} headers={verificationHeaders} lessonId={memoryRoute?.[1]} Panel={Panel} demo={demo}/></Suspense>}
-{page==='commit'&&!demo&&<CommitIntelligence key={commitRoute[1]} sha={commitRoute[1]} pr={commitRoute[2]} headers={verificationHeaders} Panel={Panel}/>}
-{page==='changelog'&&!demo&&<Changelog headers={verificationHeaders} Panel={Panel} mainRevision={github?.main?.revision}/>}
-{['commit','changelog'].includes(page)&&demo&&<p className="notice">Switch to Live mode to read repository changes.</p>}
-{page==='overview'&&<><div className="metrics"><Metric name="Registered tasks" value={tasks.length} meta={usingEngineRegistry?'Engine registry · partial view':'Canonical v1 records'} Icon={Boxes} index={0}/><Metric name="Accepted" href={taskHref(undefined,'accepted')} onClick={resetMetricFilters} value={work.accepted} meta="Explicit task outcomes" Icon={CheckCircle2} index={1}/><Metric name="Executing" href={taskHref(undefined,'active')} onClick={resetMetricFilters} value={engine.status==='available'?work.active:'Unavailable'} meta={work.reportedRunning?work.reportedRunning+' last reported running':workerAccess==='not_configured'&&!work.active?'Codex worker access unavailable':'Engine-confirmed activity'} Icon={Activity} index={2}/><Metric name="At risk" href={taskHref(undefined,'issues')} onClick={resetMetricFilters} value={work.issues} meta="Blocked + failed" Icon={CircleAlert} index={3}/><Metric name="Reported success" href={taskHref(undefined,'succeeded')} onClick={resetMetricFilters} value={work.succeeded} meta="Tasks with a reported successful attempt" Icon={Clock3} index={4}/></div><div className="wide-grid"><Rise delay={.12}><Panel title="Engineering throughput" kicker="01 / ACTIVITY SIGNAL" right={<span className="panel-meta">TASK ARRIVAL · 14D</span>}><Timeline values={chart}/><div className="chart-footer">TASKS CREATED <span>Only observed records shown</span></div></Panel></Rise><StickySectionAside><Rise delay={.19}><Panel title="Delivery integrity" kicker="02 / ACCEPTANCE" right={<ShieldCheck size={18} className="muted-icon"/>}><div className="accept-head"><strong>{tasks.length?Math.round(100*work.accepted/tasks.length)+'%':'—'}</strong><small>ACCEPTED TASKS</small></div><div className="track"><motion.span initial={{width:0}} animate={{width:(tasks.length?100*work.accepted/tasks.length:0)+'%'}} transition={{duration:.9,ease}}/></div><DetailLine name="Execution attempts" value={attempts.length}/><DetailLine name="Awaiting owner review" value={<a className="text-button" aria-label={work.review+' Tasks awaiting owner review'} href={taskHref(undefined,'review')} onClick={resetMetricFilters}>{work.review}</a>}/><DetailLine name="Queued, scheduled, or paused" value={<a className="text-button" aria-label={work.waiting+' queued, scheduled, or paused Tasks'} href={taskHref(undefined,'waiting')} onClick={resetMetricFilters}>{work.waiting}</a>}/><DetailLine name="Tasks with no linked execution" value={work.unlinked}/><DetailLine name="Observed trace time" value={observedTime}/>
-{traceCoverage?.spans>0&&<DetailLine name="Trace timing coverage"
-  value={traceCoverage.tasks+' '+(traceCoverage.tasks===1?'Task':'Tasks')+' · '+traceCoverage.spans+' '+(traceCoverage.spans===1?'span':'spans')}/>}
-<DetailLine name="Failed attempts" value={attempts.filter(a=>a.state==='failed').length}/><DetailLine name="Imported evidence records" value={evidence.length}/><DetailLine name="Reported passes (unverified)" value={evidence.filter(e=>e.result==='passed').length}/><DetailLine name="Tasks without acceptance" value={tasks.length-work.accepted}/></Panel></Rise></StickySectionAside></div><Rise delay={.24}><Panel title="Recent engineering work" kicker="03 / TASK FEED" right={<button className="text-button" onClick={()=>navigate('tasks')}>Open Task Control Center <ArrowRight size={15}/></button>}><TaskRows tasks={displayTasks.filter(task=>task.state!=='archived').slice(0,9)} controls={privateControls} related={related} activityFor={activityFor} Status={Status} overviewResults={overviewResults}/></Panel></Rise>{!demo&&proposals&&<ExecutionFeed execution={execution} records={records} headers={verificationHeaders} onRefresh={()=>refresh(false)} automatic={telemetryScope?automaticTelemetry:null}/>} {!demo&&github&&<Rise><Panel title="GitHub repository activity" kicker="PUBLIC ENGINEERING SOURCES"><GitHubFeed data={github}/></Panel></Rise>}</>}
-{page==='projects'&&<Suspense fallback={<p role="status">Loading Projects…</p>}>
-  <ProjectsWorkspace projectId={projectRoute?.[1]} headers={verificationHeaders} Panel={Panel} Status={Status} Metric={Metric} DetailLine={DetailLine}
-    refreshVersion={projectRefresh} onJump={jumpToSection} demo={demo} onNewTask={project=>{navigate('create');setNewTaskProject(project)}}/>
+return <div className="app-shell ecc-shell" data-workspace={activeNavigation} data-application={siteApplication} data-density={preference.density}>
+<a className="ecc-skip" href="#main-workspace" onClick={event=>{
+  event.preventDefault();
+  document.getElementById('main-workspace')?.focus();
+}}>Skip to workspace</a>
+<WorkspaceSidebar active={activeNavigation} navigate={navigate} attention={work.issues} preference={settings?.preferences.values.sidebar}/>
+<main className="main ecc-main" id="main-workspace" tabIndex={-1}>
+<WorkspaceToolbar breadcrumbs={crumbs} repository={repository} application={application} headers={verificationHeaders} demo={demo} feedStatus={feedStatus}
+  refreshedAt={refreshedAt} revision={revision} onMode={setMode} onRefresh={refreshWorkspace}
+  onSearch={()=>setSearchOpen(true)} onCreate={()=>navigate('create')} showCreate={!verifierRoute&&page!=='create'&&!projectRoute?.[1]}
+  keepLive={page==='analytics'} actionSlot={setVerifierActionSlot}/>
+<Suspense fallback={null}><AskECC headers={verificationHeaders} demo={demo}
+  projectId={projectRoute?.[1]} currentTaskId={taskRoute?.id??verifierRoute?.task}
+  actions={intelligenceActions({page,demo,projectId:projectRoute?.[1],githubKind:githubView?.kind,githubId:githubView?.id,
+    taskId:taskRoute?.id,lessonId:memoryRoute?.[1],settingsSection:settingsRoute?.[1],settingsHref:'#settings/intelligence'})}/></Suspense>
+<header className="topbar ecc-workspace-header"><div>
+  {page!=='verifier-run'&&<h1 ref={heading} tabIndex={-1}>{title}</h1>}{desc&&<p>{desc}</p>}
+</div></header>
+{!demo&&proposals?.verification&&<div className="notice"><ShieldCheck size={16}/>Isolated verification proposals</div>}
+{error&&<div className="notice error" role="status"><CircleAlert size={17}/>{error}</div>}
+{loading&&!hasLiveFeed&&<div className="notice" role="status"><Radio size={16}/>Synchronizing engineering record feed…</div>}
+{watchingTasks&&engine.status==='error'&&engine.tasks.length>0&&<div className="notice" role="status"><Radio size={16}/>Task registry refresh failed. Showing the last known execution state.</div>}
+<motion.div key={page+(taskRoute?.id?'-'+taskRoute.id:'')+(projectRoute?.[1]?'-'+projectRoute[1]:'')+(githubView?.id?'-'+githubView.kind+'-'+githubView.id:'')+(demo?'-demo':'-live')}
+  initial={reduce?false:{opacity:.6,y:5}} animate={{opacity:1,y:0}} transition={{duration:reduce?0:.25,ease}} className="view ecc-view">
+{(page==='overview'||page==='operations')&&
+  <OperationsDashboard tasks={displayTasks} attempts={attempts} events={demo?[]:execution?.events??[]}
+    summaries={demo?new Map():summaries} activity={activity} catalog={demo?null:projectCatalog}
+    engineState={demo?'absent':engine.status} dispatch={engine.workerDispatch} dispatchStatus={dispatchStatus}
+    refreshedAt={refreshedAt} demo={demo} Status={Status} onMetric={resetMetricFilters} attentionOnly={page!=='overview'}/>}
+{page==='overview'&&<>
+  {!demo&&proposals&&<Suspense fallback={null}><EngineeringBriefing headers={verificationHeaders}
+    Panel={Panel} refresh={revision}/></Suspense>}
+  <Rise><Panel title="Recent engineering work" right={<a className="text-button" href="#tasks">Open Task Control Center <ArrowRight size={15}/></a>}>
+    <TaskRows tasks={displayTasks.filter(task=>task.state!=='archived').slice(0,9)} controls={privateControls} related={related}
+      activityFor={activityFor} Status={Status} overviewResults={overviewResults}/>
+  </Panel></Rise>
+  <div className="wide-grid ecc-overview-history">
+    <Panel title="Engineering throughput" right={<span className="panel-meta">14 DAYS</span>}>
+      <p className="ecc-section-description">Task arrivals by day from records in this workspace.</p>
+      <Timeline values={chart}/>
+      <DetailLine name="Registered Tasks" value={tasks.length}/>
+      <DetailLine name="Tasks with reported successful attempts" value={<a className="text-button"
+        href={taskHref(undefined,'succeeded')} onClick={resetMetricFilters}>{work.succeeded}</a>}/>
+    </Panel>
+    <Panel title="Delivery integrity" right={<ShieldCheck size={18} className="muted-icon"/>}>
+      <div className="accept-head"><strong>{tasks.length?Math.round(100*work.accepted/tasks.length)+'%':'—'}</strong>
+        <small>ACCEPTED TASKS</small></div>
+      <div className="track"><span style={{width:(tasks.length?100*work.accepted/tasks.length:0)+'%'}}/></div>
+      <DetailLine name="Execution attempts" value={attempts.length}/>
+      <DetailLine name="Awaiting owner review" value={<a className="text-button" aria-label={work.review+' Tasks awaiting owner review'}
+        href={taskHref(undefined,'review')} onClick={resetMetricFilters}>{work.review}</a>}/>
+      <DetailLine name="Queued, scheduled, or paused" value={<a className="text-button" aria-label={work.waiting+' queued, scheduled, or paused Tasks'}
+        href={taskHref(undefined,'waiting')} onClick={resetMetricFilters}>{work.waiting}</a>}/>
+      <DetailLine name="Tasks with no linked execution" value={work.unlinked}/>
+      <DetailLine name="Observed trace time" value={observedTime}/>
+      {traceCoverage?.spans>0&&<DetailLine name="Trace timing coverage" value={traceCoverage.tasks+' Tasks · '+traceCoverage.spans+' spans'}/>}
+      <DetailLine name="Failed attempts" value={attempts.filter(attempt=>attempt.state==='failed').length}/>
+      <DetailLine name="Imported evidence records" value={evidence.length}/>
+      <DetailLine name="Reported passes (unverified)" value={evidence.filter(item=>item.result==='passed').length}/>
+      <DetailLine name="Tasks without acceptance" value={tasks.length-work.accepted}/>
+    </Panel>
+  </div>
+</>}
+{page==='operations'&&!demo&&proposals&&<Suspense fallback={<p role="status">Loading worker observations…</p>}>
+  <WorkerObservations headers={verificationHeaders} Panel={Panel} refresh={Math.floor((refreshedAt??0)/60000)}/>
 </Suspense>}
-{page==='tasks'&&<Rise><TaskExplorer tasks={displayTasks} work={taskRoute?.work??'all'} workActivity={activity} controls={privateControls} related={related} activityFor={activityFor}
+{(page==='overview'||page==='operations')&&!demo&&proposals&&<ExecutionFeed execution={execution} records={records}
+  tasks={tasks} repository={repository} headers={verificationHeaders} onRefresh={()=>refresh(false)}
+  automatic={telemetryScope?automaticTelemetry:null}/>}
+{page==='operations'&&!demo&&!proposals&&<Panel title="Measured execution">
+  <p className="low">The private execution projection is unavailable in this workspace.</p>
+</Panel>}
+{page==='overview'&&!demo&&github&&<Panel title="GitHub repository activity"><GitHubFeed data={github}/></Panel>}
+{page==='projects'&&<Suspense fallback={<p role="status">Loading Projects…</p>}>
+  <ProjectsWorkspace projectId={projectRoute?.[1]} projectSection={projectRoute?.[2]??new URLSearchParams(projectRoute?.[3]).get('section')}
+    initialCategory={new URLSearchParams(projectRoute?.[3]).get('category')??''} onCatalog={recordCatalog} headers={verificationHeaders} Panel={Panel} Status={Status} Metric={Metric} DetailLine={DetailLine}
+    refreshVersion={projectRefresh} onJump={jumpToSection} demo={demo} preferences={preference} onNewTask={project=>navigate('create',project)}/>
+</Suspense>}
+{page==='tasks'&&<Rise><TaskExplorer tasks={displayTasks} projects={demo?[]:projectCatalog?.projects??[]} summaries={demo?new Map():summaries} work={taskRoute?.work??'all'} workActivity={activity} controls={privateControls} related={related} activityFor={activityFor}
   Status={Status} Panel={Panel} loading={loading} filters={filters} setFilters={setFilters} onCreate={()=>navigate('create')}/></Rise>}
 {verifierRoute&&<Suspense fallback={<p role="status">Loading verification records…</p>}>
   {verifierRoute.run
@@ -484,65 +682,135 @@ return <div className="app-shell"><Ambient/><aside className="sidebar"><div clas
         headers={verificationHeaders} demo={demo} refreshVersion={verifierRefresh} initialDispatch={verifierRoute.start} actionSlot={verifierActionSlot}
         runHref={id=>verifierRunHref(id,verifierRoute.task)} baseHref="#verifier"/>}
 </Suspense>}
-{(page==='pulls'||page==='runs')&&<Suspense fallback={<p role="status">Loading repository activity…</p>}><GitHubActivityList kind={page} group={activityGroup(page)} ui={githubUi}
+{(page==='pulls'||page==='runs')&&<Suspense fallback={<p role="status">Loading repository activity…</p>}><GitHubActivityList kind={page} group={activityGroup(page)} ui={githubUi} tasks={demo?[]:tasks} summaries={demo?new Map():summaries} records={records}
   ci={{ headers:verificationHeaders, live:!demo&&Boolean(proposals), mainRevision:github?.main?.status==='available'?revision:null }}
-  filters={githubFilters[page]} setFilters={next=>setGitHubFilters(previous=>({...previous,[page]:next}))}/></Suspense>}
-{page==='github-detail'&&<Suspense fallback={<p role="status">Loading GitHub details…</p>}><GitHubActivityDetails kind={githubView.kind} id={githubView.id} group={activityGroup(githubView.kind)}
+  filters={githubFilters[page]??defaultPullFilters} setFilters={next=>setGitHubFilters(previous=>({...previous,[page]:next}))}/></Suspense>}
+{page==='github-detail'&&<Suspense fallback={<p role="status">Loading GitHub details…</p>}><GitHubActivityDetails kind={githubView.kind} id={githubView.id} group={activityGroup(githubView.kind)} job={githubView.job}
+  section={githubView.section} tasks={demo?[]:tasks} summaries={demo?new Map():summaries} runs={activityGroup('runs')}
   headers={verificationHeaders} live={!demo&&Boolean(proposals)} ui={githubUi}
   investigation={{ records, events: execution?.events ?? [], github,
     openTask: taskId => { navigate('detail'); select(taskId); } }}/></Suspense>}
-{page==='merge'&&<MergeWorkspace headers={verificationHeaders} demo={demo}
-  initialTask={new URLSearchParams(mergeRoute?.[1]).get('task')}
+{page==='merge'&&<MergeWorkspace headers={verificationHeaders} demo={demo} tasks={tasks}
+  initialView={new URLSearchParams(mergeRoute?.[1]).get('view')} defaultRepairLimit={preference.merge_repair_limit} defaultReadiness={preference.merge_readiness}
+  initialTask={new URLSearchParams(mergeRoute?.[1]).get('task')} initialRun={new URLSearchParams(mergeRoute?.[1]).get('run')}
   pulls={github?.pulls?.items?.filter(pr=>pr.state==='open')??[]}
   acceptedTasks={tasks.filter(task=>task.owner_acceptance==='accepted')}/>}
 {page==='analytics'&&<Suspense fallback={<p role="status">Loading engineering analytics…</p>}><EngineeringAnalyticsPage
   records={records} events={execution?.events} github={demo?null:github} execution={demo?null:execution}
-  ready={!demo&&hasLiveFeed} ui={githubUi} headers={verificationHeaders}/></Suspense>}
-{page==='detail'&&(current?<><div className="task-detail-toolbar"><button className="back" onClick={()=>navigate('tasks')}><ArrowLeft size={15}/> Back to Task Control Center</button>
-{conversation&&<a className="primary-button" href={codexThreadHref(conversation)}>Open in Codex</a>}
-<TaskReportExport key={current.id} disabled={!demo&&(loadingPrice||!hasLiveFeed||Boolean(engineSummary&&!canonical)||Boolean(proposalControls&&legacyHistory?.taskId!==current.id))}
-  snapshot={{task:canonical?.task??current,canonical,attempts:taskAttempts,pricing,workerAccess,records,events:taskEvents,audits:taskAudits,github:demo?null:github,telemetrySource:taskTelemetrySource,integrationRuns:integrationRuns.runs,
-    coverage:demo?'Simulated demonstration data. Times use UTC.':legacyHistory?.taskId===current.id&&legacyHistory?.unavailable?'Legacy proposal audit history could not be read. The report includes the remaining linked records. Times use UTC.':undefined}}/></div>
-<nav className="task-section-nav" aria-label="Jump to Task section">
-  {engineSummary&&<button className="quiet-button" disabled={!hasLiveFeed} onClick={()=>jumpToSection('task-controls')}>Execution controls</button>}
-  {!demo&&canonical&&<button className="quiet-button" onClick={()=>jumpToSection('task-verifier-checklist')}>Verification checklist</button>}
-  <button className="quiet-button" onClick={()=>jumpToSection('task-timeline')}>Timeline</button>
-  <button className="quiet-button" onClick={()=>jumpToSection('task-development-notes')}>Development notes</button>
-  {(proposalControls||canonical&&hasLiveFeed&&!publishedIntake)&&<button className="quiet-button" onClick={()=>jumpToSection('task-editor')}>Task editor</button>}
-  <button className="quiet-button" onClick={()=>jumpToSection('task-attempts')}>Attempts</button>
-  <button className="quiet-button" onClick={()=>jumpToSection('task-evidence')}>Evidence</button>
-  {!demo&&canonical&&<button className="quiet-button" onClick={()=>jumpToSection('task-delivery')}>Completion recap</button>}
-  <button className="quiet-button" onClick={()=>jumpToSection('task-telemetry')}>Telemetry</button>
-  {canonical&&!demo&&hasLiveFeed&&<button className="quiet-button" onClick={()=>jumpToSection('task-execution-intelligence')}>Execution intelligence</button>}
-</nav>
-{!demo&&canonical&&<Suspense fallback={<p role="status">Loading verification checklist.</p>}>
-  <TaskVerification key={current.id} taskId={current.id} headers={verificationHeaders} version={canonical.version}
-    criteria={canonical.task.acceptance?.criteria??[]}/>
-</Suspense>}
-{detailState==='completed'&&<div className="task-completion" role="status"><CheckCircle2 size={24} aria-hidden="true"/><div><strong>Implementation complete</strong><small>Owner accepted the verified result.</small></div></div>}
-{!demo&&(canonical?.task??current).owner_acceptance==='accepted'&&
-  <IntegrationTaskStatus {...integrationRuns} taskId={current.id} attemptId={canonical?.attempts.at(-1)?.id}/>}
-{statusBanner&&<div className={'task-completion task-execution-banner '+(statusBanner.tone??'neutral')} role="status">
-  {statusBanner.tone==='error'?<CircleAlert size={24} aria-hidden="true"/>:<Activity size={24} aria-hidden="true"/>}
-  <div><strong>{statusBanner.title}</strong>{statusBanner.description&&<small>{statusBanner.description}</small>}
-    {statusBanner.at&&<small><time dateTime={statusBanner.at}>{fmt(statusBanner.at)}</time></small>}
-    {executionStatus&&nextAction&&<small>{nextAction.description}</small>}</div>
-  <button className="quiet-button" onClick={()=>jumpToSection(statusSection)}>{
-    ({'task-evidence':'View evidence','task-attempts':'View attempts','task-controls':'View controls'})[statusSection]}</button>
-</div>}
-<EngineeringTerm value={detailState}/>
-{detailState==='archived'&&<p className="notice" role="status">Task archived{(canonical?.task??current).owner_acceptance==='accepted'?' · Owner accepted the final result.':''}</p>}
+  ready={!demo&&hasLiveFeed} projects={projectCatalog?.projects??[]} summaries={summaries} ui={githubUi} headers={verificationHeaders}/></Suspense>}
+{page==='detail'&&(current?(()=>{
+  const task=canonical?.task??current;
+  const projectId=canonical?.project_id??summaries.get(task.id)?.project_id;
+  const project=projectCatalog?.projects.find(item=>item.id===projectId);
+  const available=['overview','activity','attempts','evidence','telemetry','dependencies','specification',
+    ...(engineSummary&&hasLiveFeed?['execution']:[]),...((canonical||engineSummary)?['delivery']:[])];
+  const requested=taskRoute?.section??(taskRoute?.attemptId?'attempts':taskRoute?.eventId?'activity':taskRoute?.evidenceId?'evidence':'overview');
+  const section=available.includes(requested)?requested:'overview';
+  const openAttempt=id=>{ window.location.hash=taskAttemptHref(task.id,id); };
+  const nextSection=({'task-controls':'execution','task-attempts':'attempts','task-evidence':'evidence'})[statusSection];
+  return <div className="task-workspace">
+    <TaskIdentity task={task} project={project} projectId={projectId}
+      state={canonical?.lifecycle.recovered_candidate&&detailState==='verifying'?'candidate_recovered':detailState}
+      priority={canonical?.priority??engineSummary?.priority??proposalControls?.priority}
+      activity={activityFor(current)} attempt={taskAttempts.at(-1)} attemptLive={Boolean(canonical&&detailState==='running')} Status={Status}/>
+    <div className="task-detail-toolbar">
+      <button className="back" onClick={()=>navigate('task-return')}><ArrowLeft size={15}/> Back to Task Control Center</button>
+      <div className="task-detail-actions">
+        {!demo&&canonical&&<Suspense fallback={null}><TaskVerification taskId={current.id} headers={verificationHeaders} version={canonical.version} criteria={canonical.task.acceptance?.criteria??[]}/></Suspense>}
+        {conversation&&<a className="primary-button" href={codexThreadHref(conversation)}>Open in Codex</a>}
+        <TaskReportExport key={current.id} disabled={!demo&&(loadingPrice||!hasLiveFeed||Boolean(engineSummary&&!canonical)||Boolean(proposalControls&&legacyHistory?.taskId!==current.id))}
+          snapshot={{task,canonical,attempts:taskAttempts,pricing,workerAccess,records,events:taskEvents,audits:taskAudits,github:demo?null:github,telemetrySource:taskTelemetrySource,integrationRuns:integrationRuns.runs,
+            coverage:demo?'Simulated demonstration data. Times use UTC.':legacyHistory?.taskId===current.id&&legacyHistory?.unavailable?'Legacy proposal audit history could not be read. The report includes the remaining linked records. Times use UTC.':undefined}}/>
+      </div>
+    </div>
+    <TaskSectionNav taskId={current.id} section={section} visible={available}/>
+    <Suspense fallback={null}><EngineeringTerm value={detailState}/></Suspense>
+    {detailState==='completed'&&<div className="task-completion" role="status"><CheckCircle2 size={24} aria-hidden="true"/><div><strong>Implementation complete</strong><small>Owner accepted the verified result.</small></div></div>}
+    {statusBanner&&<div className={'task-completion task-execution-banner '+(statusBanner.tone??'neutral')} role="status">
+      {statusBanner.tone==='error'?<CircleAlert size={24} aria-hidden="true"/>:<Activity size={24} aria-hidden="true"/>}
+      <div><strong>{statusBanner.title}</strong>{statusBanner.description&&<small>{statusBanner.description}</small>}
+        {statusBanner.at&&<small><time dateTime={statusBanner.at}>{fmt(statusBanner.at)}</time></small>}
+        {executionStatus&&nextAction&&<small>{nextAction.description}</small>}</div>
+      {nextSection&&available.includes(nextSection)&&section!==nextSection&&<a className="quiet-button" href={taskSectionHref(task.id,nextSection)}>{
+        ({evidence:'View evidence',attempts:'View attempts',execution:'View controls'})[nextSection]}</a>}
+    </div>}
+    {detailState==='archived'&&<p className="notice" role="status">Task archived{task.owner_acceptance==='accepted'?' · Owner accepted the final result.':''}</p>}
+    <TaskSection id="overview" section={section}>
+      <div className="task-overview-layout">
+        <Panel title="Objective">
+          <p className="objective">{task.objective}</p>
+          <TaskScopeSummary task={task}/>
+          {!demo&&proposals?.stale_revision_tasks?.includes(task.id)&&<div className="notice">This proposal uses the last observed GitHub main revision. Confirm its source revision before starting work.</div>}
+          {!demo&&publication==='published'&&<p><a className="proposal-link" href={githubProposalFolder.replace('/tree/','/blob/')+'/'+task.id+'.json'}>View proposal on GitHub</a></p>}
+          {!demo&&publication==='pending'&&<div className="notice"><span>{publishError||'Saved privately. GitHub publication is pending.'}</span>{proposals.publication_configured&&<button className="quiet-button" disabled={saving} onClick={retryPublication}>Retry publication</button>}</div>}
+          {(proposalControls||canonical&&hasLiveFeed&&!publishedIntake)&&<a className="text-button" href={taskSectionHref(task.id,'specification')}>Open Task editor <ArrowRight size={15} aria-hidden="true"/></a>}
+        </Panel>
+        <Panel title="Acceptance">
+          <DetailLine name="Required outcomes" value={task.acceptance?.criteria?.length??0}/>
+          <DetailLine name="Owner decision" value={task.owner_acceptance||'Unavailable'}/>
+          <DetailLine name="Owner-reviewed criteria" value={reviewedCriteria.size}/>
+          <DetailLine name="Verification profile" value={task.acceptance?.profile_id}/>
+          <p><a className="text-button" href={taskSectionHref(task.id,'evidence')}>Inspect acceptance and evidence <ArrowRight size={15} aria-hidden="true"/></a></p>
+        </Panel>
+      </div>
+      {canonical&&taskAudits.length>0&&<Panel title="Lifecycle"><TaskLifecycleHistory taskId={task.id} audits={taskAudits}/></Panel>}
+      {!demo&&task.owner_acceptance==='accepted'&&<IntegrationTaskStatus {...integrationRuns} taskId={task.id} attemptId={canonical?.attempts.at(-1)?.id}/>}
+    </TaskSection>
+    <TaskSection id="execution" section={section}>
+      {dispatchObservation}
 {engineSummary&&hasLiveFeed&&<Rise><Panel id="task-controls" title="Execution controls">
   {engineTask.error&&<p role="alert">{engineTask.error}</p>}
   {canonical?<Suspense fallback={<p role="status">Loading execution controls…</p>}><TaskEngineControls detail={canonical} workerAccess={workerAccess} workerDispatch={canonical.worker_dispatch??engine.workerDispatch} publishedIntake={publishedIntake} onCommand={engineTask.command} tasks={canonicalTasks} Status={Status}/></Suspense>:!engineTask.error&&<p role="status">Loading canonical Task state…</p>}
 </Panel></Rise>}
+    </TaskSection>
+    <TaskSection id="activity" section={section}>
 <Rise><Panel id="task-timeline" title="Task Timeline"><TaskTimeline key={current.id} task={canonical?.task??current} canonical={canonical} github={demo?null:github} telemetrySource={taskTelemetrySource} attempts={taskAttempts} events={taskEvents} audits={taskAudits}
   executorAttempt={canonical?.attempts.at(-1)} executorState={canonical?.lifecycle.state}
-  evidence={related(current.id,'evidence')} records={records} requestedEvent={taskRoute?.eventId} onOpenAttempt={id=>jumpToSection('task-attempt-'+id)}/></Panel></Rise>
+  evidence={related(current.id,'evidence')} records={records} requestedEvent={taskRoute?.eventId} onOpenAttempt={openAttempt}/></Panel></Rise>
 <Rise><Panel id="task-development-notes" title="Development Notes">
   <DevelopmentNotes key={current.id} taskId={current.id} headers={verificationHeaders}
     events={developmentNotes} landedCI={canonical?.landed_ci} hosted={!demo&&(Boolean(proposals)||engine.status==='available')}/>
 </Panel></Rise>
+    </TaskSection>
+    <TaskSection id="attempts" section={section}>
+{!demo&&hasLiveFeed&&<Suspense fallback={<p role="status">Loading failure investigation…</p>}><TaskFailureInvestigation key={current.id} task={current} records={records}
+    events={execution?.events ?? []} github={github} ui={githubUi}/></Suspense>}
+<Rise><Panel id="task-attempts" title="Execution attempts"><TaskAttemptComparison task={task} canonical={canonical} attempts={taskAttempts} events={taskEvents} pricing={pricing} evidence={related(task.id,'evidence')} Status={Status}/><TaskAttemptHistory key={current.id} attempts={taskAttempts} events={taskEvents} audits={taskAudits} evidence={related(current.id,'evidence')} Status={Status}/></Panel></Rise>
+    </TaskSection>
+    <TaskSection id="evidence" section={section}>
+<Rise delay={.08}><Panel title="Acceptance matrix" kicker="REQUIRED OUTCOMES" right={<span className="panel-meta">{current.acceptance?.criteria?.length||0} CRITERIA</span>}><TaskAcceptanceMatrix task={canonical?.task??current} canonical={canonical} evidence={related(current.id,'evidence')}
+  attempts={taskAttempts} reviewed={reviewedCriteria} Status={Status}/></Panel></Rise>
+<Rise><Panel id="task-evidence" title="Evidence ledger"><TaskEvidenceLedger task={canonical?.task??current} evidence={related(current.id,'evidence')} attempts={taskAttempts} reviewed={[...reviewedCriteria.values()]} reviewNotes={canonical?.lifecycle.review_notes} events={taskEvents} telemetrySource={taskTelemetrySource} requestedEvidence={taskRoute?.evidenceId} Status={Status}/></Panel></Rise>
+    </TaskSection>
+    <TaskSection id="telemetry" section={section}>
+<Rise><Panel id="task-telemetry" title="Telemetry">{!demo&&<DetailLine name="Telemetry last imported" value={execution?.events?.some(event=>event.task_id===task.id)?fmt(execution.generated_at):"No trace in current snapshot"}/>}<Suspense fallback={<p role="status">Loading Task telemetry…</p>}>
+  <TaskTelemetry key={current.id} task={canonical?.task??current} canonical={canonical} attempts={taskAttempts} telemetry={related(current.id,'telemetry')}
+    events={taskEvents} records={demo?null:records} telemetrySource={taskTelemetrySource} pricing={pricing}/>
+</Suspense></Panel></Rise>
+{!demo&&hasLiveFeed&&<Rise><Panel title="Execution timing">
+  <TaskExecutionTiming key={current.id} task={canonical?.task??current} canonical={canonical} attempts={taskAttempts}
+    events={taskEvents} audits={taskAudits} evidence={related(current.id,'evidence')} github={github} telemetrySource={taskTelemetrySource}
+    onOpenAttempt={openAttempt}/>
+  <details><summary>Raw execution trace</summary><TraceWaterfall events={taskEvents} fixedTask={current.id}/></details>
+</Panel></Rise>}
+{canonical&&!demo&&hasLiveFeed&&<Rise><Panel title="Execution intelligence" id="task-execution-intelligence">
+  <Suspense fallback={<p role="status">Loading execution intelligence…</p>}><TaskExecutionIntelligence key={current.id}
+    taskId={current.id} headers={verificationHeaders}/></Suspense>
+</Panel></Rise>}
+    </TaskSection>
+    <TaskSection id="delivery" section={section}>
+{canonical&&<Rise><Panel id="task-delivery" title="Execution and delivery"><Suspense fallback={<p role="status">Loading delivery records…</p>}>
+  <TaskDeliveryEvidence task={canonical.task} lifecycle={canonical.lifecycle} landedCI={canonical.landed_ci}/>
+  {!demo&&!verification&&<TaskProfileDeliverySettings key={canonical.task.id} taskId={canonical.task.id}/>}
+  {!demo && <TaskCompletionRecap key={canonical.task.id} taskId={canonical.task.id} headers={verificationHeaders} runHref={verifierRunHref}
+    binding={JSON.stringify([canonical.version,canonical.landed_ci,integrationRuns.runs.map(run=>run.version),refreshId.current])}/>}
+</Suspense></Panel></Rise>}
+{!canonical&&<p role="status">Loading delivery records…</p>}
+    </TaskSection>
+    <TaskSection id="dependencies" section={section}>
+<Panel title="Dependency graph"><TaskDependencies task={task} tasks={tasks} lifecycle={canonical?.lifecycle} summaries={engineSummary?summaries:undefined} Status={Status}/></Panel>
+    </TaskSection>
+    <TaskSection id="specification" section={section} preload={Boolean(proposalControls&&!engineSummary)}>
 {canonical&&hasLiveFeed&&!publishedIntake&&<Rise><Panel id="task-editor" title="Task editor">
   <ProposalControls key={current.id} task={canonical.task} control={canonical} tasks={canonicalTasks} summaries={summaries} Status={Status} classes={types}
     headers={verificationHeaders} readFields={taskDraft} refresh={()=>refresh(false,{quiet:true})}
@@ -555,37 +823,97 @@ return <div className="app-shell"><Ambient/><aside className="sidebar"><div clas
     headers={verificationHeaders} readFields={taskDraft} refresh={()=>refresh(false,{quiet:true})}
     onHistory={setLegacyHistory} manageable={task=>Object.hasOwn(privateControls,task.id)}/>
 </Panel></Rise>}
-<div className="detail-layout"><div className="detail-left"><Rise><Panel title={current.title} kicker={current.id} right={<Status value={canonical?.lifecycle.recovered_candidate&&canonical.lifecycle.state==='verifying'?'candidate_recovered':canonical?.lifecycle.state??current.state}/>}><div className="objective">{(canonical?.task??current).objective}</div><TaskScopeSummary task={canonical?.task??current}/><DetailLine name="Execution activity" value={<TaskActivityLabel activity={activityFor(current)}/>}/>{!demo&&<DetailLine name="Telemetry last imported" value={execution?.events?.some(event=>event.task_id===current.id)?fmt(execution.generated_at):"No trace in current snapshot"}/>}{!demo&&proposals?.stale_revision_tasks?.includes(current.id)&&<div className="notice"><span>This proposal uses the last observed GitHub main revision. Confirm its source revision before starting work.</span></div>}{!demo&&proposals?.publication?.[current.id]==='published'&&<p><a className="proposal-link" href={githubProposalFolder.replace('/tree/','/blob/')+'/'+current.id+'.json'}>View proposal on GitHub</a></p>}{!demo&&proposals?.publication?.[current.id]==='pending'&&<div className="notice"><span>{publishError||'Saved privately. GitHub publication is pending.'}</span>{proposals.publication_configured&&<button className="quiet-button" disabled={saving} onClick={retryPublication}>Retry publication</button>}</div>}<div className="task-tags"><span>{current.classification?.primary}</span>{(current.classification?.secondary||[]).map(x=><span key={x}>{x}</span>)}</div></Panel></Rise><Rise delay={.08}><Panel title="Acceptance matrix" kicker="REQUIRED OUTCOMES" right={<span className="panel-meta">{current.acceptance?.criteria?.length||0} CRITERIA</span>}><TaskAcceptanceMatrix task={canonical?.task??current} canonical={canonical} evidence={related(current.id,'evidence')}
-  attempts={taskAttempts} reviewed={reviewedCriteria} Status={Status}/></Panel></Rise><Rise><Panel id="task-attempts" title="Execution attempts"><TaskAttemptHistory key={current.id} attempts={taskAttempts} events={taskEvents} audits={taskAudits} evidence={related(current.id,'evidence')} Status={Status}/></Panel></Rise><Rise><Panel id="task-evidence" title="Evidence ledger"><TaskEvidenceLedger task={canonical?.task??current} evidence={related(current.id,'evidence')} attempts={taskAttempts} reviewed={[...reviewedCriteria.values()]} reviewNotes={canonical?.lifecycle.review_notes} events={taskEvents} telemetrySource={taskTelemetrySource} Status={Status}/></Panel></Rise></div><StickySectionAside className="detail-right"><Rise delay={.05}><Panel title="Task record">{!engineSummary&&<TaskCapabilitySummary manageable={Boolean(proposalControls)}/>}<DetailLine name="Revision" value={<code>{short(current.revision)}</code>}/><DetailLine name="Created" value={fmt(current.created_at)}/><DetailLine name="Owner decision" value={(canonical?.task??current).owner_acceptance||'Unavailable'}/><DetailLine name="Verification" value={current.acceptance?.profile_id}/><DetailLine name="Context snapshots" value={related(current.id,'context_snapshot').length}/><DetailLine name="Artifacts" value={current.artifacts?.length||0}/></Panel></Rise><Rise delay={.1}><Panel title="Dependency graph"><TaskDependencies task={canonical?.task??current} tasks={tasks} lifecycle={canonical?.lifecycle} summaries={engineSummary?summaries:undefined} Status={Status}/></Panel></Rise></StickySectionAside></div></>:loading?<p role="status">Loading Task…</p>:<Empty title="Task not found" body="This Task is unavailable in the current feed."/>)}
-{page==='detail'&&current&&<Rise><Panel id="task-telemetry" title="Telemetry"><Suspense fallback={<p role="status">Loading Task telemetry…</p>}>
-  <TaskTelemetry key={current.id} task={canonical?.task??current} canonical={canonical} attempts={taskAttempts} telemetry={related(current.id,'telemetry')}
-    events={taskEvents} records={demo?null:records} telemetrySource={taskTelemetrySource} pricing={pricing}/>
-</Suspense></Panel></Rise>}
-{page==='detail'&&!demo&&current&&hasLiveFeed&&<Rise><Panel title="Execution timing">
-  <TaskExecutionTiming key={current.id} task={canonical?.task??current} canonical={canonical} attempts={taskAttempts}
-    events={taskEvents} audits={taskAudits} evidence={related(current.id,'evidence')} github={github} telemetrySource={taskTelemetrySource}
-    onOpenAttempt={id=>jumpToSection('task-attempt-'+id)}/>
-  <details><summary>Raw execution trace</summary><TraceWaterfall events={taskEvents} fixedTask={current.id}/></details>
-</Panel></Rise>}
-{page==='detail'&&!demo&&current&&hasLiveFeed&&
-  <Suspense fallback={<p role="status">Loading failure investigation…</p>}><TaskFailureInvestigation key={current.id} task={current} records={records}
-    events={execution?.events ?? []} github={github} ui={githubUi}/></Suspense>}
-{page==='detail'&&canonical&&!demo&&hasLiveFeed&&<Rise><Panel title="Execution intelligence" id="task-execution-intelligence">
-  <Suspense fallback={<p role="status">Loading execution intelligence…</p>}><TaskExecutionIntelligence key={current.id}
-    taskId={current.id} headers={verificationHeaders}/></Suspense>
-</Panel></Rise>}
-{page==='detail'&&canonical&&<Rise><Panel id="task-delivery" title="Execution and delivery"><Suspense fallback={<p role="status">Loading delivery records…</p>}>
-  <TaskDeliveryEvidence task={canonical.task} lifecycle={canonical.lifecycle} landedCI={canonical.landed_ci}/>
-  {!demo&&!verification&&<TaskProfileDeliverySettings key={canonical.task.id} taskId={canonical.task.id}/> }
-  {!demo && <TaskCompletionRecap key={canonical.task.id} taskId={canonical.task.id} headers={verificationHeaders} runHref={verifierRunHref}
-    binding={JSON.stringify([canonical.version,canonical.landed_ci,integrationRuns.runs.map(run=>run.version),refreshId.current])}/>}
-</Suspense></Panel></Rise>}
-{page==='detail'&&current&&<Rise delay={.17}><Panel title="Full engineering record"><RawTaskRecord key={current.id} records={{task:current,attempts:related(current.id,'attempt'),evidence:related(current.id,'evidence'),telemetry:related(current.id,'telemetry'),context_snapshots:related(current.id,'context_snapshot'),verification_profiles:profiles.filter(p=>p.profile_id===current.acceptance?.profile_id)}}/></Panel></Rise>}
+<Panel title="Task record">
+        {!engineSummary&&<TaskCapabilitySummary manageable={Boolean(proposalControls)}/>}
+        <DetailLine name="Task ID" value={<TaskTechnicalValue value={task.id}/>}/>
+        <DetailLine name="Revision" value={<TaskTechnicalValue value={task.revision}/>}/>
+        <DetailLine name="Created" value={fmt(task.created_at)}/>
+        <DetailLine name="Owner decision" value={task.owner_acceptance||'Unavailable'}/>
+        <DetailLine name="Verification" value={task.acceptance?.profile_id}/>
+        <DetailLine name="Context snapshots" value={related(task.id,'context_snapshot').length}/>
+        <DetailLine name="Artifacts" value={task.artifacts?.length||0}/>
+      </Panel>
+<Rise delay={.17}><Panel title="Full engineering record"><RawTaskRecord key={current.id} records={{task:current,attempts:related(current.id,'attempt'),evidence:related(current.id,'evidence'),telemetry:related(current.id,'telemetry'),context_snapshots:related(current.id,'context_snapshot'),verification_profiles:profiles.filter(p=>p.profile_id===current.acceptance?.profile_id)}}/></Panel></Rise>
+    </TaskSection>
+</div>;})():loading?<p role="status">Loading Task…</p>:<Empty title="Task not found" body="This Task is unavailable in the current feed."/>)}
+{page==='activity'&&<Suspense fallback={<p role="status">Loading Activity…</p>}>
+  <EngineeringAttention tasks={displayTasks} attempts={attempts} github={github} dispatch={dispatchStatus}
+    runs={integrationRuns.runs} runError={integrationRuns.error} worker={engine.workerDispatch}
+    summaries={summaries} headers={verificationHeaders} settings={settings} demo={demo} Panel={Panel} Status={Status}/>
+</Suspense>}
+{page==='settings'&&<Suspense fallback={<p role="status">Loading Settings…</p>}>
+  {settingsError&&<p className="notice" role="status">{settingsError}</p>}
+  <EngineeringSettings category={settingsRoute?.[1]} headers={verificationHeaders} settings={settings}
+    onSettings={setSettings} github={github} dispatch={dispatchStatus} worker={engine.workerDispatch}
+    execution={execution} engine={engine} demo={demo} Panel={Panel}
+    telemetryRecovery={!demo&&proposals&&<ExecutionFeed headers={verificationHeaders} onRefresh={()=>refresh(false)}
+      automatic={telemetryScope?automaticTelemetry:null}/>}/>
+</Suspense>}
 {page==='intelligence'&&<Suspense fallback={<p>Loading Intelligence settings…</p>}><IntelligenceSettings headers={verificationHeaders} Panel={Panel}/></Suspense>}
-{page==='create'&&<div className="detail-layout"><Rise><Panel title="Define engineering task" kicker="CONTROL PLANE / INTAKE">{newTaskProject&&<p>Project <a href={'#projects/'+newTaskProject.id}>{newTaskProject.name}</a> <button type="button" className="text-button" onClick={()=>setNewTaskProject(null)}>Remove project</button></p>}{!demo&&<TaskIntelligence headers={verificationHeaders} formRef={taskFormRef} updateDraft={()=>setDraft(taskDraft(taskFormRef.current))} project={newTaskProject} selectProject={setNewTaskProject} canChooseProject={engine.status==='available'} workstreamReceipts={workstreamReceipts} activeWorkstream={activeWorkstream}
-  onSelectWorkstream={id=>{setActiveWorkstream(id);setCompletedWorkstream(null)}}/>}{completedWorkstream&&<p className="notice" role="status">
-  Registered <a href={taskHref(completedWorkstream.id)} target="_blank" rel="noreferrer">{completedWorkstream.title}</a>.
-  Select another proposed workstream or edit this draft to continue.</p>}{!demo&&!verification&&<TaskDeliveryDefaults/>}<form ref={taskFormRef} className="form" onSubmit={create}
-  onChange={e=>{setDraft(taskDraft(e.currentTarget));setCompletedWorkstream(null)}}><label>Task title <input name="title" placeholder="Vela intelligence state transitions" required minLength={4} maxLength={160}/></label><label>Tangible objective <textarea name="objective" placeholder="Define exactly what behavior must exist, with clear scope…" required/></label><div className="form-grid"><label>Primary category <select name="primary">{types.map(c=><option key={c}>{c}</option>)}</select></label><label>Verification profile <input name="profile_id" defaultValue="visual-gpu" required/></label></div>{engine.status==='available'&&<label>Priority <select name="priority" defaultValue="normal">{['low','normal','high','urgent'].map(priority=><option key={priority}>{priority}</option>)}</select></label>}<label>Prerequisite task IDs <input name="dependencies" placeholder="task_001, task_002"/></label><label>Prerequisites that must merge into main <input name="merged_dependencies"/><small>Use Task IDs from the prerequisite list above.</small></label><label>Required capabilities <input name="capabilities" placeholder="GPU renderer, visual test harness"/></label><TaskScopeFields checks={checks}/><label>Acceptance criteria <textarea name="criteria" required placeholder={'Transitions match approved reference\nPerformance target is met\nOwner visual approval recorded'}/></label>{canPublish&&<label>Visibility <select name="visibility" defaultValue="private"><option value="private">Private Observatory</option><option value="public">Public GitHub proposal</option></select></label>}{engine.status==='error'&&!publicIntake&&<p className="notice error" role="alert">Task engine unavailable: {engine.error}</p>}{formError&&<div className="notice error"><CircleAlert size={16}/>{formError}</div>}<div className="form-actions"><motion.button type="submit" className="primary-button" disabled={saving||Boolean(completedWorkstream)||(!publicIntake&&!['available','absent'].includes(engine.status))||!Object.values(checks).every(Boolean)} whileTap={{scale:.97}}><Plus size={16}/>{saving?'Saving…':publicIntake?(proposals.publication_configured?'Create and publish proposal':'Queue public proposal'):(engine.status==='available'?'Create Task':'Create proposed task')}</motion.button><button type="button" className="quiet-button" onClick={()=>navigate('tasks')}>Cancel</button></div></form></Panel></Rise><StickySectionAside><Rise delay={.08}><TaskAdmission checks={checks} tasks={tasks} summaries={engine.status==='available'?summaries:undefined} draft={draft} publicIntake={publicIntake} publicationConfigured={proposals?.publication_configured}/></Rise></StickySectionAside></div>}
-</motion.div><footer><span>ENGINEERING RECORDS ARE NOT AGENT INTENT · EVIDENCE IS NOT APPROVAL</span><span>{deployedRevision?'BUILD '+short(deployedRevision)+' · ':''}CONTROL SURFACE / V1</span></footer></main></div>}
+{page==='memory'&&<Suspense fallback={<p role="status">Loading Engineering Memory…</p>}>
+  <EngineeringMemory key={memoryRoute?.[1]??'list'} headers={verificationHeaders} lessonId={memoryRoute?.[1]} Panel={Panel} demo={demo}/>
+</Suspense>}
+{page==='commit'&&!demo&&<Suspense fallback={<p role="status">Loading repository change…</p>}>
+  <CommitIntelligence key={commitRoute[1]} sha={commitRoute[1]} pr={commitRoute[2]} headers={verificationHeaders} Panel={Panel}/>
+</Suspense>}
+{page==='changelog'&&!demo&&<Suspense fallback={<p role="status">Loading release notes…</p>}>
+  <Changelog headers={verificationHeaders} Panel={Panel} mainRevision={github?.main?.revision}/>
+</Suspense>}
+{['commit','changelog'].includes(page)&&demo&&<p className="notice">Switch to Live mode to read repository changes.</p>}
+
+{page==='create'&&<div className="task-authoring-layout">
+  <div>
+    <Panel title="Task specification">
+      {repository&&<p className="low">Repository <strong>{repository}</strong></p>}
+      {newTaskProject&&<p>Project <a href={'#projects/'+newTaskProject.id}>{newTaskProject.name}</a> <button type="button" className="text-button" onClick={()=>setNewTaskProject(null)}>Remove project</button></p>}
+      {!demo&&<TaskIntelligence headers={verificationHeaders} formRef={taskFormRef} updateDraft={()=>setDraft(taskDraft(taskFormRef.current))}
+        project={newTaskProject} selectProject={setNewTaskProject} canChooseProject={engine.status==='available'}
+        workstreamReceipts={workstreamReceipts} activeWorkstream={activeWorkstream}
+        onSelectWorkstream={id=>{setActiveWorkstream(id);setCompletedWorkstream(null)}}/>}
+      {completedWorkstream&&<p className="notice" role="status">
+        Registered <a href={taskHref(completedWorkstream.id)} target="_blank" rel="noreferrer">{completedWorkstream.title}</a>.
+        Select another proposed workstream or edit this draft to continue.</p>}
+      {!demo&&!verification&&<TaskDeliveryDefaults/>}
+      <form ref={taskFormRef} className="form" onSubmit={create}
+        onChange={event=>{setDraft(taskDraft(event.currentTarget));setCompletedWorkstream(null)}}>
+        <fieldset className="task-authoring-group"><legend>Intake</legend>
+          <label>Task title <input name="title" placeholder="Describe the change in a few words" required minLength={4} maxLength={160}/></label>
+          <label>Tangible objective <textarea name="objective" placeholder="Describe the behavior and scope of the Task" required/></label>
+          <div className="form-grid">
+            <label>Primary category <select name="primary">{types.map(category=><option key={category}>{category}</option>)}</select></label>
+            {engine.status==='available'&&<label>Priority <select name="priority" defaultValue={preference.task_priority}>{['low','normal','high','urgent'].map(priority=><option key={priority}>{priority}</option>)}</select></label>}
+          </div>
+          {!demo&&engine.status==='available'&&<TaskProjectPicker projects={projectCatalog?.projects??[]} project={newTaskProject} onChange={setNewTaskProject}/>}
+        </fieldset>
+        <fieldset className="task-authoring-group"><legend>Acceptance</legend>
+          <label>Acceptance criteria <textarea name="criteria" required placeholder={'Transitions match approved reference\nPerformance target is met\nOwner visual approval recorded'}/></label>
+          <label>Verification profile <input name="profile_id" defaultValue="visual-gpu" required/></label>
+        </fieldset>
+        <fieldset className="task-authoring-group"><legend>Dependencies</legend>
+          <TaskPrerequisitePicker tasks={tasks} label="Prerequisite task IDs" onFieldsChange={form=>{setDraft(taskDraft(form));setCompletedWorkstream(null);}}/>
+          <label>Prerequisites that must merge into main <input name="merged_dependencies"/><small>Use Task IDs from the prerequisite list above.</small></label>
+          <label>Required capabilities <input name="capabilities" placeholder="GPU renderer, visual test harness"/></label>
+        </fieldset>
+        <TaskScopeFields checks={checks}/>
+        {canPublish&&<label>Visibility <select name="visibility" defaultValue="private"><option value="private">Private Observatory</option><option value="public">Public GitHub proposal</option></select></label>}
+        {engine.status==='error'&&!publicIntake&&<p className="notice error" role="alert">Task engine unavailable: {engine.error}</p>}
+        {formError&&<div className="notice error" role="alert"><CircleAlert size={16}/>{formError}</div>}
+        <div className="form-actions">
+          <motion.button type="submit" className="primary-button"
+            disabled={saving||Boolean(completedWorkstream)||(!publicIntake&&!['available','absent'].includes(engine.status))||!Object.values(checks).every(Boolean)}
+            whileTap={{scale:.97}}>
+            <Plus size={16}/>{saving?'Saving…':publicIntake?(proposals.publication_configured?'Create and publish proposal':'Queue public proposal'):(engine.status==='available'?'Create Task':'Create proposed task')}
+          </motion.button>
+          <button type="button" className="quiet-button" onClick={()=>navigate('tasks')}>Cancel</button>
+        </div>
+      </form>
+    </Panel>
+  </div>
+  <StickySectionAside><TaskAdmission checks={checks} tasks={tasks} summaries={engine.status==='available'?summaries:undefined}
+    draft={draft} publicIntake={publicIntake} publicationConfigured={proposals?.publication_configured}/></StickySectionAside>
+</div>}
+</motion.div><footer><span>ENGINEERING RECORDS ARE NOT AGENT INTENT · EVIDENCE IS NOT APPROVAL</span><span>{deployedRevision?'BUILD '+short(deployedRevision)+' · ':''}CONTROL SURFACE / V1</span></footer></main>
+{searchOpen&&<WorkspaceSearch requestClose={()=>setSearchOpen(false)} entries={searchEntries}
+  projectState={demo?'ready':catalogState} navigate={navigate}/>}
+</div>}
 createRoot(document.getElementById('root')).render(<MotionConfig reducedMotion="user"><App/></MotionConfig>);

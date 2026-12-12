@@ -55,6 +55,7 @@ test('Projects workspace performs live project and Task mutations through the sh
   await page.getByRole('button', { name: 'Create project', exact: true }).click();
   await page.getByRole('heading', { name: 'Synthetic browser project', exact: true }).waitFor();
   const projectHash = new URL(page.url()).hash;
+  await page.getByRole('navigation', { name: 'Project sections' }).getByRole('link', { name: 'Subprojects' }).click();
   await page.getByRole('button', { name: 'New subproject', exact: true }).click();
   await page.getByLabel('Name', { exact: true }).fill('Synthetic subproject');
   await page.getByLabel('Objective', { exact: true }).fill('Prove independent child project records');
@@ -72,21 +73,28 @@ test('Projects workspace performs live project and Task mutations through the sh
   await page.getByRole('navigation', { name: 'Project hierarchy' }).getByRole('link', { name: 'Synthetic browser project' }).click();
   await page.getByRole('heading', { name: 'Synthetic browser project', exact: true }).waitFor();
   assert.equal(await page.getByRole('link', { name: 'Synthetic subproject task', exact: true }).count(), 0);
-  const sectionNav = page.getByRole('navigation', { name: 'Jump to Project section' });
+  const sectionNav = page.getByRole('navigation', { name: 'Project sections' });
   const historyHeading = page.locator('#project-history h2');
-  assert.equal(await historyHeading.count(), 1, 'Below-fold content mounts before scrolling');
+  assert.equal(await historyHeading.count(), 1, 'Section content mounts so its filters and forms remain stable');
   const projectRequests = [];
   const collectRequests = request => {
     if (new URL(request.url()).pathname.startsWith('/api/projects')) projectRequests.push(request.url());
   };
   page.on('request', collectRequests);
-  await sectionNav.getByRole('button', { name: 'History' }).click();
-  await page.waitForFunction(() => document.activeElement === document.querySelector('#project-history h2') && window.scrollY > 0);
+  await sectionNav.getByRole('link', { name: 'History' }).click();
+  await page.waitForURL(/#projects\/[^/]+\/history$/);
+  await historyHeading.waitFor({ state: 'visible' });
+  assert.equal(await sectionNav.getByRole('link', { name: 'History' }).getAttribute('aria-current'), 'page');
+  await page.goBack();
+  await page.locator('#project-overview h2').waitFor({ state: 'visible' });
   page.off('request', collectRequests);
-  assert.equal(projectRequests.length, 0, 'Scrolling does not fetch additional Project data');
+  assert.equal(projectRequests.length, 0, 'Section navigation does not fetch additional Project data');
+  await page.getByText('Manage project', { exact: true }).click();
   const result = page.waitForResponse(response => response.url().endsWith('/api/projects') && response.request().method() === 'POST');
   await page.getByRole('button', { name: 'Activate', exact: true }).click();
   assert.equal((await result).status(), 200);
+  await page.getByText('Manage project', { exact: true }).click();
+  await sectionNav.getByRole('link', { name: 'Milestones' }).click();
   await page.getByRole('button', { name: 'New milestone', exact: true }).click();
   await page.getByLabel('Milestone name').fill('Synthetic acceptance milestone');
   await page.getByLabel('Acceptance evidence required').fill('A real browser submission receipt');
@@ -103,9 +111,20 @@ test('Projects workspace performs live project and Task mutations through the sh
   await page.waitForURL(/#tasks\/task_/, { timeout: 7000 });
   await page.goto(stage.origin + '/' + projectHash);
   await page.getByRole('link', { name: 'Synthetic browser task', exact: true }).waitFor();
-  await page.getByText('0 of 1 Tasks complete · 0 running · 0 blocked · 0 verifying', { exact: true }).waitFor();
+  await page.getByText('0 of 1 Tasks complete · 0 running · 0 blocked · 0 verifying', { exact: true }).filter({ visible: true }).waitFor();
   await page.getByRole('link', { name: 'All projects' }).click();
   await page.getByText('0/1 Tasks complete · 0 running · 0 blocked · 0/1 milestones accepted', { exact: true }).waitFor();
+  const presentation = page.getByRole('group', { name: 'Project presentation' });
+  await presentation.getByRole('button', { name: 'List', exact: true }).click();
+  await page.getByRole('link', { name: 'Synthetic browser project', exact: true }).waitFor();
+  await presentation.getByRole('button', { name: 'Roadmap', exact: true }).click();
+  await page.getByRole('heading', { name: 'Unscheduled projects' }).waitFor();
+  await page.reload();
+  assert.equal(await presentation.getByRole('button', { name: 'Roadmap', exact: true }).getAttribute('aria-pressed'), 'true');
+  await presentation.getByRole('button', { name: 'Tree', exact: true }).click();
+  await page.getByRole('button', { name: 'Subprojects of Synthetic browser project' }).click();
+  await page.getByRole('link', { name: 'Synthetic subproject', exact: true }).waitFor();
+  await presentation.getByRole('button', { name: 'Grid', exact: true }).click();
   const category = page.getByRole('combobox', { name: 'Category' });
   await category.selectOption({ label: 'Uncategorized' });
   await page.getByText('No Projects match these filters.', { exact: true }).waitFor();
@@ -142,8 +161,8 @@ test('Projects workspace performs live project and Task mutations through the sh
   await targetDrawer.click();
   await deviceGroup.getByRole('link', { name: 'Synthetic subproject', exact: true }).waitFor();
   await page.reload();
-  await targetDrawer.click();
   await deviceGroup.getByRole('link', { name: 'Synthetic subproject', exact: true }).waitFor();
+  assert.equal(await targetDrawer.getAttribute('aria-expanded'), 'true');
   assert.equal(part.sqlite.prepare("SELECT count(*) AS count FROM proposals WHERE project_id IS NOT NULL").get().count, 2);
 });
 
@@ -175,6 +194,47 @@ async function browserStage(t, options = {}) {
   return { stage, page, part, browser };
 }
 
+test('Project Task association searches by title and protects a concurrent Task update', { timeout: 40_000 }, async t => {
+  const { stage, page, part } = await browserStage(t, { browser: { viewport: { width: 390, height: 844 }, reducedMotion: 'reduce' } });
+  const projectId = crypto.randomUUID();
+  const created = await stage.run('/api/projects', {
+    op: 'create', id: projectId, fields: { name: 'Project association', objective: 'Attach unassigned Tasks safely' },
+  });
+  assert.equal(created.status, 201);
+  const registered = await stage.run('/api/task-engine/v1', {
+    op: 'register', operation_id: crypto.randomUUID(),
+    fields: { title: 'Synthetic compatible record', objective: 'Verify version protection', primary: 'research',
+      profile_id: 'backend', criteria: ['Reject an old version'] },
+  });
+  assert.equal(registered.status, 201);
+  const id = registered.body.task.id;
+  const versions = [];
+  await page.route('**/api/projects', async route => {
+    if (route.request().method() === 'POST') {
+      const request = route.request().postDataJSON();
+      if (request.op === 'link_task') {
+        versions.push(request.expected_version);
+        if (versions.length === 1) part.sqlite.prepare('UPDATE proposals SET version = version + 1 WHERE task_id = ?').run(id);
+      }
+    }
+    await route.continue();
+  });
+  await page.goto(stage.origin + '/#projects/' + projectId + '/tasks');
+  await page.getByText('Associate an existing Task', { exact: true }).click();
+  await page.getByRole('searchbox', { name: 'Search unassigned Tasks' }).fill('compatible');
+  const chooser = page.getByRole('combobox', { name: 'Task to associate' });
+  await chooser.selectOption(id);
+  await page.getByRole('button', { name: 'Link Task', exact: true }).click();
+  await page.getByText('Task association changed', { exact: true }).waitFor();
+  assert.deepEqual(versions, [registered.body.version]);
+  assert.equal(part.sqlite.prepare('SELECT project_id FROM proposals WHERE task_id = ?').get(id).project_id, null);
+  await page.getByRole('button', { name: 'Link Task', exact: true }).click();
+  await page.getByRole('link', { name: 'Synthetic compatible record', exact: true }).waitFor();
+  assert.deepEqual(versions, [registered.body.version, registered.body.version + 1]);
+  assert.equal(part.sqlite.prepare('SELECT project_id FROM proposals WHERE task_id = ?').get(id).project_id, projectId);
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390);
+});
+
 test('execution selectors save distinct Local and Cloud settings from task admission', {timeout:40_000}, async t=>{
   const {stage,page}=await browserStage(t,{cloudEnabled:true,selectorsEnabled:true});
   const route='/api/task-engine/v1';
@@ -189,7 +249,7 @@ test('execution selectors save distinct Local and Cloud settings from task admis
   const one=await register('Model selector Local');
   const two=await register('Model selector Cloud');
   const admit=async(id)=>{
-    await page.goto(stage.origin+'/#tasks/'+id);
+    await page.goto(stage.origin+'/#tasks/'+id+'?section=execution');
     await page.getByRole('button',{name:'Admit to Codex queue',exact:true}).click();
     return page.getByRole('form',{name:'Admit to Codex queue'});
   };
