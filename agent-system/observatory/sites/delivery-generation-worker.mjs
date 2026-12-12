@@ -17,6 +17,7 @@ export async function generationTransferOperation({db,owner,namespace,repository
   const {op,id,generation_id,worker_id,operation_id}=body??{};
   if(!generationTransferOperations.has(op)||(op!=='generation_pending_readback'&&(!uuid(id)||!uuid(generation_id)))||!uuid(worker_id)||!uuid(operation_id)||
     body.supports_delivery_generations!==true)return deny(400,'Exact generation and upgraded worker required');
+  if(!await active())return deny(403,'Active exact generation delivery scope required');
   if(!github?.samePullSource||!github?.repairDiffAllowed)return deny(409,'Authenticated protected GitHub reader required');
   const query=(sql,...values)=>db.prepare(sql).bind(...values);
   if(op==='generation_pending_readback') {

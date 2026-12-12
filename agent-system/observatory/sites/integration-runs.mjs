@@ -1,3 +1,4 @@
+import {discoverGenerationWork,generationDiscoveryScope} from './delivery-generation-discovery.mjs';
 import {generationTransferOperation,generationTransferOperations} from './delivery-generation-worker.mjs';
 import { initialPublicationPaths, initialPublicationReceipt } from './initial-publication-scope.mjs';
 import { taskOperation } from './task-engine.mjs';
@@ -106,6 +107,7 @@ export function integrationAccess(env, owner, namespace) {
       typeof env.OBSERVATORY_AUTOMATIC_DELIVERY_SINCE === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(env.OBSERVATORY_AUTOMATIC_DELIVERY_SINCE) &&
       Number.isFinite(Date.parse(env.OBSERVATORY_AUTOMATIC_DELIVERY_SINCE)) ?
       { automatic_delivery_enabled:true, automatic_delivery_since:new Date(env.OBSERVATORY_AUTOMATIC_DELIVERY_SINCE).toISOString(),
+        generations_enabled:env.OBSERVATORY_DELIVERY_GENERATIONS_ENABLED==='true',
         automatic_delivery_tasks:configuredDeliveryTasks(env.OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE),
         automatic_delivery_verifier_grant:configuredVerifierGrant(env.OBSERVATORY_AUTOMATIC_DELIVERY_VERIFIER_GRANT) } : {}),
     ...(namespace === 'live' && env.OBSERVATORY_INTEGRATION_SOURCE_REPAIR_OWNER_ID === owner ? { repair_enabled: true } : {}) };
@@ -309,7 +311,7 @@ async function pendingRepairProof({query,scope,run,row,grant,now}) {
 }
 
 async function tickDelivery(context) {
-  const {db,owner,namespace,repository,access,body,now,clock,github}=context;
+  const {db,owner,namespace,repository,access,body,now,clock,github,taskValidate}=context;
   const requested=body.task_ids;
   if (!uuid(body.operation_id) || (requested!==undefined &&
       (!Array.isArray(requested)||requested.length>50||!requested.every(taskId)))) return errors(400,'Invalid delivery poll');
@@ -319,6 +321,18 @@ async function tickDelivery(context) {
   const policy=await deliveryPolicy({...context,worker:false,body:{op:'delivery_policy'}});
   if (policy.status!==200) return policy;
   const {settings,capabilities}=policy.body;
+  const active=async(merge=false)=>{
+    const current=await deliveryPolicy({...context,worker:false,body:{op:'delivery_policy'}});
+    return current.status===200&&current.body.capabilities.pr&&
+      (!merge||(current.body.settings.auto_merge&&current.body.capabilities.merge))&&
+      generationDiscoveryScope({namespace,repository,access,body,settings:current.body.settings,
+        worker:true,deliveryWorker:true,now:clock()});
+  };
+  if(await active()) {
+    const generation=await discoverGenerationWork({db,owner,namespace,repository,access,now,github,taskValidate,
+      operation_id:body.operation_id,active,activeMerge:()=>active(true)});
+    if(generation)return success(generation);
+  }
   const args=[owner,namespace,repository];
   const query=(sql,...values)=>db.prepare(sql).bind(...values);
   const grant=activeVerifierGrant(access,repository,now);
@@ -339,6 +353,8 @@ async function tickDelivery(context) {
         AND json_extract(p.engine,'$.accepted_at')>=?) OR
         (p.task_id=? AND json_extract(p.engine,'$.state')='verifying' AND json_extract(p.engine,'$.attempts[#-1].finished_at')>=?))
       AND (? IS NULL OR p.task_id IN (SELECT value FROM json_each(?)))
+      AND json_extract(p.engine,'$.delivery_generation_id') IS NULL
+      AND json_extract(i.record,'$.delivery_generation_advance') IS NULL
       AND (i.id IS NOT NULL OR NOT ${retainedLane})
       AND (i.id IS NULL OR ((i.state NOT IN ('merged','deployed') OR (i.state='merged' AND COALESCE(json_extract(i.record,'$.landed_ci.state'),'pending')='pending')) AND json_extract(i.record,'$.policy.approval')='verified_delivery_defaults'
         AND COALESCE(json_extract(i.record,'$.stopped'),0)=0 AND i.updated_at<=?))
@@ -444,12 +460,13 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
   if (body?.op === 'delivery_tick') return worker && deliveryWorker ?
     tickDelivery({db,owner,namespace,repository,access,body,github,rerunJob,now,clock,taskValidate}) : errors(403,'Delivery executor authorization required');
   if(generationTransferOperations.has(body?.op)) {
+    if(access?.generations_enabled!==true)return errors(403,'Scoped generation delivery is disabled');
     return generationTransferOperation({db,owner,namespace,repository,body,worker,deliveryWorker,access,github,now,
       active:async()=>{
         if(!worker||!deliveryWorker)return false;
-        const grant=activeVerifierGrant(access,repository,clock());
         const policy=await deliveryPolicy({db,owner,namespace,repository,access,worker:false,body:{op:'delivery_policy'}});
-        return Boolean(grant&&policy.status===200&&policy.body.settings.auto_pr===true&&policy.body.capabilities.pr);
+        return Boolean(policy.status===200&&policy.body.capabilities.pr&&generationDiscoveryScope({
+          namespace,repository,access,body,settings:policy.body.settings,worker,deliveryWorker,now:clock()}));
       }});
   }
   const scope = [owner, namespace];
@@ -635,6 +652,10 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
   if (!deliveryTransferInScope(current)) return errors(403,'Task is outside the automatic delivery scope');
   if (worker && (deliveryWorker !== (current.policy?.approval==='verified_delivery_defaults'))) return errors(403,'Transfer authority does not match the run');
   if (current.version !== action.expected_version) return conflict();
+  if(action.op!=='stop'&&isStaged(current.policy?.sequence)&&current.same_pull_advance?.status==='observed'&&
+    (current.delivery_generation_advance||
+      JSON.parse((await candidateRow(current.task?.id))?.engine??'null')?.delivery_generation_id))
+    return errors(409,'This protected PR is owned by its exact delivery-generation ledger');
   if (action.op==='verify_landed') {
     if (!automation || current.state!=='merged' || !current.merge_attempt?.checks?.length ||
         !isRevision(current.evidence?.merged_sha) || !await automation.guard()) return errors(409,'Exact automatic merge receipt required');

@@ -1,10 +1,11 @@
+import {requiredRepairJobs} from './same-pull-ci.mjs';
+import {reserveLatestGenerationMerge,sendLatestGenerationMerge,reconcileGenerationLanding} from './delivery-generation-merge.mjs';
 import {observedGenerationSource} from './delivery-generation-admission.mjs';
 import {taskOperation} from './task-engine.mjs';
 import {bootstrapObservedGeneration} from './delivery-generation-store.mjs';
 
-// Server-only discovery. Deliberately not invoked from the deployed delivery
-// poll until generation-aware protected merge and cleanup are qualified.
-export async function discoverGenerationWork({db,owner,namespace,repository,access,now,active,github,operation_id,taskValidate}) {
+// Server-only discovery for the explicitly scoped generation lane.
+export async function discoverGenerationWork({db,owner,namespace,repository,access,now,active,github,operation_id,taskValidate,activeMerge}) {
   const grant=access?.automatic_delivery_verifier_grant;
   if(namespace!=='live'||!access?.automatic_delivery_enabled||!access.publish_enabled||!access.transfer_enabled||
     !Array.isArray(access.automatic_delivery_tasks)||!grant||!access.automatic_delivery_tasks.includes(grant.task_id)||
@@ -29,7 +30,7 @@ export async function discoverGenerationWork({db,owner,namespace,repository,acce
     AND integration_id=? ORDER BY ordinal DESC LIMIT 1`,...scope).first();
   const receipt=row?JSON.parse(row.record):null;
   if(!receipt) {
-    if(run.state!=='blocked'||run.evidence?.reason!=='ci_failure')return null;
+    if(!run.same_pull_advance||run.state!=='blocked'||run.evidence?.reason!=='ci_failure')return null;
     const bootstrapped=await bootstrapObservedGeneration({db,owner,namespace,run,grant,now,github,active});
     return bootstrapped?{step:'bootstrap_generation_history',generation_id:bootstrapped.generation_id}:null;
   }
@@ -53,11 +54,43 @@ export async function discoverGenerationWork({db,owner,namespace,repository,acce
   const source=observedGenerationSource(run);
   if(receipt.kind!=='advance_observed'||!source||
     (run.delivery_generation_advance?receipt.event_id!==run.delivery_generation_advance.event_id:receipt.number!==1)||
-    run.state!=='blocked'||run.evidence?.reason!=='ci_failure'||!operation_id||!taskValidate||
-    !github?.preview||!github?.repairSource||receipt.task_version!==task_version||receipt.head!==run.head_sha)return null;
+    !operation_id||!github?.preview||receipt.task_version!==task_version||receipt.head!==run.head_sha)return null;
   const view={...run,reviewed_source:{...run.reviewed_source,head_sha:receipt.head,
     tree_sha:receipt.tree,parent_sha:source.chain?.at(-2)??source.prior},expected_base:receipt.base_stop};
-  const evidence=await github.preview(view);
+  let evidence;
+  if(run.delivery_generation_advance) {
+    const mergeArgs={db,owner,namespace,run,grant,github,now,operation_id,active:activeMerge};
+    const pending=await query(`SELECT reservation_id,send_event FROM delivery_generation_merges WHERE owner_id=? AND namespace=?
+      AND repository=? AND integration_id=? AND generation_id=?`,...scope,receipt.generation_id).first();
+    if(pending?.send_event) {
+      const landed=await reconcileGenerationLanding(mergeArgs);
+      return {step:landed?.state??null};
+    }
+    evidence=await github.preview(view);
+    const jobs=requiredRepairJobs({pr_number:run.pr_number,head_sha:receipt.head,base_sha:receipt.base_stop},evidence);
+    if(!jobs.length) {
+      if(!activeMerge||!await activeMerge())return {step:null};
+      const reservation=pending??await reserveLatestGenerationMerge(mergeArgs);
+      const sent=reservation&&await sendLatestGenerationMerge({...mergeArgs,reservation_id:reservation.reservation_id});
+      return {step:sent?.state??null};
+    }
+    if(pending)return {step:null};
+    if(run.state!=='blocked') {
+      if(!await active())return {step:null};
+      const next={...run,state:'blocked',version:run.version+1,evidence};
+      const changed=await query(`UPDATE integration_runs SET state='blocked',version=version+1,record=?,updated_at=?,event=?
+        WHERE owner_id=? AND namespace=? AND id=? AND version=? AND state IN ('checking','merge_ready')
+          AND head_sha=? AND json_extract(record,'$.delivery_generation_advance.event_id')=?
+          AND NOT EXISTS(SELECT 1 FROM delivery_generation_merges m WHERE m.owner_id=integration_runs.owner_id
+            AND m.namespace=integration_runs.namespace AND m.repository=? AND m.integration_id=integration_runs.id
+            AND m.generation_id=?) RETURNING id`,JSON.stringify(next),new Date(now).toISOString(),
+        JSON.stringify({operation_id,kind:'refresh',source:'github-readback',at:new Date(now).toISOString(),head_sha:receipt.head,pr_number:run.pr_number}),
+        owner,namespace,run.id,run.version,run.head_sha,receipt.event_id,repository,receipt.generation_id).first();
+      return {step:changed?'generation_native_failure_observed':null};
+    }
+  }
+  if(run.state!=='blocked'||run.evidence?.reason!=='ci_failure'||!taskValidate||!github.repairSource)return null;
+  evidence??=await github.preview(view);
   const diagnostics=await github.repairSource({...view,evidence:{...run.evidence,base_sha:receipt.base_stop}},
     {requireExactNativeFailure:true});
   if(!diagnostics||diagnostics.head_sha!==receipt.head||diagnostics.base_sha!==receipt.base_stop||
@@ -71,9 +104,7 @@ export async function discoverGenerationWork({db,owner,namespace,repository,acce
   return response.status===200?{step:'generation_task_queued'}:null;
 }
 
-// Capability contract for a future tick integration. Keeping this predicate
-// separate makes off-by-default and exact repo/Task scoping testable without
-// enabling any existing delivery worker or touching its release configuration.
+// No discovery unless the owner and upgraded worker select the same exact Task.
 export function generationDiscoveryScope({namespace,repository,access,body,settings,worker,deliveryWorker,now}) {
   const grant=access?.automatic_delivery_verifier_grant;
   return Boolean(namespace==='live'&&worker&&deliveryWorker&&access?.generations_enabled===true&&
