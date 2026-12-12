@@ -35,7 +35,15 @@ export async function runVerifierCleanupSlot({mode,status,checkoutInUse,now=Date
   } catch {return {status:'held',reason:'cleanup_checkpoint_unavailable'};}
 }
 
+export async function runVerifierCleanupOnly({checkpoint,runCleanup}) {
+  const phase=checkpoint?.phase;
+  if(checkpoint&&!['idle','complete','storage_wait'].includes(phase)) return {status:'cleanup_deferred'};
+  const cleanup=await runCleanup(phase==='storage_wait'?'workspace_storage_wait':'idle');
+  return {status:'cleanup_only',...(cleanup?{cleanup}:{})};
+}
+
 export async function runOnce(env=process.env) {
+  const cleanupOnly=env.ECC_VERIFIER_CLEANUP_ONLY==='1';
   const app=env.ECC_VERIFIER_APPLICATION;
   const state=env.ECC_VERIFIER_STATE;
   const workspaces=env.ECC_VERIFIER_WORKSPACES;
@@ -67,8 +75,11 @@ export async function runOnce(env=process.env) {
     /^D:[\\/]/i.test(workspaceRoot)&&/^D:[\\/]/i.test(directory)&&
     isolatedVerifierScratch(workspaceRoot,[directory,await realpath(implementationRoot)]));
   const cleanupMode=resolveVerifierCleanupMode(env.ECC_VERIFIER_CLEANUP_MODE,cleanupSupported);
+  if(cleanupOnly&&cleanupMode==='off') return {status:'cleanup_disabled'};
   const lockPath=join(directory,'supervisor.lock');
-  const lock=await open(lockPath,'wx',0o600);
+  let lock;
+  try {lock=await open(lockPath,'wx',0o600);}
+  catch(error){if(cleanupOnly&&error.code==='EEXIST')return {status:'cleanup_deferred'};throw error;}
   const dataPath=join(directory,app+'-review.json');
   let releaseCustody;
   const releaseWorkspace=async()=>{
@@ -78,6 +89,21 @@ export async function runOnce(env=process.env) {
     await release();
   };
   try {
+    const connector=openCommandCoreStageConnector({endpoint:url,application:app,workerKey:key,siteServiceToken:token});
+    const store={
+      load:async()=>{try{return JSON.parse(await readFile(dataPath,'utf8'));}catch(e){if(e.code==='ENOENT')return null;throw e;}},
+      save:value=>atomicWriteFile(dataPath,JSON.stringify(value)),
+    };
+    const checkpoint=await store.load();
+    // A durable capacity wait runs no checkout. It must not prevent a bounded
+    // sweep of other eligible copies. Never sweep while this turn has custody.
+    const auditPath=join(directory,app+'-checkout-cleanup.json');
+    const runCleanup=(status,checkoutInUse=false)=>runVerifierCleanupSlot({mode:cleanupMode,status,checkoutInUse,
+      readCheckpoint:()=>readFile(auditPath,'utf8').then(JSON.parse,error=>{if(error.code==='ENOENT')return null;throw error;}),
+      saveCheckpoint:value=>atomicWriteFile(auditPath,JSON.stringify(value)+'\n'),
+      sweep:slot=>sweepVerifierCustody({targetRoot:workspaceRoot,application:app,repository:repos[app],gitBin,...slot,
+        observe:request=>connector.call({request:{op:'cleanup_eligibility',...request}},'verifier_v1')})});
+    if(cleanupOnly) return runVerifierCleanupOnly({checkpoint,runCleanup});
     const identityPath=join(directory,app+'-worker-id');
     let workerId;
     try {workerId=(await readFile(identityPath,'utf8')).trim();}
@@ -89,12 +115,6 @@ export async function runOnce(env=process.env) {
     if (!/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(workerId)) {
       throw Error('Verifier worker identity is invalid');
     }
-    const connector=openCommandCoreStageConnector({endpoint:url,application:app,workerKey:key,siteServiceToken:token});
-    const store={
-      load:async()=>{try{return JSON.parse(await readFile(dataPath,'utf8'));}catch(e){if(e.code==='ENOENT')return null;throw e;}},
-      save:value=>atomicWriteFile(dataPath,JSON.stringify(value)),
-    };
-    const checkpoint=await store.load();
     // An exact persisted receipt can be reconciled despite a lost handshake.
     // This cycle cannot claim or launch a different review.
     const receiptOnly=['report','interrupt'].includes(checkpoint?.phase);
@@ -145,14 +165,7 @@ export async function runOnce(env=process.env) {
           timeoutMs:Math.min(20*60_000,Math.max(1000,Date.parse(claim.lease_until)-Date.now()-2000))};
       },
     });
-    // A durable capacity wait runs no checkout. It must not prevent a bounded
-    // sweep of other eligible copies. Never sweep while this turn has custody.
-    const auditPath=join(directory,app+'-checkout-cleanup.json');
-    const cleanup=await runVerifierCleanupSlot({mode:cleanupMode,status:result.status,checkoutInUse:Boolean(releaseCustody),
-      readCheckpoint:()=>readFile(auditPath,'utf8').then(JSON.parse,error=>{if(error.code==='ENOENT')return null;throw error;}),
-      saveCheckpoint:value=>atomicWriteFile(auditPath,JSON.stringify(value)+'\n'),
-      sweep:slot=>sweepVerifierCustody({targetRoot:workspaceRoot,application:app,repository:repos[app],gitBin,...slot,
-        observe:request=>connector.call({request:{op:'cleanup_eligibility',...request}},'verifier_v1')})});
+    const cleanup=await runCleanup(result.status,Boolean(releaseCustody));
     return {status:result.status,review_id:result.review?.id??result.claim_id??null,...(cleanup?{cleanup}:{})};
   } finally {
     await releaseWorkspace().catch(()=>{});

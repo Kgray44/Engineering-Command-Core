@@ -68,14 +68,15 @@ linked worktrees, standalone implementation clones, pre-existing Verifier
 snapshots, or scratch retained after interruption.
 
 On a coordinated rollout, set `ECC_VERIFIER_CLEANUP_MODE=audit` on the native
-Verifier supervisor. It defaults to `off`. Audit marks only **newly sealed**
-independent snapshots as managed. An idle or capacity-parked supervisor scans at most 16 names,
+Verifier supervisor during rollout. Automatic deletion defaults on for supported
+isolated Windows D: custody; use `off` to pause it. New managed seals are tagged
+even while paused. An idle or capacity-parked supervisor scans at most 16 names,
 evaluates one new managed snapshot, and keeps a rotating cursor. It records an
 eligibility or hold result in its own state. Active review, receipt replay and
 capacity recovery always take precedence over cleanup. A durable capacity wait
 may sweep another eligible snapshot only when no local checkout is in use.
 
-Before opting into `apply`, roll out the matching Verifier and delivery workers
+Before deploying default-on or explicit `apply`, roll out the matching Verifier and delivery workers
 so both honor the same exclusive per-snapshot consumer lock. Verify their
 canonical custody root is the same D: root, isolated from implementation,
 supervisor state and trusted executables. The authenticated Verifier-only API
@@ -93,3 +94,8 @@ include unrelated writers). A missing or partial retirement receipt is held for
 reconciliation, not silently replayed. Never manually clear a busy checkout lock
 or remove an incomplete retirement until the owning processes and receipts
 have been reconciled. Do not repurpose this path for legacy cleanup.
+
+Set ECC_VERIFIER_CLEANUP_ONLY=1 for a scheduled housekeeping invocation on
+the same trusted roots. It uses the same supervisor lock, honors audit/off,
+and never claims/resumes/reports a review or launches Codex. It defers while
+a review has local custody or a pending receipt.

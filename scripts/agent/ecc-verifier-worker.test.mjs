@@ -487,3 +487,41 @@ test('cleanup defaults ON only for isolated Windows D: custody and supports an e
   assert.throws(() => choose('audit', false), /isolated D:/);
   assert.throws(() => choose('on'), /Invalid verifier cleanup mode/);
 });
+
+
+test('scheduled cleanup never resumes or claims a review and fails closed for a pending receipt', async () => {
+  const {runVerifierCleanupOnly}=await import('./ecc-verifier-cli.mjs');
+  for(const checkpoint of [{phase:'claim'},{phase:'starting'},{phase:'report'},{phase:'storage_wait_pending'},{}]){
+    assert.deepEqual(await runVerifierCleanupOnly({checkpoint,runCleanup:()=>assert.fail('unexpected sweep')}),{status:'cleanup_deferred'});
+  }
+  for(const [checkpoint,trigger] of [[null,'idle'],[{phase:'idle'},'idle'],[{phase:'complete'},'idle'],[{phase:'storage_wait'},'workspace_storage_wait']]){
+    assert.deepEqual(await runVerifierCleanupOnly({checkpoint,runCleanup:async status=>{
+      assert.equal(status,trigger);return {status:'legacy_only'};
+    }}),{status:'cleanup_only',cleanup:{status:'legacy_only'}});
+  }
+});
+
+
+test('native cleanup-only entry point does not dispatch or allocate a worker identity', {
+  skip:process.platform!=='win32'||!/^D:[\\/]/i.test(process.cwd()),
+},async t=>{
+  const {runOnce}=await import('./ecc-verifier-cli.mjs');
+  const {mkdir,mkdtemp,readFile,rm,writeFile}=await import('node:fs/promises');
+  const {join}=await import('node:path');
+  const root=await mkdtemp(join(process.cwd(),'.ecc-cleanup-test-'));
+  t.after(()=>rm(root,{recursive:true,force:true}));
+  const state=join(root,'state'), workspaces=join(root,'workspaces'), source=join(root,'implementation');
+  await Promise.all([state,workspaces,source].map(path=>mkdir(path)));
+  const env={ECC_VERIFIER_CLEANUP_ONLY:'1',ECC_VERIFIER_APPLICATION:'aetherwake',
+    ECC_VERIFIER_STATE:state,ECC_VERIFIER_WORKSPACES:workspaces,ECC_VERIFIER_IMPLEMENTATION_WORKSPACES:source,
+    ECC_VERIFIER_ENDPOINT:'https://not-a-real-worker.chatgpt.site/worker/mcp',
+    ECC_VERIFIER_WORKER_KEY:'a'.repeat(32),ECC_VERIFIER_SITE_TOKEN:'b'.repeat(32),
+    ECC_VERIFIER_GIT_BIN:process.execPath,ECC_VERIFIER_CODEX_BIN:process.execPath};
+  assert.deepEqual(await runOnce(env),{status:'cleanup_only',cleanup:{status:'empty',cursor:null,legacy_skipped:0}});
+  await assert.rejects(readFile(join(state,'aetherwake-worker-id')),{code:'ENOENT'});
+  await assert.rejects(readFile(join(state,'aetherwake-review.json')),{code:'ENOENT'});
+  await writeFile(join(state,'supervisor.lock'),'active');
+  assert.deepEqual(await runOnce(env),{status:'cleanup_deferred'});
+  assert.equal(await readFile(join(state,'supervisor.lock'),'utf8'),'active');
+  assert.deepEqual(await runOnce({...env,ECC_VERIFIER_CLEANUP_MODE:'off'}),{status:'cleanup_disabled'});
+});
