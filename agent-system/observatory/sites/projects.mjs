@@ -96,10 +96,10 @@ export async function projectOperation({ db, owner, namespace, application, body
     const [taskRows, milestones, gates, integrations] = await Promise.all([
       readTaskRows({ db, owner, namespace, now, reconcileExpired: false }),
       scope('SELECT id, project_id, version, name, acceptance, status, updated_at FROM milestones WHERE owner_id = ? AND namespace = ? ORDER BY updated_at, id').all(),
-      scope('SELECT g.task_id, m.id AS milestone_id, m.project_id, m.name, m.status,
+      scope(`SELECT g.task_id, m.id AS milestone_id, m.project_id, m.name, m.status,
         (SELECT MAX(e.event_id) FROM project_relationship_events e WHERE e.owner_id = g.owner_id
           AND e.namespace = g.namespace AND e.task_id = g.task_id AND e.milestone_id = g.milestone_id
-          AND e.kind = 'milestone_gate_set') AS gate_event_id FROM project_task_gates g JOIN milestones m ON m.owner_id = g.owner_id AND m.namespace = g.namespace AND m.id = g.milestone_id WHERE g.owner_id = ? AND g.namespace = ?').all(),
+          AND e.kind = 'milestone_gate_set') AS gate_event_id FROM project_task_gates g JOIN milestones m ON m.owner_id = g.owner_id AND m.namespace = g.namespace AND m.id = g.milestone_id WHERE g.owner_id = ? AND g.namespace = ?`).all(),
       scope('SELECT r.id, r.task_id, r.pr_number, r.head_sha, r.state, t.project_id FROM integration_runs r JOIN proposals t ON t.owner_id = r.owner_id AND t.namespace = r.namespace AND t.task_id = r.task_id WHERE r.owner_id = ? AND r.namespace = ? AND t.project_id IS NOT NULL').all(),
     ]);
     const rows = new Map(taskRows.map(row => [row.task_id, row]));
