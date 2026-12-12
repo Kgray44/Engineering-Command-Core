@@ -523,3 +523,24 @@ test('two verified Git continuations preserve their first-parent chain and fast-
   assert.equal(git(bare,'rev-parse',ref),candidate);
   assert.deepEqual(git(bare,'rev-list','--reverse','--first-parent',published+'..'+candidate).split(/\r?\n/),[middle,candidate]);
 });
+
+test('a known storage requirement uses current stat checks before Git and still replans after enough space returns',async t=>{
+  const f=await fixture(t), native=promisify(execFile);
+  const inspections=[], used=[];
+  let allowed=0n,required;
+  const options={...f.options,run:(bin,args,opts)=>{inspections.push(args);return native(bin,args,opts);},
+    checkStorage:async ({requiredBytes})=>{used.push(requiredBytes);return requiredBytes<=allowed;},
+    onDeferred:async event=>{required=event.required_bytes;}};
+  assert.equal(await prepareVerifierCustody(options),null);
+  assert.ok(inspections.some(args=>args.includes('ls-tree')));
+  assert.ok(required>0);
+  inspections.length=0;used.length=0;
+  assert.equal(await prepareVerifierCustody({...options,priorRequiredBytes:required}),null);
+  assert.deepEqual(used,[0n,BigInt(required)]);
+  assert.deepEqual(inspections,[],'do not build another Git plan while the same required bytes are unavailable');
+  allowed=BigInt(required);used.length=0;
+  const prepared=await prepareVerifierCustody({...options,priorRequiredBytes:required});
+  assert.equal(prepared.tree,f.tree);
+  assert.ok(inspections.some(args=>args.includes('ls-tree')));
+  assert.ok(used.filter(n=>n===BigInt(required)).length>=2,'full planning repeats authoritative admission');
+});

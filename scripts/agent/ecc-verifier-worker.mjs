@@ -317,10 +317,20 @@ export async function executeVerifier({claim,cwd,schema,codex='codex',git='git',
   }
 }
 
+// Local negative hint only. It cannot reduce the budget or authorize custody.
+function storageDeferralIdentity(record, scope) {
+  const {claim,receipt}=record;
+  const required=[receipt,claim?.id,claim?.repository,claim?.task_id,claim?.attempt_id,
+    claim?.revision,claim?.base_revision,claim?.lease_until];
+  if(required.some(value=>typeof value!=='string'||!value)||!Number.isFinite(Date.parse(claim.lease_until)))return null;
+  return JSON.stringify([1,scope??null,...required,claim.task_base_revision??null,
+    claim.ci_source_repair?.revision??null,claim.tree??null]);
+}
+
 // The supervisor must serialize calls per durable store and bind resolveWorkspace to
 // its authorized repository and checkout registry. It must not use model-supplied paths.
 export async function runVerifierCycle({store,transport,resolveWorkspace,execute=executeVerifier,
-  confirmCustody=confirmVerifierCustody,supportsCustody=false,workerId,workerVersion,heartbeatIntervalMs=30_000}) {
+  confirmCustody=confirmVerifierCustody,supportsCustody=false,workerId,workerVersion,heartbeatIntervalMs=30_000,storageScope}) {
   let record=await store.load();
   const save=async value=>{await store.save(value);record=value;};
   let delivered=0, delivery, heartbeat;
@@ -389,12 +399,20 @@ export async function runVerifierCycle({store,transport,resolveWorkspace,execute
     try {
       if (!record.observations?.some(event=>event.kind==='workspace_preparing')) await onEvent({kind:'workspace_preparing'});
       let storageDenied=false;
+      const storageIdentity=storageDeferralIdentity(record,storageScope);
+      const stored=record.storage_deferral;
+      const priorRequiredBytes=storageIdentity&&stored?.identity===storageIdentity&&
+        Number.isSafeInteger(stored.required_bytes)&&stored.required_bytes>0?stored.required_bytes:undefined;
       options=await resolveWorkspace(record.claim,async event=>{
         if(event?.kind!=='workspace_storage_denied'||!Number.isSafeInteger(event.required_bytes)||event.required_bytes<0) return;
         storageDenied=true;
+        if(storageIdentity&&event.required_bytes>0&&
+          (stored?.identity!==storageIdentity||stored.required_bytes!==event.required_bytes)) {
+          await save({...record,storage_deferral:{identity:storageIdentity,required_bytes:event.required_bytes}});
+        }
         if (!record.observations?.some(prior=>prior.kind===event.kind&&prior.required_bytes===event.required_bytes))
           await onEvent({kind:event.kind,required_bytes:event.required_bytes});
-      });
+      },priorRequiredBytes);
       if(!options) {
         if (!storageDenied&&!record.observations?.some(event=>event.kind==='workspace_unavailable'))
           await onEvent({kind:'workspace_unavailable'});

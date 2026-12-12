@@ -354,3 +354,41 @@ test('explicit Verifier storage denial reports the required write budget, not a 
   assert.deepEqual(record.observations.map(({kind,required_bytes})=>({kind,required_bytes})),[
     {kind:'workspace_preparing',required_bytes:undefined},{kind:'workspace_storage_denied',required_bytes:28359906427}]);
 });
+
+test('same admitted lease uses a local storage deferral hint and still heartbeats; a changed attempt cannot inherit it',async()=>{
+  const {runVerifierCycle}=await import('./ecc-verifier-worker.mjs');
+  const claim={id:crypto.randomUUID(),repository:'Kgray44/treasurehuntSoT',task_id:'task_'+crypto.randomUUID(),
+    attempt_id:'attempt_'+crypto.randomUUID(),revision:'a'.repeat(40),base_revision:'b'.repeat(40),
+    lease_until:new Date(Date.now()+45*60_000).toISOString()};
+  const receipt=crypto.randomUUID();
+  let record={phase:'admitted',receipt,claim}, modelStarts=0, requests=[];
+  const hints=[], required=28359906427;
+  const denied=async (_claim,observe,priorRequiredBytes)=>{
+    hints.push(priorRequiredBytes);await observe({kind:'workspace_storage_denied',required_bytes:required});return null;
+  };
+  const loop={workerId:'worker',store:{load:async()=>record,save:async v=>{record=structuredClone(v);}},
+    transport:async body=>{requests.push(body);return {accepted:true,review:{id:claim.id}};},
+    resolveWorkspace:denied,execute:async()=>{modelStarts++;return {outcome:'passed'};}};
+  assert.equal((await runVerifierCycle(loop)).status,'workspace_storage_denied');
+  const same=structuredClone(record);
+  assert.equal((await runVerifierCycle(loop)).status,'workspace_storage_denied');
+  assert.deepEqual(hints,[undefined,required]);assert.equal(modelStarts,0);
+  assert.equal(requests.filter(r=>r.op==='heartbeat'&&r.receipt===receipt&&r.id===claim.id).length,2);
+  assert.equal(requests.some(r=>r.op==='claim'),false);
+  assert.equal(record.observations.filter(e=>e.kind==='workspace_storage_denied').length,1);
+  for(const changed of [{receipt:crypto.randomUUID()},{claim:{...claim,id:crypto.randomUUID()}},
+    {claim:{...claim,attempt_id:'attempt_'+crypto.randomUUID()}},{claim:{...claim,revision:'c'.repeat(40)}},
+    {claim:{...claim,lease_until:new Date(Date.now()+46*60_000).toISOString()}}]){
+    record={...same,...changed};await runVerifierCycle(loop);assert.equal(hints.at(-1),undefined);
+  }
+  record=same;
+  await runVerifierCycle({...loop,storageScope:'different configured checkout'});
+  assert.equal(hints.at(-1),undefined);
+  record=same;
+  const outcome=await runVerifierCycle({...loop,resolveWorkspace:async(_claim,_observe,hint)=>{
+    assert.equal(hint,required);return {cwd:'D:/sealed'};
+  }});
+  assert.equal(outcome.review.id,claim.id);
+  assert.equal(modelStarts,1);
+  assert.equal(requests.filter(r=>r.op==='report'&&r.receipt===receipt&&r.id===claim.id).length,1);
+});
