@@ -204,13 +204,15 @@ export async function prepareCommand({kind,reads,subject,fitsTextInput,retrieval
   }
   const failureScope=chat&&failureFollowupScope(scopedSubject);
   const recoverFailure=failureScope&&(retrievalPlan?.clarification==='failure'||!retrievalPlan&&needsFailureContext(scopedSubject));
-  const openDetail=retrievalPlan&&retrievalPlan.clarification!=='none'&&!clarificationOptions(retrievalPlan,conversation).length
-    ?subject.verifierRunId?{kind:'verifier-run',id:subject.verifierRunId}
-      :subject.taskId?{kind:'task',id:subject.taskId,projectId:subject.projectId}:null
-    :null;
-  const operations=openDetail?[openDetail]:recoverFailure?[failureScope]
+  const planned=recoverFailure?[failureScope]
     :retrievalPlan?await plannedChatReads(retrievalPlan,{...subject,...conversation},reads)
       :chat?selectChatReads({...scopedSubject,...conversation}):[{kind,...subject}];
+  const useOpenDetail=retrievalPlan&&clarificationOptions(retrievalPlan,conversation).length<2&&
+    (retrievalPlan.clarification!=='none'||
+      planned.every(operation=>operation.unresolved)&&retrievalPlan.reads.every(({target,project})=>!target&&!project));
+  const openDetail=useOpenDetail&&(subject.verifierRunId?{kind:'verifier-run',id:subject.verifierRunId}
+    :subject.taskId?{kind:'task',id:subject.taskId,projectId:subject.projectId}:null);
+  const operations=openDetail?[openDetail]:planned;
   if(chat&&planningUnavailable&&operations.some(({kind,detail})=>kind==='verifier-overview'||kind==='overview'&&!detail)) {
     operations.push({kind:'running-work'});
   }
@@ -279,7 +281,7 @@ export async function prepareCommand({kind,reads,subject,fitsTextInput,retrieval
       ?summarizeRecentPulls(conversation.question,evidence,recentPulls.selection.pullMode):null;
     visual=chat&&askVisual(primary?.kind,primary?.data,evidence,sources.filter(source=>primaryAliases.has(source.id)));
     return { ...(chat?{...conversation,responseDepth,metrics:chatMetrics(evidence)}:{}), evidence, missing,
-      ...(openDetail&&{currentPageEvidence:'These records are from the open detail page. Use them for a reference to this record. If the question refers to another record, ask the user to identify it.'}),
+      ...(openDetail&&{currentPageEvidence:'These records are from the open detail page. Use them for a reference to this record. If the question refers to another record, name the open record and ask which other record the user means.'}),
       ...(visual?{visualEvidence:visual.kind}:{}),
       ...(retrievalPlan?{allowCards:retrievalPlan.cards}:{}),
       ...(blockers?{blockerScope:blockers.project?'selected project and its subprojects':'workspace, no project selected'}:{}),
