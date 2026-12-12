@@ -330,7 +330,7 @@ function storageDeferralIdentity(record, scope) {
 // The supervisor must serialize calls per durable store and bind resolveWorkspace to
 // its authorized repository and checkout registry. It must not use model-supplied paths.
 export async function runVerifierCycle({store,transport,resolveWorkspace,execute=executeVerifier,
-  confirmCustody=confirmVerifierCustody,supportsCustody=false,workerId,workerVersion,heartbeatIntervalMs=30_000,storageScope,checkStorage}) {
+  confirmCustody=confirmVerifierCustody,supportsCustody=false,workerId,workerVersion,heartbeatIntervalMs=30_000,storageScope,checkStorage,releaseWorkspace}) {
   let record=await store.load();
   const save=async value=>{await store.save(value);record=value;};
   let delivered=0, delivery, heartbeat;
@@ -493,6 +493,9 @@ export async function runVerifierCycle({store,transport,resolveWorkspace,execute
       } else throw error;
     } finally {
       if (pump) clearInterval(pump);
+      // Reporting uses the durable payload, not any checkout files. Release the
+      // shared custody lock before network replay can delay the next consumer.
+      if(releaseWorkspace) await releaseWorkspace().catch(()=>{});
     }
   }
   async function durableMutation(request) {

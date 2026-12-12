@@ -7,7 +7,7 @@ import { promisify } from 'node:util';
 import { advanceReviewedPullHead } from './same-pull-advance.mjs';
 import { githubExactRefPublisher } from './github-exact-ref.mjs';
 
-import { readVerifierDeliveryObjects } from './ecc-verifier-custody.mjs';
+import { acquireVerifierCustodyUse, readVerifierDeliveryObjects } from './ecc-verifier-custody.mjs';
 
 const runFile = promisify(execFile);
 const sha = /^[a-f0-9]{40}$/;
@@ -66,7 +66,7 @@ export async function transferReviewedCandidate({ job, workspace, scratchRoot, t
     '--no-optional-locks', '-c', 'core.fsmonitor=false', '-c', 'core.commitGraph=false', '-c', 'protocol.allow=never',
     '-c', 'protocol.https.allow=always', '-c', 'http.followRedirects=false', '-C', cwd, ...args,
   ], { env: readEnv, windowsHide: true, timeout: 20_000, maxBuffer: 16 * 1024, signal, ...options })).stdout.trim();
-  let scratch;
+  let scratch, releaseCustody;
   let sending = false;
   try {
     let objectDir, shallowBase;
@@ -78,9 +78,11 @@ export async function transferReviewedCandidate({ job, workspace, scratchRoot, t
       if(repairJob&&(!proof||proof.task_id!==task.id||
           proof.candidate_sha!==task.head_sha||(proof.chain?.at(-2)??proof.head_sha)!==task.parent_sha||
           proof.tree_sha!==task.tree_sha||proof.retained_branch!==task.branch)) return {status:'failed'};
-      ({objectDir,shallowBase}=await readVerifierDeliveryObjects({targetRoot:verifierCustodyRoot,application,repository,
+      const custody={targetRoot:verifierCustodyRoot,application,repository,
         claim:{repository,task_id:task.id,attempt_id:repairJob?proof.attempt_id:task.attempt_id,
-          revision:task.head_sha,base_revision:task.parent_sha,tree:task.tree_sha}}));
+          revision:task.head_sha,base_revision:task.parent_sha,tree:task.tree_sha}};
+      releaseCustody=await acquireVerifierCustodyUse({...custody,waitMs:8000,signal});
+      ({objectDir,shallowBase}=await readVerifierDeliveryObjects(custody));
       if(objectDir.includes(delimiter)) return {status:'failed'};
     } else {
       const root = await filesystem.realpath(workspace);
@@ -162,6 +164,7 @@ export async function transferReviewedCandidate({ job, workspace, scratchRoot, t
   } catch {
     return { status: sending ? 'unknown' : 'failed' };
   } finally {
+    if (releaseCustody) await releaseCustody().catch(() => {});
     if (scratch && dirname(scratch) === scratchRoot) {
       await filesystem.rm(scratch, { recursive: true, force: true }).catch(() => {});
     }

@@ -289,3 +289,39 @@ test('browser shows saved native receipts in the real Task and Project, not as h
   await projectSections.getByRole('link',{name:'Delivery',exact:true}).click();
   await panel.getByText('No native post-merge CI receipt recorded.',{exact:true}).waitFor();
 });
+
+test('checkout cleanup proof requires exact completion, Verifier result and post-merge CI', async t => {
+  const { save, sqlite, DB:db } = await fixture(t);
+  const reviewId = crypto.randomUUID();
+  const digest = 'e'.repeat(64);
+  const { verifierCleanupEligibility } = await import('./verifier-cleanup-eligibility.mjs');
+  const scope = { db, owner, namespace, repository };
+  const request = { task_id:task, attempt_id:attempt, revision:candidate, tree, review_id:reviewId };
+  const read = fields => verifierCleanupEligibility({ ...scope, ...fields, body:request });
+  const setState = state => sqlite.prepare("UPDATE proposals SET version=version+1,engine=json_set(engine,'$.state',?,'$.event.operation_id',?) WHERE owner_id=? AND namespace=? AND task_id=?")
+    .run(state,crypto.randomUUID(),owner,namespace,task);
+  const addReview = (id,state) => sqlite.prepare("INSERT INTO verifier_reviews (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,state,snapshot,report,report_digest,updated_at,completed_at) VALUES (?,?,?,?,?,4,?,?,?,?,?,?,?,?)")
+    .run(owner,namespace,repository,id,task,attempt,candidate,state,JSON.stringify({criteria:[]}),
+      JSON.stringify({outcome:'passed',tree}),digest,Date.parse(at),Date.parse(at));
+  assert.equal((await read()).reason,'task_not_completed');
+  setState('completed');
+  assert.equal((await read()).reason,'independent_report_missing');
+  addReview(reviewId,'passed');
+  assert.equal((await read()).reason,'landed_ci_not_passed');
+  save();
+  sqlite.prepare("UPDATE verifier_reviews SET snapshot=json_set(snapshot,'$.purpose','completion') WHERE id=?").run(reviewId);
+  assert.equal((await read()).reason,'independent_report_missing');
+  sqlite.prepare("UPDATE verifier_reviews SET snapshot=json_set(snapshot,'$.purpose','full') WHERE id=?").run(reviewId);
+  const result = await read();
+  assert.equal(result.state,'eligible');
+  assert.deepEqual(result.proof, { ...request, repository, report_digest:digest, landed_sha:landed, pr_number:13, ci_runs:[42], observed_at:at });
+  assert.equal((await read({ namespace:'unrelated' })).reason,'task_not_found');
+  assert.equal((await verifierCleanupEligibility({ ...scope, body:{...request,tree:'f'.repeat(40)} })).reason,'independent_report_missing');
+  sqlite.prepare("UPDATE verifier_reviews SET state='active' WHERE id=?").run(reviewId);
+  assert.equal((await read()).reason,'review_in_use');
+  sqlite.prepare("UPDATE verifier_reviews SET state='rejected' WHERE id=?").run(reviewId);
+  assert.equal((await read()).reason,'independent_report_missing');
+  sqlite.prepare("UPDATE verifier_reviews SET state='passed' WHERE id=?").run(reviewId);
+  sqlite.prepare("UPDATE proposals SET version=version+1,engine=json_set(engine,'$.attempts[0].candidate_revision',?,'$.event.operation_id',?) WHERE task_id=?").run(landed,crypto.randomUUID(),task);
+  assert.equal((await read()).reason,'candidate_changed');
+});

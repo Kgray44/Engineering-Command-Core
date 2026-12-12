@@ -209,7 +209,7 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
       if (policy?.publish_enabled) scoped.GITHUB_INTEGRATION_PUBLISH_TOKEN=full.GITHUB_INTEGRATION_PUBLISH_TOKEN;
       if (policy?.ci_enabled) scoped.GITHUB_ACTIONS_TOKEN=full.GITHUB_ACTIONS_TOKEN;
       if (policy?.transfer_enabled) scoped.OBSERVATORY_INTEGRATION_TRANSFER_ENABLED='true';
-    } else if (isVerifier && name === 'verifier_v1' && ['claim','report','events','heartbeat','interrupt'].includes(params.request?.op)) {
+    } else if (isVerifier && name === 'verifier_v1' && ['claim','report','events','heartbeat','interrupt','cleanup_eligibility'].includes(params.request?.op)) {
       params.verifier_key=workerKey;
     } else if (isExecutor && name === 'task_engine_v1' && stagingWorkerOps.has(params.request?.op)) {
       params.worker_key = workerKey;

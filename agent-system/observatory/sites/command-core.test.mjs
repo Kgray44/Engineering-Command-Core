@@ -788,3 +788,22 @@ test('delivery settings connector reads exact saved live values without acceptin
   assert.deepEqual((await call(0,http+'?delivery_policy')).body.settings,saved);
   assert.equal(requests.length,0);
 });
+
+test('checkout planning is read-only and worker-scoped on staged ingress',async t=>{
+  const {workerRPC,rpc,one,two,env}=setup(t,{deliveryIngress:true});
+  env.ONE.OBSERVATORY_VERIFIER_WORKER_KEY='c'.repeat(64);
+  env.TWO.OBSERVATORY_VERIFIER_WORKER_KEY='d'.repeat(64);
+  const request={op:'cleanup_eligibility',task_id:'task_'+crypto.randomUUID(),attempt_id:'attempt_'+crypto.randomUUID(),
+    revision:'e'.repeat(40),tree:'f'.repeat(40)};
+  const read=(app,application_id,key,extra={})=>workerRPC(app,'verifier_v1',{application_id,request,...extra},key.repeat(64));
+  assert.equal((await read(0,'aetherwake','a')).status,403);
+  assert.equal((await read(0,'voyagewright','c')).status,403);
+  assert.equal((await read(1,'voyagewright','c')).status,403);
+  assert.deepEqual((await read(0,'aetherwake','c')).body.result.structuredContent,
+    {status:200,state:'held',reason:'task_not_found'});
+  assert.equal((await read(0,'aetherwake','c',{verification:crypto.randomUUID()})).body.result.structuredContent.status,403);
+  const ownerResponse=await rpc(0,'verifier_v1',{request});
+  assert.ok(ownerResponse.status>=400||ownerResponse.body.error||ownerResponse.body.result?.structuredContent?.status===403);
+  for(const partition of [one,two])
+    assert.equal(partition.sqlite.prepare('SELECT COUNT(*) AS n FROM verifier_reviews').get().n,0);
+});

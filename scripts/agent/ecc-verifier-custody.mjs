@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { lstat, mkdir, mkdtemp, readFile, realpath, readdir, rm, statfs, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, open, readFile, realpath, readdir, rename, rm, statfs, unlink, writeFile } from 'node:fs/promises';
 import { basename, delimiter, dirname, isAbsolute, join, normalize, parse, relative, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -302,7 +302,7 @@ async function checkSealed({git,home,cwd,seal}) {
 
 /** Opt-in host trust: copy exact registered Git objects only; never execute candidate config, hooks or remotes. */
 export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim,application,repository,registryPath,
-  checkStorage=verifierStorageReady,systemDrive=process.env.SystemDrive,signal,run=runFile,remove=rm,onDeferred,priorRequiredBytes}) {
+  checkStorage=verifierStorageReady,systemDrive=process.env.SystemDrive,signal,run=runFile,remove=rm,onDeferred,priorRequiredBytes,trackRetirement=false}) {
   if(!Object.hasOwn(defaultRepos,application)||repository!==defaultRepos[application]||claim?.repository!==repository||
       !task.test(claim.task_id??'')||!attempt.test(claim.attempt_id??'')||!sha.test(claim.revision??'')||
       !sha.test(claim.base_revision??'')||!isAbsolute(sourceRoot)||!isAbsolute(targetRoot)||!isAbsolute(gitBin)||
@@ -386,7 +386,7 @@ export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim
     const retained=await sourceIdentity({sourceRoot,claim,repository,git,registryPath});
     if(!retained||!samePath(retained.objects,identity.objects)||retained.revision!==identity.revision||retained.partial!==identity.partial)
       throw Error('Verifier source changed during custody transfer');
-    await writeFile(join(home,'seal.json'),JSON.stringify({...seal,tree:plan.tree})+'\n',{flag:'wx',mode:0o600});
+    await writeFile(join(home,'seal.json'),JSON.stringify({...seal,tree:plan.tree,...(trackRetirement?{retirement_version:1}:{})})+'\n',{flag:'wx',mode:0o600});
     const ready=await checkSealed({git,home,cwd,seal});
     complete=true;
     return ready;
@@ -410,4 +410,172 @@ export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim
       if(ownsHome&&!complete) await cleanup(home).catch(()=>{});
     }
   }
+}
+
+export async function acquireVerifierCustodyUse({targetRoot,application,repository,claim,waitMs=0,signal}) {
+  if(!Object.hasOwn(defaultRepos,application)||defaultRepos[application]!==repository||
+      claim?.repository!==repository||!task.test(claim.task_id??'')||!attempt.test(claim.attempt_id??'')||
+      !sha.test(claim.revision??'')||!isAbsolute(targetRoot??'')||samePath(parse(targetRoot).root,targetRoot))
+    throw Error('Invalid verifier custody lock scope');
+  await safeDir(targetRoot);
+  const root=await makeDir(join(targetRoot,application));
+  const path=join(root,'.use-'+custodyKey(claim));
+  const deadline=Date.now()+Math.max(0,Math.min(8_000,waitMs));
+  let handle;
+  for(;;){
+    signal?.throwIfAborted();
+    try {handle=await open(path,'wx',0o600);break;}
+    catch(error){
+      if(error.code!=='EEXIST'||Date.now()>=deadline)throw error;
+      await new Promise(resolve=>setTimeout(resolve,100));
+    }
+  }
+  return async()=>{await handle.close();await unlink(path);};
+}
+
+async function inventoryOwnedSnapshot(home) {
+  let bytes=0, entries=0;
+  const queue=[home], deadline=Date.now()+60_000;
+  while(queue.length) {
+    const dir=await safeDir(queue.pop());
+    for(const entry of await readdir(dir,{withFileTypes:true})) {
+      if(Date.now()>deadline||++entries>300_000)throw Object.assign(Error('Cleanup inventory budget exceeded'),{code:'inventory_budget_exceeded'});
+      if(entry.isSymbolicLink())throw Error('Unsafe cleanup inventory');
+      const path=join(dir,entry.name), info=await lstat(path);
+      if(info.isDirectory()) queue.push(path);
+      else {
+        if(!info.isFile()||info.isSymbolicLink()||info.nlink!==1||!samePath(await realpath(path),path))
+          throw Error('Unsafe cleanup inventory');
+        bytes+=info.size;
+        if(!Number.isSafeInteger(bytes)) throw Error('Unsafe cleanup size');
+      }
+    }
+  }
+  return bytes;
+}
+
+async function saveCleanupReceipt(path,record) {
+  // Exclusive file creation and fsync precede any removal. A partial write
+  // left by a crash is evidence to hold, never permission to retry deletion.
+  const file=await open(path,'wx',0o600);
+  try { await file.writeFile(JSON.stringify(record)+'\n'); await file.sync(); }
+  finally { await file.close(); }
+}
+
+const VALID_REVIEW_ID=/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+// Supplied observer is the authenticated read-only service, never model output.
+// This does not clean implementation worktrees or discover arbitrary paths.
+export async function retireVerifierCustody(options) {
+  const {targetRoot,application,repository,claim,gitBin,observe,apply=false}=options;
+  const held=reason=>({status:'held',reason});
+  if(!sha.test(claim?.tree??'')||!sha.test(claim?.base_revision??'')||!isAbsolute(gitBin??'')||
+     typeof observe!=='function'||(process.platform==='win32'&&!/^D:[\\/]/i.test(targetRoot??''))) return held('invalid_scope');
+  let release;
+  try {release=await acquireVerifierCustodyUse(options);}
+  catch(error){return held(error.code==='EEXIST'?'checkout_in_use':'invalid_scope');}
+  try {
+    const root=join(targetRoot,application), key=custodyKey(claim);
+    const home=join(root,key), cwd=join(home,'checkout');
+    const journal=join(root,'.retired-'+key), quarantine=join(journal,'checkout');
+    const input={repository,task_id:claim.task_id,attempt_id:claim.attempt_id,revision:claim.revision,tree:claim.tree};
+    const matches=proof=>Object.entries(input).every(([k,v])=>proof?.[k]===v);
+    if(await safeDir(journal,{optional:true})) {
+      let completed;
+      try { completed=JSON.parse(await metadata(join(journal,'done.json'),16384,{optional:true})); }
+      catch { return held('retirement_reconciliation_required'); }
+      return completed&&matches(completed.proof)&&!await safeDir(home,{optional:true})&&
+        !await safeDir(quarantine,{optional:true})?{status:'already_retired',logical_bytes:completed.logical_bytes}:
+        held('retirement_reconciliation_required');
+    }
+    if(!await safeDir(home,{optional:true})) return held('checkout_not_found');
+    let seal;
+    try {seal=JSON.parse(await metadata(join(home,'seal.json'),4096));}
+    catch {return held('unsealed_checkout');}
+    if(seal.retirement_version!==1) return held('legacy_checkout');
+    if(await metadata(join(home,'interrupted.json'),4096,{optional:true})!==null) return held('interrupted_checkout');
+    const expected={application,...input,base_revision:claim.base_revision,...custodyHistory(claim)};
+    const git=safeGit(gitBin,undefined,runFile);
+    const verifyClean=async()=>{
+      // Refuse changes to the worker-created Git configuration before any Git
+      // commands, including custom filters, includes or alternate worktrees.
+      const config=await metadata(join(cwd,'.git','config'),4096);
+      const allowed=/^(repositoryformatversion\s*=\s*0|filemode\s*=\s*(true|false)|bare\s*=\s*false|logallrefupdates\s*=\s*true|ignorecase\s*=\s*true|symlinks\s*=\s*false|longpaths\s*=\s*true)$/;
+      const [section,...lines]=config.split(/\r?\n/).map(line=>line.trim()).filter(Boolean);
+      if(section!=='[core]'||!lines.length||!lines.every(line=>allowed.test(line)))throw Error('Checkout config changed');
+      await checkSealed({git,home,cwd,seal:expected});
+      if (await git(cwd,['status','--porcelain=v1','--untracked-files=normal','--ignored=matching'],{timeout:120_000})!==''
+          || await git(cwd,['for-each-ref','--format=%(refname)'])!=='refs/ecc/candidate'
+          || (await readdir(home)).sort().join(',')!=='checkout,seal.json') throw Error('Checkout changed');
+    };
+    const observeExact=async()=>{
+      const assessed=await observe({...input,...(options.reviewId?{review_id:options.reviewId}:{})});
+      if(assessed?.state!=='eligible') return {reason:assessed?.state==='held'?assessed.reason:'proof_unavailable'};
+      const proof=assessed.proof;
+      const ok=matches(proof)&&VALID_REVIEW_ID.test(proof?.review_id??'')&&
+        (!options.reviewId||proof.review_id===options.reviewId)&&/^[a-f0-9]{64}$/.test(proof.report_digest??'')&&
+        sha.test(proof.landed_sha??'')&&Number.isSafeInteger(proof.pr_number)&&proof.pr_number>0&&
+        Array.isArray(proof.ci_runs)&&proof.ci_runs.length>0&&proof.ci_runs.length<=100&&
+        proof.ci_runs.every(id=>Number.isSafeInteger(id)&&id>0)&&Number.isFinite(Date.parse(proof.observed_at));
+      return ok?{proof}:{reason:'proof_mismatch'};
+    };
+    let result, logical_bytes;
+    try { result=await observeExact(); } catch {return held('proof_unavailable');}
+    if(result.reason) return held(result.reason);
+    try {logical_bytes=await inventoryOwnedSnapshot(home); await verifyClean();}
+    catch(error){return held(error.code==='inventory_budget_exceeded'?error.code:'checkout_changed');}
+    if(!apply) return {status:'eligible',logical_bytes};
+    try {
+      await verifyClean();
+      const latest=await observeExact();
+      if(latest.reason) return held(latest.reason);
+      if(JSON.stringify(latest.proof)!==JSON.stringify(result.proof))return held('proof_changed');
+      await mkdir(journal,{mode:0o700});
+      await safeDir(journal);
+      const receipt={proof:latest.proof,logical_bytes};
+      await saveCleanupReceipt(join(journal,'intent.json'),receipt);
+      const before=await statfs(root,{bigint:true}).catch(()=>null);
+      await rename(home,quarantine);
+      await safeDir(quarantine);
+      await rm(quarantine,{recursive:true,force:false,maxRetries:2,retryDelay:150});
+      const after=await statfs(root,{bigint:true}).catch(()=>null);
+      const delta=before&&after?Number(after.bavail*after.bsize-before.bavail*before.bsize):null;
+      const observed_volume_delta_bytes=Number.isSafeInteger(delta)?delta:null;
+      await saveCleanupReceipt(join(journal,'done.json'),{...receipt,observed_volume_delta_bytes});
+      return {status:'retired',logical_bytes,observed_volume_delta_bytes};
+    } catch {return held('retirement_reconciliation_required');}
+  } catch {return held('checkout_unavailable');}
+  finally {await release();}
+}
+
+/** Select one new snapshot per idle sweep. Use a durable cursor for fair hold retries. */
+export async function sweepVerifierCustody({targetRoot,application,repository,gitBin,observe,apply=false,cursor}) {
+  if(!Object.hasOwn(defaultRepos,application)||defaultRepos[application]!==repository||!isAbsolute(targetRoot??'')||
+     samePath(parse(targetRoot).root,targetRoot)||(process.platform==='win32'&&!/^D:[\\/]/i.test(targetRoot)))
+    throw Error('Invalid verifier cleanup configuration');
+  await safeDir(targetRoot);
+  const root=await safeDir(join(targetRoot,application),{optional:true});
+  if(!root)return {status:'empty',cursor:null,legacy_skipped:0};
+  const dirs=(await readdir(root,{withFileTypes:true})).filter(entry=>/^[a-f0-9]{40}$/.test(entry.name))
+    .map(entry=>entry.name).sort();
+  if(!dirs.length)return {status:'empty',cursor:null,legacy_skipped:0};
+  const next=dirs.findIndex(key=>key>(cursor??''));
+  let legacy_skipped=0, key;
+  for(let n=0;n<Math.min(dirs.length,16);n++){
+    key=dirs[((next<0?0:next)+n)%dirs.length];
+    try {
+      const home=await safeDir(join(root,key));
+      const seal=JSON.parse(await metadata(join(home,'seal.json'),4096,{optional:true}));
+      if(seal?.retirement_version!==1) {legacy_skipped++;continue;}
+      const claim={repository:seal.repository,task_id:seal.task_id,attempt_id:seal.attempt_id,
+        revision:seal.revision,base_revision:seal.base_revision,tree:seal.tree,
+        ...(seal.history_base_revision?{task_base_revision:seal.history_base_revision}:{}),
+        ...(seal.ci_failed_revision?{ci_source_repair:{revision:seal.ci_failed_revision}}:{}),
+        ...(seal.pr_anchor_revision?{purpose:'full',published_binding:{head_sha:seal.pr_anchor_revision}}:{})};
+      if(seal.application!==application||seal.repository!==repository||custodyKey(claim)!==key)
+        return {status:'held',reason:'seal_identity_mismatch',cursor:key,legacy_skipped};
+      const result=await retireVerifierCustody({targetRoot,application,repository,claim,gitBin,observe,apply});
+      return {...result,cursor:key,legacy_skipped,task_id:claim.task_id,attempt_id:claim.attempt_id,revision:claim.revision};
+    } catch {return {status:'held',reason:'checkout_unavailable',cursor:key,legacy_skipped};}
+  }
+  return {status:'legacy_only',cursor:key,legacy_skipped};
 }

@@ -544,3 +544,85 @@ test('a known storage requirement uses current stat checks before Git and still 
   assert.ok(inspections.some(args=>args.includes('ls-tree')));
   assert.ok(used.filter(n=>n===BigInt(required)).length>=2,'full planning repeats authoritative admission');
 });
+
+test('retirement audits exact private copies and removes only a newly sealed eligible checkout', async t=>{
+  const f=await fixture(t);
+  const {retireVerifierCustody}=await import('./ecc-verifier-custody.mjs');
+  const snapshot=await prepareVerifierCustody({...f.options,trackRetirement:true});
+  const proof={repository, task_id:task,attempt_id:attempt,revision:f.revision,tree:f.tree,
+    review_id:crypto.randomUUID(),report_digest:'a'.repeat(64),landed_sha:'b'.repeat(40),
+    pr_number:23,ci_runs:[24],observed_at:new Date().toISOString()};
+  const options={targetRoot:f.targetRoot,application:'aetherwake',repository,gitBin,
+    claim:{...f.claim,tree:f.tree},observe:async()=>({state:'eligible',proof})};
+  assert.equal((await retireVerifierCustody({...options,observe:async()=>({state:'held',reason:'task_not_completed'})})).reason,'task_not_completed');
+  assert.equal((await retireVerifierCustody({...options,observe:async()=>({state:'eligible',proof:{...proof,tree:'1'.repeat(40)}})})).reason,'proof_mismatch');
+  const preview=await retireVerifierCustody(options);
+  assert.equal(preview.status,'eligible');
+  assert.ok(preview.logical_bytes>0);
+  assert.equal(await readFile(join(snapshot.cwd,'src','item.txt'),'utf8'),'exact candidate\n');
+  await writeFile(join(snapshot.cwd,'important.txt'),'not in Git');
+  assert.equal((await retireVerifierCustody({...options,apply:true})).reason,'checkout_changed');
+  assert.equal(await readFile(join(snapshot.cwd,'important.txt'),'utf8'),'not in Git');
+});
+
+test('retirement stores durable receipt, is replay safe, and preserves the implementation workspace', async t=>{
+  const f=await fixture(t);
+  const {retireVerifierCustody}=await import('./ecc-verifier-custody.mjs');
+  const snapshot=await prepareVerifierCustody({...f.options,trackRetirement:true});
+  const proof={repository,task_id:task,attempt_id:attempt,revision:f.revision,tree:f.tree,
+    review_id:crypto.randomUUID(),report_digest:'a'.repeat(64),landed_sha:'b'.repeat(40),
+    pr_number:23,ci_runs:[24],observed_at:new Date().toISOString()};
+  const options={targetRoot:f.targetRoot,application:'aetherwake',repository,gitBin,
+    claim:{...f.claim,tree:f.tree},observe:async()=>({state:'eligible',proof}),apply:true};
+  const result=await retireVerifierCustody(options);
+  assert.equal(result.status,'retired');
+  assert.ok(result.logical_bytes>0);
+  await assert.rejects(readFile(join(snapshot.cwd,'src','item.txt')),{code:'ENOENT'});
+  assert.equal(await readFile(join(f.workspace,'src','item.txt'),'utf8'),'exact candidate\n');
+  assert.equal((await retireVerifierCustody(options)).status,'already_retired');
+});
+
+test('the rolling sweep leaves legacy, busy and redirected snapshots untouched', async t=>{
+  const f=await fixture(t);
+  const {acquireVerifierCustodyUse,sweepVerifierCustody}=await import('./ecc-verifier-custody.mjs');
+  const legacy=await prepareVerifierCustody(f.options);
+  const claim={...f.claim,attempt_id:'attempt_00000000-0000-4000-8000-000000000022',tree:f.tree};
+  const newer=await prepareVerifierCustody({...f.options,claim,trackRetirement:true});
+  const options={...f.options,claim,apply:true};
+  const proof={repository,task_id:task,attempt_id:claim.attempt_id,revision:f.revision,tree:f.tree,
+    review_id:crypto.randomUUID(),report_digest:'a'.repeat(64),landed_sha:'b'.repeat(40),
+    pr_number:23,ci_runs:[24],observed_at:new Date().toISOString()};
+  let reads=0;
+  options.observe=async()=>{reads++;return {state:'eligible',proof};};
+  const release=await acquireVerifierCustodyUse(options);
+  try {
+    assert.equal((await sweepVerifierCustody(options)).reason,'checkout_in_use');
+    assert.equal(reads,0);
+  } finally {await release();}
+  const junction=join(newer.cwd,'.git','unowned');
+  await symlink(f.sourceRoot,junction,'junction');
+  const held=await sweepVerifierCustody(options);
+  assert.equal(held.reason,'checkout_changed');
+  assert.equal(await readFile(join(legacy.cwd,'src','item.txt'),'utf8'),'exact candidate\n');
+  assert.equal(await readFile(join(f.workspace,'src','item.txt'),'utf8'),'exact candidate\n');
+});
+
+test('retirement refuses a withdrawn proof and an interrupted prior retirement', async t=>{
+  const f=await fixture(t);
+  const {retireVerifierCustody}=await import('./ecc-verifier-custody.mjs');
+  const snap=await prepareVerifierCustody({...f.options,trackRetirement:true});
+  const claim={...f.claim,tree:f.tree};
+  const proof={repository,task_id:task,attempt_id:attempt,revision:f.revision,tree:f.tree,
+    review_id:crypto.randomUUID(),report_digest:'a'.repeat(64),landed_sha:'b'.repeat(40),
+    pr_number:23,ci_runs:[24],observed_at:new Date().toISOString()};
+  let calls=0;
+  const observe=async()=>++calls===1?{state:'eligible',proof}:{state:'held',reason:'review_in_use'};
+  assert.equal((await retireVerifierCustody({...f.options,claim,apply:true,observe})).reason,'review_in_use');
+  assert.equal(await readFile(join(snap.cwd,'src','item.txt'),'utf8'),'exact candidate\n');
+  const home=join(snap.cwd,'..');
+  const key=home.split(/[\\/]/).at(-1);
+  await mkdir(join(home,'..','.retired-'+key));
+  const next=await retireVerifierCustody({...f.options,claim,apply:true,observe});
+  assert.equal(next.reason,'retirement_reconciliation_required');
+  assert.equal(calls,2);
+});

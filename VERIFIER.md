@@ -60,3 +60,35 @@ it reports evidence. Failure to read the guard, an invalid receipt, or a lost
 reserve cannot produce a passing review. This is reserve monitoring, not an OS
 filesystem quota. Scratch from interrupted reviews is retained for diagnosis;
 clean it under the owning supervisor's retention policy, not from the sandbox.
+
+## Verifier checkout cleanup (Windows D:)
+
+The implementation workspace lifecycle is separate. This feature never removes
+linked worktrees, standalone implementation clones, pre-existing Verifier
+snapshots, or scratch retained after interruption.
+
+On a coordinated rollout, set `ECC_VERIFIER_CLEANUP_MODE=audit` on the native
+Verifier supervisor. It defaults to `off`. Audit marks only **newly sealed**
+independent snapshots as managed. An idle supervisor scans at most 16 names,
+evaluates one new managed snapshot, and keeps a rotating cursor. It records an
+eligibility or hold result in its own state. Active review, receipt replay and
+capacity recovery always take precedence over cleanup.
+
+Before opting into `apply`, roll out the matching Verifier and delivery workers
+so both honor the same exclusive per-snapshot consumer lock. Verify their
+canonical custody root is the same D: root, isolated from implementation,
+supervisor state and trusted executables. The authenticated Verifier-only API
+is read-only; it requires the Task to be completed, its current attempt and
+candidate to match, a saved independent pass on that exact candidate/tree, no
+queued or active review for it, and observed protected-main post-merge CI
+passing on the exact landed tree. A policy toggle, a PR-only CI pass, an
+implementation turn ending, and a Verifier custody-only result are insufficient.
+
+Apply rechecks proof and clean standalone Git custody under the same consumer
+lock, refuses links, dirty/ignored files and unexpected refs/config, and records
+intent before quarantining the snapshot on the same volume. It records the
+logical bytes walked separately from the observed D: volume change (which can
+include unrelated writers). A missing or partial retirement receipt is held for
+reconciliation, not silently replayed. Never manually clear a busy checkout lock
+or remove an incomplete retirement until the owning processes and receipts
+have been reconciled. Do not repurpose this path for legacy cleanup.

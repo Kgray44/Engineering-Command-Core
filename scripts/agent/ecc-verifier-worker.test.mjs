@@ -27,17 +27,18 @@ test('trace requires an independent completed native session and real non-overla
 
 test('lost result response replays identical report without launching another review',async()=>{
   const {runVerifierCycle}=await import('./ecc-verifier-worker.mjs');
-  let record, launches=0, sends=0;
+  let record, launches=0, sends=0, released=0;
   const store={load:async()=>record,save:async value=>{record=structuredClone(value);}};
   const claim={id:'review',task_id:'task',repository:'owner/repo'};
   const transport=async body=>{
     if(body.op==='claim') return {claim};
     sends++;
+    assert.equal(released,1,'checkout lock released before network mutation');
     if(sends===1) throw Error('lost report response');
     assert.deepEqual(body.report,{outcome:'passed'});
     return {review:{state:'passed'}};
   };
-  const options={store,transport,resolveWorkspace:async()=>'/tmp/pin',execute:async()=>{launches++;return {outcome:'passed'};}};
+  const options={store,transport,releaseWorkspace:async()=>{released++;},resolveWorkspace:async()=>'/tmp/pin',execute:async()=>{launches++;return {outcome:'passed'};}};
   await assert.rejects(runVerifierCycle(options),/lost report/);
   assert.equal(record.phase,'report');
   assert.equal((await runVerifierCycle(options)).review.state,'passed');
