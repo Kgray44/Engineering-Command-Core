@@ -90,6 +90,16 @@ test('Task and Project expose a same-PR receipt for the reviewed repair, not the
   persist(stored);
   assert.equal((await readTask()).body.landed_ci?.attempt_id,attempt);
   assert.equal((await readProject(project)).body.landed_ci_receipts[0]?.attempt_id,attempt);
+  const intermediate='8'.repeat(40);
+  const multi={...stored,reviewed_source:{...repaired,parent_sha:intermediate},
+    same_pull_advance:{...stored.same_pull_advance,chain:[intermediate,candidate]}};
+  persist(multi);
+  assert.equal((await readTask()).body.landed_ci?.attempt_id,attempt);
+  assert.equal((await readProject(project)).body.landed_ci_receipts[0]?.attempt_id,attempt);
+  for(const chain of [[prior,candidate],[intermediate,prior],[intermediate,intermediate,candidate]]) {
+    persist({...multi,same_pull_advance:{...multi.same_pull_advance,chain}});
+    assert.equal((await readTask()).body.landed_ci,null);
+  }
   for (const corrupt of [
     {same_pull_advance:{...stored.same_pull_advance,status:'reserved'}},
     {same_pull_advance:{...stored.same_pull_advance,tree:'f'.repeat(40)}},

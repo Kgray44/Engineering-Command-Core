@@ -1,5 +1,6 @@
 import { repositoryName } from './application-config.mjs';
 import { isRevision } from './github.mjs';
+import { observedAdvanceParent } from './landed-check-lineage.mjs';
 
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const states = new Set(['passed','failed','pending','blocked']);
@@ -62,7 +63,7 @@ export async function readLandedCIReceipts({ db, owner, namespace, repository, t
           advance.task_id !== row.task_id || advance.attempt_id !== source.attempt_id ||
           !source.review_id || advance.review_id !== source.review_id ||
           !source.repair_id || advance.repair_id !== source.repair_id ||
-          !isRevision(advance.prior) || advance.prior !== run.task.head_sha || advance.prior !== source.parent_sha ||
+          advance.prior !== run.task.head_sha || observedAdvanceParent(advance) !== source.parent_sha ||
           !isRevision(advance.base) || advance.base !== run.merge_attempt?.base_sha ||
           advance.candidate !== source.head_sha || advance.tree !== source.tree_sha ||
           source.head_sha !== row.head_sha || source.attempt_id === row.task_attempt_id) continue;

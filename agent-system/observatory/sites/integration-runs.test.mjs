@@ -1,3 +1,4 @@
+import {collectLandedObservation} from './landed-observation.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
@@ -1132,7 +1133,7 @@ for(const cause of ['native CI','Verifier','two Verifier continuations','mixed n
     evidence:{base_sha:base,reason:byVerifier?'ci_pending':'ci_failure',observed_head:head},...(byVerifier?{publication:{tree_sha:sha('9')}}:{})};
   db.prepare('UPDATE integration_runs SET record=?,head_sha=?,pr_number=?,state=?,version=?,updated_at=?,event=? WHERE id=?')
     .run(JSON.stringify(delivered),head,5,'blocked',2,finished_at,JSON.stringify({operation_id:uuid()}),original.id);
-  const access={automatic_delivery_enabled:true,automatic_delivery_tasks:[id],publish_enabled:true,merge_enabled:true,transfer_enabled:true,
+  const access={automatic_delivery_enabled:true,automatic_delivery_tasks:[id],publish_enabled:true,merge_enabled:true,transfer_enabled:true,landed_collection_enabled:true,
     automatic_delivery_since:new Date(now-300_000).toISOString(),
     automatic_delivery_verifier_grant:{task_id:id,repository:repo.full_name,spec_version:1,lane_ruleset_id:77,expires_at:now+600_000,
       ...(byVerifier?{verifier_continuation_paths:['src/fixture.mjs']}:{})}};
@@ -1248,6 +1249,8 @@ for(const cause of ['native CI','Verifier','two Verifier continuations','mixed n
   const mergeResult=(await tick(305_000)).body;
   assert.equal(mergeResult.step,'merge');
   assert.equal(mergeResult.run.state,'merged');
+  assert.equal(mergeResult.run.landed_observation?.integration_id,original.id);
+  assert.equal(mergeResult.run.landed_observation.task_version,candidateVersion);
   const snapshotRun=(value)=>db.prepare('UPDATE integration_runs SET record=?,version=version+1,event=? WHERE id=?')
     .run(JSON.stringify({...value,version:db.prepare('SELECT version FROM integration_runs WHERE id=?').get(original.id).version+1}),
       JSON.stringify({operation_id:uuid(),kind:'fixture'}),original.id);
@@ -1270,6 +1273,23 @@ for(const cause of ['native CI','Verifier','two Verifier continuations','mixed n
   assert.equal(result.run.pr_number,5);
   assert.equal(result.run.landed_ci.state,'passed');
   assert.equal(landedReads,1);
+  snapshotRun(mergeResult.run);
+  let providerReads=0;
+  const dbAdapter={prepare(sql){
+    const statement=db.prepare(sql);
+    return {bind:(...args)=>({first:async()=>statement.get(...args)??null})};
+  }};
+  const collect=()=>collectLandedObservation({db:dbAdapter,owner,namespace:'live',repository:repo.full_name,
+    enabled:true,body:{integration_id:original.id,operation_id:uuid()},clock:()=>now+700_000,read:async()=>({
+      inspect:async()=>{providerReads++;return mergeResult.run.evidence;},
+      inspectLanded:async(...args)=>{
+        assert.deepEqual(args,[landed,tree,[{context:'native-required',app:8}]]);
+        return {state:'passed',head:landed,tree,runs:[88]};
+      },
+    })});
+  assert.deepEqual((await collect()).body,{state:'passed'});
+  assert.deepEqual((await collect()).body,{state:'passed',replayed:true});
+  assert.equal(providerReads,1);
   assert.equal(submissions,1);
   assert.equal(db.prepare('SELECT count(*) AS count FROM integration_runs WHERE task_id=?').get(id).count,1);
 });
