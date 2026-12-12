@@ -235,6 +235,7 @@ test('browser shows saved native receipts in the real Task and Project, not as h
   const notePanel = page.locator('#task-development-notes');
   await page.getByRole('button',{name:'Development notes',exact:true}).click();
   await notePanel.getByText('Protected merge recorded',{exact:true}).waitFor();
+  await notePanel.getByRole('status').getByText('Landed CI is pending.',{exact:true}).waitFor();
   assert.equal(await notePanel.getByText('Landed CI passed',{exact:true}).count(),0);
   const capture=process.env.ECC_LANDED_NOTES_CAPTURE;
   if (capture) {
@@ -255,6 +256,9 @@ test('browser shows saved native receipts in the real Task and Project, not as h
   await page.reload();
   await page.getByRole('button',{name:'Development notes',exact:true}).click();
   await notePanel.getByText('Landed CI passed',{exact:true}).click();
+  assert.equal(await notePanel.getByText('Landed CI is pending.',{exact:true}).count(),0);
+  const passedNote=notePanel.locator('details').filter({has:page.getByText('Landed CI passed',{exact:true})});
+  await passedNote.getByText('Candidate revision',{exact:false}).waitFor();
   await notePanel.getByText('Protected merge recorded',{exact:true}).click();
   assert.equal(await notePanel.getByRole('link',{name:'Open original pull request'}).getAttribute('href'),
     'https://github.com/'+repository+'/pull/13');

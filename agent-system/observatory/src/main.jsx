@@ -541,7 +541,7 @@ return <div className="app-shell"><Ambient/><aside className="sidebar"><div clas
   evidence={related(current.id,'evidence')} records={records} requestedEvent={taskRoute?.eventId} onOpenAttempt={id=>jumpToSection('task-attempt-'+id)}/></Panel></Rise>
 <Rise><Panel id="task-development-notes" title="Development Notes">
   <DevelopmentNotes key={current.id} taskId={current.id} headers={verificationHeaders}
-    events={developmentNotes} hosted={!demo&&(Boolean(proposals)||engine.status==='available')}/>
+    events={developmentNotes} landedCI={canonical?.landed_ci} hosted={!demo&&(Boolean(proposals)||engine.status==='available')}/>
 </Panel></Rise>
 {canonical&&hasLiveFeed&&!publishedIntake&&<Rise><Panel id="task-editor" title="Task editor">
   <ProposalControls key={current.id} task={canonical.task} control={canonical} tasks={canonicalTasks} summaries={summaries} Status={Status} classes={types}
