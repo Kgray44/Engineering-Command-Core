@@ -225,6 +225,13 @@
       "when": 1797034600000,
       "tag": "0033_delivery_generations",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "6",
+      "when": 1797077500000,
+      "tag": "0034_verifier_storage_wait",
+      "breakpoints": true
     }
   ]
 }

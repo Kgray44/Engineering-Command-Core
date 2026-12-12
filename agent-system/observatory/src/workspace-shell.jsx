@@ -28,22 +28,24 @@ export const workspaceDestination = Object.fromEntries([
   ['create', '#create'],
 ]);
 
-function savedRail() {
-  try { return localStorage.getItem('ecc.sidebar') === 'compact'; }
-  catch { return false; }
+export function readSidebarOverride() {
+  try {
+    const value = localStorage.getItem('ecc.sidebar');
+    return value === 'compact' || value === 'expanded' ? value : null;
+  } catch { return null; }
 }
 
-export function WorkspaceSidebar({ active, navigate, attention, preference }) {
-  const [compact, setCompact] = useState(savedRail);
-  useEffect(() => {
-    if (preference) setCompact(preference === 'compact');
-  }, [preference]);
+export function persistSidebarOverride(value) {
+  try {
+    if (value === null) localStorage.removeItem('ecc.sidebar');
+    else localStorage.setItem('ecc.sidebar', value);
+  } catch {}
+}
+
+export function WorkspaceSidebar({ active, navigate, attention, preference, onToggle }) {
+  const compact = preference === 'compact';
   const [mobile, setMobile] = useState(false);
-  const toggle = () => {
-    const next = !compact;
-    setCompact(next);
-    try { localStorage.setItem('ecc.sidebar', next ? 'compact' : 'expanded'); } catch {}
-  };
+  const toggle = () => onToggle(compact ? 'expanded' : 'compact');
   const mobileToggle = useRef(null);
   return <aside className="sidebar ecc-sidebar" data-compact={compact} data-mobile={mobile}
     onKeyDown={event => {

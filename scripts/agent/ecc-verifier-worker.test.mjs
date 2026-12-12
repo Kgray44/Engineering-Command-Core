@@ -392,3 +392,65 @@ test('same admitted lease uses a local storage deferral hint and still heartbeat
   assert.equal(modelStarts,1);
   assert.equal(requests.filter(r=>r.op==='report'&&r.receipt===receipt&&r.id===claim.id).length,1);
 });
+
+test('capacity wait survives restart past old lease and resumes one assessment only when storage is ready',async()=>{
+  const workerId='worker',storageScope='c'.repeat(64),required=28361383536,receipt=crypto.randomUUID();
+  const claim={id:crypto.randomUUID(),task_id:'task_'+crypto.randomUUID(),attempt_id:'attempt_'+crypto.randomUUID(),
+    repository:'Kgray44/treasurehuntSoT',revision:'a'.repeat(40),base_revision:'b'.repeat(40),
+    policy:{expires_at:Date.now()+5*60_000},storage_wait_supported:true,lease_until:new Date(Date.now()+2000).toISOString()};
+  let record={phase:'admitted',receipt,claim}, ready=false, starts=0, prepared=0, waitOp, resumes=0, reports=0;
+  const cycle={workerId,storageScope,checkStorage:async bytes=>{assert.equal(bytes,required);return ready;},
+    store:{load:async()=>structuredClone(record),save:async v=>{record=structuredClone(v);}},
+    resolveWorkspace:async(_claim,observe)=>{prepared++;if(ready)return {cwd:'D:/sealed'};
+      await observe({kind:'workspace_storage_denied',required_bytes:required});return null;},
+    execute:async()=>{starts++;return {outcome:'passed'};},
+    transport:async r=>{
+      if(r.op==='storage_wait') {
+        assert.equal(r.receipt,receipt);assert.equal(r.storage_profile,storageScope);assert.equal(r.required_bytes,required);
+        if(!waitOp){waitOp=r.operation_id;throw Object.assign(new Error('lost ack'),{status:503});}
+        assert.equal(r.operation_id,waitOp);return {waiting:true};
+      }
+      if(r.op==='storage_resume') {resumes++;assert.equal(r.operation_id,waitOp);
+        if(resumes===1)throw Object.assign(new Error('lost resume acknowledgment'),{status:503});
+        return {claim:{...claim,lease_until:new Date(Date.now()+60_000).toISOString()}};}
+      if(r.op==='report'){reports++;assert.equal(r.id,claim.id);assert.equal(r.receipt,receipt);
+        if(reports===1)throw Object.assign(new Error('lost report acknowledgment'),{status:503});
+        return {review:{id:claim.id}};}
+      assert.ok(['heartbeat','events'].includes(r.op));return {accepted:true};
+    }};
+  const {runVerifierCycle}=await import('./ecc-verifier-worker.mjs');
+  assert.equal((await runVerifierCycle(cycle)).status,'receipt_deferred');
+  assert.equal(record.phase,'storage_wait_pending');
+  assert.equal((await runVerifierCycle(cycle)).status,'workspace_storage_wait');
+  assert.equal(record.phase,'storage_wait');
+  record.claim.lease_until=new Date(Date.now()-1000).toISOString();
+  assert.equal((await runVerifierCycle(cycle)).status,'workspace_storage_wait');
+  assert.equal(prepared,1);assert.equal(starts,0);assert.equal(resumes,0);
+  ready=true;
+  assert.equal((await runVerifierCycle({...cycle,storageScope:'d'.repeat(64)})).status,'reconciliation_required');
+  await assert.rejects(runVerifierCycle({...cycle,checkStorage:async()=>{throw new Error('disk probe failed');}}),/disk probe failed/);
+  assert.equal(resumes,0);assert.equal(starts,0);
+  assert.equal((await runVerifierCycle(cycle)).status,'workspace_storage_wait');
+  assert.equal((await runVerifierCycle(cycle)).status,'receipt_deferred');
+  assert.equal((await runVerifierCycle(cycle)).status,'reported');
+  assert.equal(reports,2);assert.equal(resumes,2);assert.equal(starts,1);assert.equal(prepared,2);
+  assert.equal(record.phase,'complete');
+});
+
+test('legacy worker behavior remains compatible with a server advertising storage wait',async()=>{
+  const {runVerifierCycle}=await import('./ecc-verifier-worker.mjs');
+  const workerId='legacy-worker',receipt=crypto.randomUUID(),required_bytes=456789;
+  const claim={id:crypto.randomUUID(),task_id:'task_'+crypto.randomUUID(),attempt_id:'attempt_'+crypto.randomUUID(),
+    repository:'Kgray44/treasurehuntSoT',revision:'a'.repeat(40),base_revision:'b'.repeat(40),
+    policy:{expires_at:Date.now()+60000},storage_wait_supported:true,lease_until:new Date(Date.now()+60000).toISOString()};
+  const requests=[];
+  let state={phase:'admitted',receipt,claim};
+  const worker={workerId,storageScope:'c'.repeat(64),
+    store:{load:async()=>state,save:async v=>{state=structuredClone(v);}},
+    resolveWorkspace:async(_claim,observe)=>{await observe({kind:'workspace_storage_denied',required_bytes});return null;},
+    transport:async request=>{requests.push(request.op);return {accepted:true};}};
+  assert.equal((await runVerifierCycle(worker)).status,'workspace_storage_denied');
+  assert.equal(state.phase,'admitted');
+  assert.equal(requests.some(op=>op==='storage_wait'),false);
+  assert.equal(requests.includes('heartbeat'),true);
+});

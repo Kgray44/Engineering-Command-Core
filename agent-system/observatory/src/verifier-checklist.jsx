@@ -26,6 +26,7 @@ export function VerifierChecklist({checklist, fallbackCriteria=[], stale=false, 
   const progress=loading ? 'Loading the independent Verifier status.' :
     stale ? 'Last recorded status. Refresh is unavailable.' :
     unavailable ? 'The current Verifier status could not be loaded.' :
+    checklist?.operational_status==='waiting-for-storage' ? 'Waiting for checkout space. No checks have started and no verdict is recorded.' :
     checklist?.worker_stale&&!recorded ? 'The Verifier stopped reporting progress. No verdict is recorded.' :
     checklist ? (checking ? 'Checking now: '+checking.description :
       checklist.report_state==='prepared' ? 'Report prepared; ECC has not recorded its verdict yet.' :

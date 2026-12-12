@@ -65,11 +65,12 @@ export function projectVerifierReview(row, events = [], detail = false) {
   const currentObjective=latest?.payload?.criterion_id;
   const completed = row.completed_at ?? row.cancelled_at ?? row.interrupted_at ?? null;
   const prepared = events.some(item=>item.kind==='report_prepared') || event?.kind==='report_prepared';
-  const stale = Boolean(row.worker_stale);
-  const operationalStatus = !report && row.display_state==='interrupted' && stale ? 'worker-stopped-reporting' :
+  const storageWait = row.display_state==='externally-blocked'&&row.queue_eligible&&Number.isSafeInteger(row.storage_wait_bytes);
+  const stale = !storageWait&&Boolean(row.worker_stale);
+  const operationalStatus = storageWait ? 'waiting-for-storage' : !report && row.display_state==='interrupted' && stale ? 'worker-stopped-reporting' :
     !report && row.display_state==='active' && prepared ? 'report-pending' : null;
   const active = row.display_state==='active' && !stale && !prepared && !report;
-  const waiting = row.display_state==='queued' || (row.display_state==='active' && !stale && !prepared);
+  const waiting = storageWait || row.display_state==='queued' || (row.display_state==='active' && !stale && !prepared);
   // Only the latest declared check with an observed start and no disposition
   // is in progress. Starting a check is not itself verification evidence.
   const focused = active ? events.findLast(item=>item.kind==='objective_started' &&
@@ -102,8 +103,9 @@ export function projectVerifierReview(row, events = [], detail = false) {
     tree:report?.tree ?? events.findLast(item=>item.kind==='candidate_validated')?.payload?.tree ?? null,authority:'independent_assessment_only',report_digest:detail ? row.report_digest : undefined,
     state:row.display_state,current:Boolean(row.current),outcome:report?.outcome ?? null,trigger:row.trigger,
     purpose:snapshot.purpose??'full',
-    diagnostic:Boolean(row.diagnostic_request_id),can_cancel:row.display_state==='queued'&&Boolean(row.current),
-    can_reverify:Boolean(row.can_reverify) && operationalStatus!=='worker-stopped-reporting',
+    diagnostic:Boolean(row.diagnostic_request_id),can_cancel:(row.display_state==='queued'||storageWait)&&Boolean(row.current),
+    ...(storageWait?{storage_wait:{required_bytes:row.storage_wait_bytes}}:{}),
+    can_reverify:!storageWait&&Boolean(row.can_reverify) && operationalStatus!=='worker-stopped-reporting',
     policy_mode:row.policy_id ? 'independent' : 'manual',
     repair_count:snapshot.repair_count??null,
     repair_limit:snapshot.policy?.max_repairs ?? null,
