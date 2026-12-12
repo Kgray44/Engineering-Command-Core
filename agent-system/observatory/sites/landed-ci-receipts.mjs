@@ -30,7 +30,9 @@ export async function readLandedCIReceipts({ db, owner, namespace, repository, t
       AND EXISTS (SELECT 1 FROM json_each(?) c WHERE c.key = r.task_id AND
         (c.value = r.task_attempt_id OR
           (json_extract(r.record, '$.same_pull_advance.status') = 'observed'
-           AND c.value = json_extract(r.record, '$.reviewed_source.attempt_id'))))
+           AND c.value = json_extract(r.record, '$.reviewed_source.attempt_id')) OR
+          (json_type(r.record,'$.delivery_generation_landed')='object'
+           AND c.value=json_extract(r.record,'$.delivery_generation_advance.attempt_id'))))
       AND json_type(r.record, '$.landed_ci') = 'object'`)
     .bind(owner, namespace, repository, currentAttempts).all();
   for (const row of results) {
@@ -39,8 +41,20 @@ export async function readLandedCIReceipts({ db, owner, namespace, repository, t
     // The original integration row keeps its original attempt for history.
     // Only an observed same-PR advance may attribute native CI to a repair.
     if (run.task?.id !== row.task_id || run.task.attempt_id !== row.task_attempt_id) continue;
-    const source = run.reviewed_source ?? run.task;
-    if (run.reviewed_source || run.same_pull_advance) {
+    const generation=run.delivery_generation_landed&&run.delivery_generation_advance;
+    const source=generation?{id:generation.task_id,attempt_id:generation.attempt_id,head_sha:generation.head,
+      parent_sha:generation.previous_head,tree_sha:generation.tree,review_id:generation.review_id}:run.reviewed_source??run.task;
+    if(generation) {
+      const landed=run.delivery_generation_landed;
+      if(generation.kind!=='advance_observed'||generation.generation_id!==landed.generation_id||
+        generation.repository!==repository||generation.integration_id!==row.id||generation.pr_number!==row.pr_number||
+        generation.branch!==run.published_branch||generation.branch!=='aads/repair-pr/'+row.id||
+        !positive(generation.lane_ruleset_id)||generation.lane_ruleset_id!==run.same_pull_lane?.ruleset_id||
+        generation.policy_id!==run.policy?.verifier_policy_id||generation.task_id!==row.task_id||
+        !source.review_id||!/^[a-f0-9]{64}$/u.test(generation.report_digest??'')||!isRevision(generation.base_stop)||
+        generation.base_stop!==run.merge_attempt?.base_sha||landed.reservation_id!==run.merge_attempt?.id||
+        !isRevision(source.parent_sha)||source.head_sha!==row.head_sha||source.attempt_id===row.task_attempt_id) continue;
+    } else if (run.reviewed_source || run.same_pull_advance) {
       const advance = run.same_pull_advance;
       if (advance?.status !== 'observed' || advance.pr_number !== row.pr_number ||
           run.published_branch !== 'aads/repair-pr/'+row.id || advance.branch !== run.published_branch ||

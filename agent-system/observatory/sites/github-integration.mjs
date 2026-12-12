@@ -280,14 +280,15 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
         },
         body: JSON.stringify({ sha: head, merge_method: method, merge_action: queue ? 'merge_queue' : 'direct_merge', bypass_rules: false }),
       });
+      if ([400, 401, 403, 404, 405, 422].includes(response.status)) {
+        await response.body?.cancel().catch(()=>{});
+        return { status: 'rejected', http_status: response.status };
+      }
       const result = JSON.parse(await readBounded(response.body, 8192));
       if ([200, 202].includes(response.status) && ['merged', 'enqueued', 'pending'].includes(result?.status)) {
         const requestId = result.details?.uuid;
         return { status: result.status, ...(typeof requestId === 'string' && /^[a-f0-9-]{36}$/.test(requestId)
           ? { github_request_id: requestId } : {}) };
-      }
-      if ([400, 401, 403, 404, 405, 422].includes(response.status)) {
-        return { status: 'rejected', http_status: response.status };
       }
     } catch { /* A connection loss is ambiguous. Reconcile from GitHub before any further action. */ }
     return { status: 'unknown' };

@@ -190,6 +190,13 @@
       "when": 1797034500000,
       "tag": "0032_verifier_completion_purpose",
       "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "6",
+      "when": 1797034600000,
+      "tag": "0033_delivery_generations",
+      "breakpoints": true
     }
   ]
 }

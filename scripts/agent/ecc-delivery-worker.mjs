@@ -1,3 +1,4 @@
+import {freezeGenerationProof,transferGenerationAdvance} from './ecc-generation-delivery.mjs';
 import { randomUUID } from 'node:crypto';
 import { realpath, stat, statfs } from 'node:fs/promises';
 import { isAbsolute, join, parse, relative, sep } from 'node:path';
@@ -43,6 +44,10 @@ if(verifierCustodyRoot) {
       overlaps(verifierCustodyRoot,gitBin))
     throw Error('Verifier custody must use a separate trusted VoyageWright root');
 }
+const generationTask=process.env.ECC_DELIVERY_GENERATION_TASK;
+if(generationTask&&(!root||!/^task_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(generationTask)))
+  throw Error('Generation delivery needs a configured transfer host and exact Task');
+const generationScope=generationTask?{task_ids:[generationTask],supports_delivery_generations:true}:{};
 const worker_id=randomUUID();
 const controller=new AbortController();
 for (const signal of ['SIGINT','SIGTERM']) process.once(signal,()=>controller.abort());
@@ -53,7 +58,7 @@ async function rpc(op,values={}) {
     method:'POST',redirect:'error',signal:AbortSignal.any([signal,AbortSignal.timeout(25_000)]),
     headers:{'Content-Type':'application/json','OAI-Sites-Authorization':'Bearer '+token,Authorization:'Bearer '+credential},
     body:JSON.stringify({jsonrpc:'2.0',id,method:'tools/call',params:{name:'delivery_v1',arguments:{
-      application_id:application,request:{op,operation_id:id,...values},
+      application_id:application,request:{op,operation_id:id,...generationScope,...values},
     }}}),
   });
   if (!response.ok) await response.body?.cancel();
@@ -94,7 +99,16 @@ while (!signal.aborted) {
   try {
     const data=await rpc('delivery_tick');
     if (data.step) console.log(JSON.stringify({application,step:data.step,run:data.run?.id,state:data.run?.state}));
-    await transferOne().catch(error=>{if (![403,409].includes(error.status)) throw error;});
+    if(root) {
+      const generation=data.generation_transfer;
+      const context={rpc,reference:generation,worker_id,repository,token:transferToken,signal,storageReady,
+        root,gitBin,application,verifierCustodyRoot:verifierCustodyRoot||undefined};
+      if(generation?.phase==='proof')await freezeGenerationProof(context);
+      if(generation?.phase==='advance')await transferGenerationAdvance(context);
+      if(generationTask)await rpc('generation_pending_readback',{worker_id,supports_delivery_generations:true})
+        .catch(error=>{if(![400,403,404,409].includes(error.status))throw error;});
+    }
+    if(!generationTask)await transferOne().catch(error=>{if (![403,409].includes(error.status)) throw error;});
     pause=30_000;
   } catch(error) {
     if (signal.aborted) break;

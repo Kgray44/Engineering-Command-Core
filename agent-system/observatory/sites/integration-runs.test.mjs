@@ -37,6 +37,20 @@ test('the final GitHub merge write rechecks scoped authorization after provider 
   assert.equal(writes,0);
 });
 
+test('malformed GitHub merge bodies preserve the distinction between rejection and uncertainty',async()=>{
+  for(const [status,expected] of [[403,{status:'rejected',http_status:403}],[202,{status:'unknown'}],[503,{status:'unknown'}]]) {
+    let writes=0;
+    const github=githubIntegration(async (url,init)=>{
+      if(init?.method==='PUT'){writes++;return new Response('<not-json>',{status});}
+      return Response.json(String(url).endsWith('/pulls/5') ?
+        {number:5,state:'open',draft:false,head:{sha:head},base:{ref:'main',sha:base,repo}} :
+        {ref:'refs/heads/main',object:{type:'commit',sha:base}});
+    },'fixture-read','fixture-write',null,repo.full_name);
+    assert.deepEqual(await github.requestMerge(5,head,'squash',false,base,async()=>true),expected);
+    assert.equal(writes,1);
+  }
+});
+
 function policyPreviewFixture(overrides = {}) {
   const repository = overrides.repository ?? repo.full_name;
   const repoData = { ...repo, full_name: repository, private: overrides.private ?? false };
@@ -1516,4 +1530,25 @@ test('PR-first never transfers or creates a protected candidate branch without t
   assert.equal(published.transfer.status,'verified');
   assert.deepEqual(published.initial_scope_receipt,begun.transfer.initial_receipt);
   assert.equal(writes,1);
+});
+
+test('generation advance MCP requires dedicated delivery credentials before GitHub or checkout',async t=>{
+  const {store}=setup(t,{});
+  const deliveryKey='delivery-fixture-'+'x'.repeat(30);
+  const executorKey='executor-fixture-'+'y'.repeat(30);
+  const verifierKey='verifier-fixture-'+'z'.repeat(30);
+  const env={DB:store,OBSERVATORY_TASK_ENGINE_OWNER_ID:owner,OBSERVATORY_DELIVERY_WORKER_KEY:deliveryKey,
+    OBSERVATORY_TASK_WORKER_KEY:executorKey,OBSERVATORY_VERIFIER_WORKER_KEY:verifierKey};
+  const body={op:'generation_advance_claim',id:uuid(),generation_id:uuid(),worker_id:uuid(),operation_id:uuid(),supports_delivery_generations:true};
+  const call=async (user,key,args={})=>{
+    const response=await mcp(new Request('https://observatory.example/mcp',{method:'POST',
+      headers:{'content-type':'application/json','oai-authenticated-user-id':user},body:JSON.stringify({
+        jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'delivery_v1',arguments:{request:body,delivery_key:key,...args}},
+      })}),env,{application:'aetherwake',fetcher:async()=>assert.fail('no unauthenticated provider access')});
+    return (await response.json()).result.structuredContent;
+  };
+  for(const key of [undefined,'wrong',executorKey,verifierKey])assert.equal((await call(owner,key)).status,403);
+  assert.equal((await call('other-owner',deliveryKey)).status,403);
+  assert.equal((await call(owner,deliveryKey,{verification:uuid()})).status,403);
+  assert.equal((await call(owner,deliveryKey)).status,503,'dedicated role passes the gate but still needs authenticated Checks access');
 });

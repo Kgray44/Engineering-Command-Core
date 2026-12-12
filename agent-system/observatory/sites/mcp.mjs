@@ -1,3 +1,4 @@
+import {generationTransferOperations} from './delivery-generation-worker.mjs';
 import { githubAppRepositoryReader } from './github-app-reader.mjs';
 import { readBounded } from './github.mjs';
 import { MAX_SYNC_BYTES, validateProjection, storeProjection } from './sync.mjs';
@@ -94,7 +95,8 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
    if (!application||args.verification!==undefined||owner!==env.OBSERVATORY_TASK_ENGINE_OWNER_ID ||
        !isTaskWorkerKey(key)||[env.OBSERVATORY_TASK_WORKER_KEY,env.OBSERVATORY_VERIFIER_WORKER_KEY].includes(key)||
        !isTaskWorkerKey(args.delivery_key)||await sha256(args.delivery_key)!==await sha256(key) ||
-       !['delivery_tick','integration_claim','integration_begin','integration_report'].includes(args.request?.op)) return result({status:403,error:'Separate live delivery authorization required'},true);
+       !(['delivery_tick','integration_claim','integration_begin','integration_report'].includes(args.request?.op)||
+         generationTransferOperations.has(args.request?.op))) return result({status:403,error:'Separate live delivery authorization required'},true);
    const rerunJob=integrationCIRerunner({env,owner,verification:null,fetcher,repository});
    const access={...integrationAccess(env,owner,'live'),ci_enabled:Boolean(rerunJob)};
    let readerStatus=null;
