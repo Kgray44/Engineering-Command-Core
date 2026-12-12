@@ -1,18 +1,18 @@
 import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {test} from 'node:test';
-import {appendGenerationEvent, generationEventSchema} from './delivery-generation-store.mjs';
-import {sqliteBinding} from './sqlite-runtime.mjs';
+import {appendGenerationEvent} from './delivery-generation-store.mjs';
+import {applyMigrations,sqliteBinding} from './sqlite-runtime.mjs';
 
 test('compare-and-set append is durable; concurrent and stale appenders cannot both win',async t=>{
   const sqlite=new DatabaseSync(':memory:');
   t.after(()=>sqlite.close());
-  sqlite.exec(`CREATE TABLE integration_runs(owner_id TEXT,namespace TEXT,id TEXT,task_id TEXT,head_sha TEXT,version INTEGER,record TEXT)`);
-  sqlite.exec(generationEventSchema);
+  applyMigrations(sqlite);
   const owner='owner',namespace='live',repository='Owner/Project',integration_id=crypto.randomUUID(),task_id='task_'+crypto.randomUUID();
   const old='a'.repeat(40), candidate='b'.repeat(40), base='c'.repeat(40), tree='d'.repeat(40);
-  sqlite.prepare('INSERT INTO integration_runs VALUES (?,?,?,?,?,?,?)').run(owner,namespace,integration_id,task_id,old,11,
-    JSON.stringify({repository,head_sha:old}));
+  sqlite.prepare('INSERT INTO integration_runs(owner_id,namespace,id,task_id,head_sha,state,version,updated_at,record,event) VALUES (?,?,?,?,?,?,?,?,?,?)')
+    .run(owner,namespace,integration_id,task_id,old,'blocked',11,'2026-12-11T00:00:00Z',
+      JSON.stringify({repository,head_sha:old}),JSON.stringify({operation_id:crypto.randomUUID()}));
   const db=sqliteBinding(sqlite);
   const event={event_id:crypto.randomUUID(),generation_id:crypto.randomUUID(),kind:'advance_observed',number:1,
     integration_id,repository,task_id,head:old,base_stop:base,tree,spent:1};

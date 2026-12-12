@@ -1,30 +1,7 @@
-// Experimental reference schema. Not in the deployed SQLite migration journal.
-// The production next slice must atomically append and queue the Task within
-// one store transaction; this reference only fences integration/event writes.
-export const generationEventSchema=`
-CREATE TABLE delivery_generation_events(
-  owner_id TEXT NOT NULL,
-  namespace TEXT NOT NULL,
-  repository TEXT NOT NULL,
-  integration_id TEXT NOT NULL,
-  task_id TEXT NOT NULL,
-  ordinal INTEGER NOT NULL,
-  generation_id TEXT NOT NULL,
-  generation_number INTEGER NOT NULL,
-  event_id TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK(kind IN ('generation_opened','advance_reserved','advance_observed')),
-  record TEXT NOT NULL CHECK(json_valid(record)),
-  PRIMARY KEY(owner_id,namespace,repository,integration_id,ordinal),
-  UNIQUE(owner_id,namespace,repository,event_id)
-);
-CREATE TRIGGER no_generation_update BEFORE UPDATE ON delivery_generation_events
-  BEGIN SELECT RAISE(ABORT,'Generation evidence is immutable'); END;
-CREATE TRIGGER no_generation_delete BEFORE DELETE ON delivery_generation_events
-  BEGIN SELECT RAISE(ABORT,'Generation evidence is immutable'); END;
-`;
+import {reserveGenerationAdvance} from './delivery-generations.mjs';
 
 export async function appendGenerationEvent({db,owner,namespace,repository,integration_id,expected_version,
-  expected_head,event,previous_event_id}) {
+  expected_head,event,previous_event_id,strict_reservation=false}) {
   if(!event||event.integration_id!==integration_id||event.repository!==repository||!Number.isSafeInteger(expected_version)||
     expected_version<1||typeof expected_head!=='string'||!/^[a-f0-9]{40}$/u.test(expected_head)||
     !['generation_opened','advance_reserved','advance_observed'].includes(event.kind)||
@@ -43,6 +20,23 @@ export async function appendGenerationEvent({db,owner,namespace,repository,integ
   FROM integration_runs i LEFT JOIN prior p ON 1=1
   WHERE i.owner_id=? AND i.namespace=? AND i.id=? AND i.task_id=? AND i.version=? AND i.head_sha=?
     AND json_extract(i.record,'$.repository')=?
+    AND (?=0 OR EXISTS (
+      SELECT 1 FROM proposals p JOIN verifier_reviews v ON v.owner_id=p.owner_id AND v.namespace=p.namespace AND v.task_id=p.task_id
+      JOIN verifier_policies k ON k.owner_id=v.owner_id AND k.namespace=v.namespace AND k.repository=v.repository AND k.task_id=v.task_id AND k.id=v.policy_id
+      WHERE p.owner_id=i.owner_id AND p.namespace=i.namespace AND p.task_id=i.task_id AND p.version=?
+        AND json_extract(p.record,'$.owner_acceptance')='not_reviewed' AND json_extract(p.record,'$.repository')=?
+        AND json_extract(p.engine,'$.state')='verifying' AND json_extract(p.engine,'$.delivery_generation_id')=?
+        AND json_extract(p.engine,'$.attempts[#-1].id')=? AND json_extract(p.engine,'$.attempts[#-1].candidate_revision')=?
+        AND v.repository=? AND v.id=? AND v.task_version=p.version AND v.attempt_id=? AND v.revision=?
+        AND v.state='passed' AND v.cancelled_at IS NULL AND v.diagnostic_request_id IS NULL AND v.report_digest=?
+        AND json_extract(v.report,'$.outcome')='passed' AND json_extract(v.report,'$.tree')=?
+        AND json_extract(v.snapshot,'$.purpose')='full' AND json_extract(v.snapshot,'$.delivery_generation_id')=?
+        AND json_extract(v.snapshot,'$.published_binding.integration_id')=i.id
+        AND json_extract(v.snapshot,'$.published_binding.pr_number')=i.pr_number
+        AND json_extract(v.snapshot,'$.published_binding.head_sha')=i.head_sha
+        AND json_extract(v.snapshot,'$.published_binding.base_sha')=?
+        AND json_extract(v.snapshot,'$.published_binding.lane_ruleset_id')=json_extract(i.record,'$.same_pull_lane.ruleset_id')
+        AND k.id=json_extract(i.record,'$.policy.verifier_policy_id') AND k.expires_at>?))
     AND ((p.ordinal IS NULL AND ? IS NULL AND ?='advance_observed' AND ?=1)
       OR (p.event_id=? AND (
         (?='generation_opened' AND p.kind='advance_observed' AND ?=p.generation_number+1 AND ?<>p.generation_id)
@@ -52,6 +46,20 @@ export async function appendGenerationEvent({db,owner,namespace,repository,integ
   ON CONFLICT DO NOTHING RETURNING ordinal,event_id`;
   return await db.prepare(sql).bind(owner,namespace,repository,integration_id,repository,event.generation_id,event.number,event.event_id,
     event.kind,JSON.stringify(event),owner,namespace,integration_id,event.task_id,expected_version,expected_head,repository,
+    Number(strict_reservation),event.task_version??null,repository,event.generation_id,event.attempt_id??null,event.head??null,
+    repository,event.review_id??null,event.attempt_id??null,event.head??null,event.report_digest??null,event.tree??null,
+    event.generation_id,event.base_stop??null,event.reserved_at??null,
     previous_event_id,event.kind,event.number,previous_event_id,event.kind,event.number,event.generation_id,
     event.number,event.generation_id,event.kind,event.kind).first();
+}
+
+// Reserves state only: no network effect is permitted until this exact CAS
+// returned a new receipt. A late result uses the existing readback path, not
+// an unrelated replacement reservation. No production worker consumes this
+// until it can create and install the generation-scoped review snapshot.
+export async function reserveCurrentGeneration({db,owner,namespace,run,history,policy,grant,now,review,expected_generation,event_id}) {
+  const event=reserveGenerationAdvance({run,history,policy,grant,now,review,expected_generation,event_id});
+  return event&&await appendGenerationEvent({db,owner,namespace,repository:run.repository,integration_id:run.id,
+    expected_version:run.version,expected_head:run.head_sha,previous_event_id:event.opening_event_id,
+    strict_reservation:true,event:{...event,reserved_at:now}});
 }
