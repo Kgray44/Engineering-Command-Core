@@ -320,7 +320,7 @@ export async function executeVerifier({claim,cwd,schema,codex='codex',git='git',
 // The supervisor must serialize calls per durable store and bind resolveWorkspace to
 // its authorized repository and checkout registry. It must not use model-supplied paths.
 export async function runVerifierCycle({store,transport,resolveWorkspace,execute=executeVerifier,
-  confirmCustody=confirmVerifierCustody,supportsCustody=false,workerId,workerVersion}) {
+  confirmCustody=confirmVerifierCustody,supportsCustody=false,workerId,workerVersion,heartbeatIntervalMs=30_000}) {
   let record=await store.load();
   const save=async value=>{await store.save(value);record=value;};
   let delivered=0, delivery, heartbeat;
@@ -383,11 +383,26 @@ export async function runVerifierCycle({store,transport,resolveWorkspace,execute
       }
     }
     await ping(true);
-    const options=await resolveWorkspace(record.claim);
-    if(!options) {
-      if (!record.observations?.some(event=>event.kind==='workspace_unavailable')) await onEvent({kind:'workspace_unavailable'});
-      await flush();
-      return {status:'workspace_unavailable',claim_id:record.claim.id};
+    let options;
+    const preparationPump=workerId?setInterval(()=>void ping(true),heartbeatIntervalMs):null;
+    preparationPump?.unref();
+    try {
+      if (!record.observations?.some(event=>event.kind==='workspace_preparing')) await onEvent({kind:'workspace_preparing'});
+      let storageDenied=false;
+      options=await resolveWorkspace(record.claim,async event=>{
+        if(event?.kind!=='workspace_storage_denied'||!Number.isSafeInteger(event.required_bytes)||event.required_bytes<0) return;
+        storageDenied=true;
+        if (!record.observations?.some(prior=>prior.kind===event.kind&&prior.required_bytes===event.required_bytes))
+          await onEvent({kind:event.kind,required_bytes:event.required_bytes});
+      });
+      if(!options) {
+        if (!storageDenied&&!record.observations?.some(event=>event.kind==='workspace_unavailable'))
+          await onEvent({kind:'workspace_unavailable'});
+        await flush();
+        return {status:storageDenied?'workspace_storage_denied':'workspace_unavailable',claim_id:record.claim.id};
+      }
+    } finally {
+      if (preparationPump) clearInterval(preparationPump);
     }
     await save({...record,phase:'starting'});
     const policy=record.claim.policy??{};

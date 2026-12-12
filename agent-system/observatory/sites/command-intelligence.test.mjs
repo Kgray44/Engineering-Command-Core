@@ -1,6 +1,7 @@
 import { planningDocumentHref } from '../src/planning-source.mjs';
 import { answerDepth } from './command-facts.mjs';
 import { needsFailureContext, presentChangedAnswer, selectChatReads, summarizeRecentPulls } from './ask-chat.mjs';
+import { askVisual } from './ask-visuals.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import PdfPrinter from 'pdfmake';
@@ -344,6 +345,18 @@ test('workspace activity reads task execution, active Verifier runs, PR publicat
   const example=await prepareCommand({kind:'ask',subject:{question:'How busy is the whole engineering pipeline?',workspaceView:'verifier'},
     planningUnavailable:true,reads:reader});
   assert.ok(example.input.evidence.some(packet=>packet.type==='running-work'));
+});
+
+test('Ask gives lookalike Task links distinct visible labels', ()=>{
+  const titles=['Sensor readiness: Final checks','Sensor readiness: Final checks — continuation',
+    'Sensor readiness: Final checks — continuation','Capture workflow: Software qualification'];
+  const sources=titles.map((_title,index)=>({id:'s'+index,type:'task',canonicalId:'task_'+crypto.randomUUID()}));
+  const evidence=titles.map((title,index)=>({id:sources[index].id,record:{title,state:'failed'}}));
+  const [{items}]=askVisual('task-failures',{},evidence,sources).groups;
+  assert.deepEqual(items.map(item=>item.title),[...titles.slice(0,3),'Capture workflow']);
+  assert.notEqual(items[1].description,items[2].description);
+  assert.equal(items[3].description,'Software qualification');
+  assert.deepEqual(items.map(item=>item.source),sources.map(source=>source.id));
 });
 
 test('Ask presents each active Task and follows a failure using refreshed Task references', async t=>{

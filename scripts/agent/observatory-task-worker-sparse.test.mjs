@@ -227,3 +227,25 @@ test('a forbidden claim stops immediately and never retries credentials', async 
   await assert.rejects(dispatch(), /forbidden/);
   assert.equal(calls,1);
 });
+
+test('candidate handoff reports typed storage and the exact Git step without leaking paths', async () => {
+  const {verifyCandidateHandoff}=await import('./observatory-task-worker.mjs');
+  assert.equal(typeof verifyCandidateHandoff,'function');
+  const base='a'.repeat(40), branch='codex/aads-task-example';
+  const dirty={branch,revision:base,dirty:true};
+  const options={base,branch,hasDeliverables:true,read:async()=>dirty,
+    admitStorage:async()=>{},checkpoint:async()=>{}};
+  const blocked=await verifyCandidateHandoff({...options,admitStorage:async()=>{
+    throw Object.assign(Error('D:/private/scratch secret argument'),{code:'storage_reserve_denied'});
+  }});
+  assert.deepEqual(blocked.failure,{failure_kind:'storage',
+    failure:'Storage reserve denied saving the candidate checkpoint. Checkout edits were retained.'});
+  const stage=await verifyCandidateHandoff({...options,checkpoint:async()=>{
+    throw Object.assign(Error('D:/private/scratch secret argument'),{candidateStep:'write_tree',exitCode:128});
+  }});
+  assert.deepEqual(stage.failure,{failure_kind:'git',
+    failure:'Git could not write the candidate tree (exit 128). Checkout edits were retained.'});
+  const readback=await verifyCandidateHandoff({...options,read:async()=>({branch,revision:base,dirty:false})});
+  assert.equal(readback.failure.failure_kind,'verification');
+  assert.match(readback.failure.failure,/without a new revision/i);
+});
