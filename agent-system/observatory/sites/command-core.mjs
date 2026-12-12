@@ -22,6 +22,10 @@ import { collectLandedObservation, landedObservationReader } from './landed-obse
 import { generationTransferOperations } from './delivery-generation-worker.mjs';
 import { MAX_SYNC_BYTES } from './sync.mjs';
 import { isTaskWorkerKey } from './task-engine.mjs';
+import { readProjectActivity, readPendingProjectReviews } from './project-activity.mjs';
+import { readDataHealth } from './data-health.mjs';
+import { workspaceSettings } from './workspace-settings.mjs';
+import { taskExecutionCapacity } from '../task-execution-capacity.mjs';
 import { sha256 } from './task-telemetry.mjs';
 import { createWorker } from './worker.mjs';
 
@@ -42,7 +46,7 @@ const toolSchema = {
   type: 'object', additionalProperties: false, required: ['application_id', 'request'],
   properties: { application_id: { type: 'string', pattern: applicationId.source }, verification: { type: 'string' },
     request: { type: 'object', required: ['op'], properties: {
-      op: { enum: ['list', 'get', 'create', 'update', 'milestone', 'register_task', 'link_task', 'milestone_link', 'milestone_gate', 'category_create', 'category_update', 'category_reorder', 'project_reorder'] },
+      op: { enum: ['list', 'get', 'create', 'update', 'milestone', 'register_task', 'link_task', 'milestone_link', 'milestone_gate', 'reorder', 'reorder_milestones', 'move_task', 'remove_milestone_gate', 'category_create', 'category_update', 'category_reorder', 'project_reorder'] },
       id: { type: 'string', format: 'uuid', description: 'Project or category UUID' },
       category_id: { type: ['string', 'null'], format: 'uuid', description: 'List filter or root reorder scope; null means uncategorized.' },
       parent_project_id: { type: ['string', 'null'], format: 'uuid', description: 'Sibling reorder scope; omit for root Projects.' },
@@ -51,6 +55,9 @@ const toolSchema = {
       expected_version: { type: 'integer', minimum: 1, description: 'Current row version for optimistic updates' },
       status: { enum: ['planned', 'active', 'paused', 'archived', 'verified', 'integrated', 'accepted'] },
       milestone_id: { type: 'string', format: 'uuid' },
+      milestone_ids: { type: 'array', items: { type: 'string', format: 'uuid' } },
+      source_project_id: { type: 'string', format: 'uuid' },
+      expected_gate_event_id: { type: 'integer', minimum: 1 },
       task_id: { type: 'string', description: 'Canonical Task ID' },
       operation_id: { type: 'string', format: 'uuid', description: 'Stable request UUID for Task registration' },
       name: { type: 'string', description: 'Milestone title' },
@@ -68,7 +75,7 @@ function scopedEnvironment(env, binding) {
 }
 
 export function createCommandCore({ applications, portfolio = { id: 'engineering', name: 'Engineering' },
-  legacyApplication, trustedIdentity, trustedWorkerIngress, intelligenceProvider, intelligenceRegistrars = [], intelligencePriceCard, ...workerOptions }) {
+  legacyApplication, connectorApplication, trustedIdentity, trustedWorkerIngress, intelligenceProvider, intelligenceRegistrars = [], intelligencePriceCard, ...workerOptions }) {
   if (typeof trustedIdentity !== 'function') throw Error('Verified request identity adapter required');
   if (!Array.isArray(applications) || !applications.length || !applicationId.test(portfolio.id)) throw Error('Invalid portfolio');
   const registry = createCapabilityRegistry();
@@ -101,11 +108,12 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
     const worker = createWorker({ ...workerOptions, browserCIMutations: !trustedWorkerIngress,
       assets: config.assets ?? workerOptions.assets, application, executionEnabled:execution.enabled,
       executionInference:execution.inference(undefined) });
-    const runtime = { application, worker, binding };
+    const runtime = { application, worker, binding, origin };
     byId.set(id, runtime);
     byOrigin.set(origin, runtime);
   }
   if (legacyApplication !== undefined && !byId.has(legacyApplication)) throw Error('Unknown legacy application');
+  if (connectorApplication !== undefined && !byId.has(connectorApplication)) throw Error('Unknown connector application');
 
   function resolve(env, owner, runtime) {
     if (!runtime) return null;
@@ -319,11 +327,86 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
         const scoped = resolve(env, owner, originRuntime);
         if (!scoped) return error('Application access denied', 403);
         if (url.pathname === '/api/applications' && request.method === 'GET') {
-          return response({ portfolio, applications: [...byId.values()].filter(app => resolve(env, owner, app)).map(app => app.application) });
+          const applications = [...byId.values()].filter(app => resolve(env, owner, app))
+            .map(app => ({ ...app.application, origin: app.origin }));
+          return response({ portfolio, applications });
         }
         if (!await checkPartition(env, originRuntime, scoped)) return error('Application partition unavailable', 503);
+        if (url.pathname === '/api/activity') {
+          if (request.method !== 'GET') return error('Method not allowed', 405);
+          const verification = request.headers.get('x-observatory-verification');
+          if (verification !== null && !uuid.test(verification)) return error('Invalid verification namespace', 400);
+          const namespace = verification ? 'verification:' + verification : 'live';
+          const [project_events, pending_project_reviews] = await Promise.all([
+            readProjectActivity(scoped.DB, owner, namespace), readPendingProjectReviews(scoped.DB, owner, namespace),
+          ]);
+          return response({ project_events, pending_project_reviews });
+        }
+        if (url.pathname === '/api/settings/data') {
+          if (request.method !== 'GET') return error('Method not allowed', 405);
+          const verification = request.headers.get('x-observatory-verification');
+          if (verification !== null && !uuid.test(verification)) return error('Invalid verification namespace', 400);
+          const namespace = verification ? 'verification:' + verification : 'live';
+          return response(await readDataHealth(scoped.DB, {
+            owner, namespace, applicationId: originRuntime.application.id, revision: workerOptions.sourceRevision,
+          }));
+        }
+        if (url.pathname === '/api/settings/discovery') {
+          if (request.method !== 'GET') return error('Method not allowed', 405);
+          if (connectorApplication && connectorApplication !== originRuntime.application.id) return error('Connector discovery is on the shared Site', 404);
+          const message = { jsonrpc: '2.0', id: 1, method: 'tools/list' };
+          const discovery = new Request(originRuntime.origin + '/mcp', {
+            method: 'POST', headers: { [identityHeader]: owner, 'content-type': 'application/json', accept: 'application/json' },
+            body: JSON.stringify(message),
+          });
+          const tools = await originRuntime.worker.fetch(discovery, scoped, context);
+          if (!tools.ok) return error('Connector discovery unavailable', tools.status);
+          const catalog = (await tools.json()).result?.tools;
+          if (!Array.isArray(catalog)) return error('Connector discovery unavailable', 503);
+          const names = catalog.filter(tool => tool.name !== 'landed_ci_v1' ||
+            scoped.ECC_LANDED_RECEIPT_COLLECTION_ENABLED === 'true').map(tool => tool.name);
+          return response({ tools: [...new Set(['list_applications', 'projects_v1', 'delivery_policy_v1', ...names])] });
+        }
+        if (url.pathname === '/api/settings') {
+          const verification = request.headers.get('x-observatory-verification');
+          if (verification !== null && !uuid.test(verification)) return error('Invalid verification namespace', 400);
+          const namespace = verification ? 'verification:' + verification : 'live';
+          let body;
+          if (request.method === 'POST') {
+            if (request.headers.get('origin') !== url.origin || ![null, 'same-origin'].includes(request.headers.get('sec-fetch-site'))) {
+              return error('Same-origin request required', 403);
+            }
+            if (request.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json') {
+              return error('Expected JSON', 415);
+            }
+            try { body = JSON.parse(await readBounded(request.body, 4096)); }
+            catch { return error('Invalid settings payload', 400); }
+          } else if (request.method !== 'GET') return error('Method not allowed', 405);
+          const connector = connectorApplication ? byId.get(connectorApplication) : originRuntime;
+          const facts = {
+            application: originRuntime.application,
+            revision: workerOptions.sourceRevision ?? null,
+            database_verified_at: new Date().toISOString(),
+            connections: {
+              github: {
+                credential_configured: Boolean(scoped.GITHUB_READ_TOKEN || scoped.GITHUB_PROPOSAL_TOKEN),
+                integration_read_credential_configured: Boolean(scoped.GITHUB_READ_TOKEN),
+              },
+              codex: { credential_configured: isTaskWorkerKey(scoped.OBSERVATORY_TASK_WORKER_KEY) },
+              chatgpt: {
+                discovery_here: connector === originRuntime,
+                ...(connector !== originRuntime && resolve(env, owner, connector) ? { connector_origin: connector.origin } : {}),
+              },
+            },
+            capacity: taskExecutionCapacity,
+            integration: integrationAccess(scoped, owner, namespace),
+          };
+          const result = await workspaceSettings({ db: scoped.DB, owner, namespace, body, facts });
+          return response(result.body, result.status);
+        }
         if (url.pathname === '/api/status' && request.method === 'GET') {
-          return response({ status: 'ready', application: originRuntime.application, revision: workerOptions.sourceRevision ?? null });
+          return response({ status: 'ready', application: originRuntime.application, revision: workerOptions.sourceRevision ?? null,
+            ...(workerOptions.siteSourceRevision && { site_source_revision: workerOptions.siteSourceRevision }) });
         }
         if (url.pathname === '/api/landed-ci/v1') {
           if (owner!==scoped.OBSERVATORY_TASK_ENGINE_OWNER_ID || request.headers.has('x-observatory-verification') ||

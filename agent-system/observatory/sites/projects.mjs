@@ -30,6 +30,9 @@ function projectFields(fields, repository) {
       result[key] = value.trim();
     } else if (key === 'icon' && validProjectIcon(value)) {
       result[key] = value;
+    } else if (key === 'milestone_suggestions' && Array.isArray(value) && value.length <= 12 &&
+        value.every(item => typeof item === 'string' && item.trim() && item.length <= 150)) {
+      result[key] = [...new Set(value.map(item => item.trim()))];
     } else if (key === 'category_id' || key === 'parent_project_id') {
       if (value !== null && !isId(value)) throw Error('Invalid ' + key);
       result[key] = value;
@@ -93,7 +96,10 @@ export async function projectOperation({ db, owner, namespace, application, body
     const [taskRows, milestones, gates, integrations] = await Promise.all([
       readTaskRows({ db, owner, namespace, now, reconcileExpired: false }),
       scope('SELECT id, project_id, version, name, acceptance, status, updated_at FROM milestones WHERE owner_id = ? AND namespace = ? ORDER BY updated_at, id').all(),
-      scope('SELECT g.task_id, m.id AS milestone_id, m.project_id, m.name, m.status FROM project_task_gates g JOIN milestones m ON m.owner_id = g.owner_id AND m.namespace = g.namespace AND m.id = g.milestone_id WHERE g.owner_id = ? AND g.namespace = ?').all(),
+      scope(`SELECT g.task_id, m.id AS milestone_id, m.project_id, m.name, m.status,
+        (SELECT MAX(e.event_id) FROM project_relationship_events e WHERE e.owner_id = g.owner_id
+          AND e.namespace = g.namespace AND e.task_id = g.task_id AND e.milestone_id = g.milestone_id
+          AND e.kind = 'milestone_gate_set') AS gate_event_id FROM project_task_gates g JOIN milestones m ON m.owner_id = g.owner_id AND m.namespace = g.namespace AND m.id = g.milestone_id WHERE g.owner_id = ? AND g.namespace = ?`).all(),
       scope('SELECT r.id, r.task_id, r.pr_number, r.head_sha, r.state, t.project_id FROM integration_runs r JOIN proposals t ON t.owner_id = r.owner_id AND t.namespace = r.namespace AND t.task_id = r.task_id WHERE r.owner_id = ? AND r.namespace = ? AND t.project_id IS NOT NULL').all(),
     ]);
     const rows = new Map(taskRows.map(row => [row.task_id, row]));
@@ -125,16 +131,38 @@ export async function projectOperation({ db, owner, namespace, application, body
       },
     };
   }
+  const orderPayload = row => row
+    ? { version: row.version, project_ids: JSON.parse(row.project_ids) }
+    : { version: 0, project_ids: [] };
+  const getOrder = () => scope('SELECT version, project_ids FROM project_manual_order WHERE owner_id = ? AND namespace = ?').first();
+  if (body.op === 'reorder') {
+    const { project_ids: ids, expected_version: version } = body;
+    if (!Array.isArray(ids) || !ids.every(isId) || new Set(ids).size !== ids.length ||
+        !Number.isSafeInteger(version) || version < 0) return fail(400, 'Invalid Project order');
+    const { results } = await scope('SELECT id FROM projects WHERE owner_id = ? AND namespace = ?').all();
+    const existing = new Set(results.map(row => row.id));
+    if (ids.some(id => !existing.has(id))) return fail(400, 'Project unavailable in this application');
+    if (ids.length !== existing.size) return fail(409, 'Projects changed. Refresh the library and reorder again.');
+    const row = await db.prepare(`
+      INSERT INTO project_manual_order (owner_id, namespace, version, project_ids)
+      SELECT ?1, ?2, ?3 + 1, ?4
+      WHERE COALESCE((SELECT version FROM project_manual_order WHERE owner_id = ?1 AND namespace = ?2), 0) = ?3
+        AND (SELECT COUNT(*) FROM projects WHERE owner_id = ?1 AND namespace = ?2) = ?5
+      ON CONFLICT (owner_id, namespace) DO UPDATE SET version = excluded.version, project_ids = excluded.project_ids
+      RETURNING version, project_ids
+    `).bind(owner, namespace, version, JSON.stringify(ids), ids.length).first();
+    return row ? success({ manual_order: orderPayload(row) }) : fail(409, 'Projects changed. Refresh the library and reorder again.');
+  }
   if (body.op === 'list') {
     const { category_id: category } = body;
     if (category !== undefined && category !== null && !isId(category)) return fail(400, 'Invalid Category ID');
-    const [{ results }, categories, view] = await Promise.all([readProjects(), readCategories(), readProgress()]);
+    const [{ results }, categories, view, order] = await Promise.all([readProjects(), readCategories(), readProgress(), getOrder()]);
     if (category && !categories.some(item => item.id === category)) return fail(404, 'Category not found');
     const projects = results.map(serialize);
     const hierarchy = projectHierarchy(projects, categories, project => view.forProject(project).progress);
     const filtered = category === undefined ? projects : projects.filter(project => hierarchy.effectiveCategory(project) === category);
     return success({ application, categories: hierarchy.categories, projects: filtered.map(hierarchy.project),
-      unassigned_tasks: view.taskRows.filter(row => !row.project_id).length });
+      manual_order: orderPayload(order), unassigned_tasks: view.taskRows.filter(row => !row.project_id).length });
   }
   if (!isId(body.id)) return fail(400, 'Invalid Project ID');
   const at = new Date().toISOString();
@@ -238,6 +266,41 @@ export async function projectOperation({ db, owner, namespace, application, body
     return updated ? success({ project: serialize(updated) }) : fail(409, 'Project version changed or placement is invalid');
   }
   if (current.status === 'archived') return fail(409, 'Project is archived');
+  if (body.op === 'reorder_milestones') {
+    const { milestone_ids: ids, expected_version: version } = body;
+    if (!Array.isArray(ids) || !ids.every(isId) || new Set(ids).size !== ids.length || !Number.isSafeInteger(version) || version < 1) {
+      return fail(400, 'Invalid milestone order');
+    }
+    const { results } = await scope('SELECT id FROM milestones WHERE owner_id = ? AND namespace = ? AND project_id = ?', body.id).all();
+    const available = new Set(results.map(row => row.id));
+    if (ids.some(id => !available.has(id))) return fail(400, 'Milestone belongs to a different Project');
+    if (ids.length !== available.size) return fail(409, 'Milestones changed. Read current state before retrying.');
+    const row = await db.prepare(`
+      UPDATE projects SET metadata = json_set(metadata, '$.milestone_order', json(?1)), updated_at = ?2, version = version + 1
+      WHERE owner_id = ?3 AND namespace = ?4 AND id = ?5 AND version = ?6 AND status <> 'archived'
+        AND (SELECT COUNT(*) FROM milestones WHERE owner_id = ?3 AND namespace = ?4 AND project_id = ?5) = ?7
+      RETURNING *
+    `).bind(JSON.stringify(ids), at, owner, namespace, body.id, version, ids.length).first();
+    return row ? success({ project: serialize(row) }) : fail(409, 'Project or milestones changed. Read current state before retrying.');
+  }
+  if (body.op === 'move_task') {
+    if (!taskId(body.task_id) || !isId(body.source_project_id) || body.id === body.source_project_id ||
+        !Number.isSafeInteger(body.expected_version) || body.expected_version < 1) return fail(400, 'Invalid Task move');
+    const task = await scope('SELECT project_id, version FROM proposals WHERE owner_id = ? AND namespace = ? AND task_id = ?', body.task_id).first();
+    if (task?.project_id !== body.source_project_id) return fail(404, 'Task not found in source Project');
+    if (task.version !== body.expected_version) return fail(409, 'Task version changed');
+    const row = await db.prepare(`
+      UPDATE proposals SET project_id = ?1
+      WHERE owner_id = ?2 AND namespace = ?3 AND task_id = ?4 AND version = ?5 AND project_id = ?6
+        AND (json_extract(engine, '$.executor') IS NULL OR json_extract(engine, '$.state') IN ('completed','archived','cancelled'))
+        AND EXISTS (SELECT 1 FROM projects WHERE owner_id = ?2 AND namespace = ?3 AND id = ?1 AND status <> 'archived')
+        AND NOT EXISTS (SELECT 1 FROM project_task_milestones WHERE owner_id = ?2 AND namespace = ?3 AND task_id = ?4)
+        AND NOT EXISTS (SELECT 1 FROM project_task_gates WHERE owner_id = ?2 AND namespace = ?3 AND task_id = ?4)
+      RETURNING task_id
+    `).bind(body.id, owner, namespace, body.task_id, body.expected_version, body.source_project_id).first();
+    return row ? success({ task_id: row.task_id, project_id: body.id }) :
+      fail(409, 'Only unadmitted or finished Tasks without milestone links can move to a current Project');
+  }
   if (body.op === 'milestone') {
     if (!isId(body.milestone_id) || !milestones.includes(body.status) ||
         typeof body.name !== 'string' || !body.name.trim() || body.name.length > 150 ||
@@ -252,7 +315,7 @@ export async function projectOperation({ db, owner, namespace, application, body
         .bind(...values, owner, namespace, body.milestone_id, body.id, body.expected_version).first();
     return row ? success({ milestone: row }, body.expected_version === undefined ? 201 : 200) : fail(409, 'Milestone identity or version changed');
   }
-  if (!['link_task', 'milestone_gate', 'milestone_link'].includes(body.op) || !taskId(body.task_id)) return fail(400, 'Invalid Projects operation');
+  if (!['link_task', 'milestone_gate', 'milestone_link', 'remove_milestone_gate'].includes(body.op) || !taskId(body.task_id)) return fail(400, 'Invalid Projects operation');
   const task = await scope('SELECT project_id, version, engine FROM proposals WHERE owner_id = ? AND namespace = ? AND task_id = ?', body.task_id).first();
   if (!task || (task.project_id && task.project_id !== body.id)) return fail(404, 'Task not found in Project scope');
   if (body.op === 'link_task') {
@@ -265,6 +328,25 @@ export async function projectOperation({ db, owner, namespace, application, body
   if (task.project_id !== body.id || !isId(body.milestone_id)) return fail(400, 'Task and milestone identities required');
   const milestone = await scope('SELECT project_id FROM milestones WHERE owner_id = ? AND namespace = ? AND id = ?', body.milestone_id).first();
   if (!milestone) return fail(404, 'Milestone not found');
+  if (body.op === 'remove_milestone_gate') {
+    if (!Number.isSafeInteger(body.expected_version) || body.expected_version < 1 ||
+        !Number.isSafeInteger(body.expected_gate_event_id) || body.expected_gate_event_id < 1) {
+      return fail(400, 'Expected Task version and milestone gate receipt required');
+    }
+    const removed = await scope(`
+      DELETE FROM project_task_gates
+      WHERE owner_id = ?1 AND namespace = ?2 AND task_id = ?3 AND milestone_id = ?4
+        AND EXISTS (SELECT 1 FROM proposals t JOIN projects p
+          ON p.owner_id = t.owner_id AND p.namespace = t.namespace AND p.id = t.project_id
+          WHERE t.owner_id = ?1 AND t.namespace = ?2 AND t.task_id = ?3
+            AND t.project_id = ?5 AND t.version = ?6 AND json_extract(t.engine, '$.executor') IS NULL
+            AND p.status <> 'archived')
+        AND ?7 = (SELECT MAX(e.event_id) FROM project_relationship_events e
+          WHERE e.owner_id = ?1 AND e.namespace = ?2 AND e.task_id = ?3
+            AND e.milestone_id = ?4 AND e.kind = 'milestone_gate_set')
+      RETURNING task_id`, body.task_id, body.milestone_id, body.id, body.expected_version, body.expected_gate_event_id).first();
+    return removed ? success({ removed: true }) : fail(409, 'The milestone prerequisite or Task changed. Refresh before trying again.');
+  }
   if (body.op === 'milestone_link') {
     if (milestone.project_id !== body.id) return fail(403, 'Milestone belongs to a different Project');
     const row = await scope("INSERT INTO project_task_milestones SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM projects WHERE owner_id = ? AND namespace = ? AND id = ? AND status <> 'archived') ON CONFLICT DO NOTHING RETURNING task_id",

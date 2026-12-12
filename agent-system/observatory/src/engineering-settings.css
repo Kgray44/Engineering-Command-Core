@@ -1,0 +1,141 @@
+.settings-grid {
+  --settings-glass: #101c2d;
+  --settings-light: #9fc5ee;
+  position: relative;
+  isolation: isolate;
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  gap: 14px;
+}
+html[data-engineering-application="voyagewright"] .settings-grid {
+  --settings-glass: #0b1d20;
+  --settings-light: #ddbd77;
+}
+.settings-tile-scene {
+  position: absolute;
+  z-index: -1;
+  inset: 0;
+  pointer-events: none;
+}
+.settings-tile-scene > div {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+.settings-tile-scene > div:not([data-spectral-ready]) { visibility: hidden }
+.settings-card-label { display: grid; justify-items: start; gap: 8px }
+.settings-card {
+  position: relative;
+  display: grid;
+  align-content: start;
+  justify-items: start;
+  gap: 8px;
+  min-height: 8rem;
+  margin: 0;
+  padding: 17px;
+  border-radius: 8%;
+  background: linear-gradient(150deg,
+    color-mix(in srgb, var(--settings-glass), var(--settings-light) 17%),
+    var(--settings-glass) 62%);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--settings-light) 40%, transparent), inset 0 -3px #0006;
+  color: var(--ink);
+  text-decoration: none;
+}
+.settings-card:is(:hover, :focus-visible) {
+  outline: 2px solid var(--settings-light);
+  outline-offset: -3px;
+}
+.settings-card :is(h2, p) { text-shadow: 0 1px 5px #000b }
+.settings-card :is(h2,p) { margin:0 }
+.settings-card h2 { font-size:1.05rem }
+.settings-card svg { color:var(--accent) }
+.settings-card p,.settings-facts dt { color:var(--ecc-secondary,var(--muted)) }
+.settings-card p,.settings-detail p { line-height:1.55 }
+.settings-detail { max-width:58rem }
+.settings-detail > h2 { font-size:1.3rem; margin:.65rem 0 1rem }
+.settings-detail > .panel { margin-top:1rem }
+.settings-detail .workspace-icon-button { display:inline-flex; align-items:center; }
+.settings-facts { display:grid; gap:.7rem }
+.settings-facts > div { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1.5fr); gap:.5rem .9rem; padding-bottom:.5rem; border-bottom:1px solid var(--border) }
+.settings-facts dd { margin:0; overflow-wrap:anywhere }
+.settings-detail form { margin-block:1.1rem }
+.settings-detail :is(a,.text-button) { color:var(--accent) }
+.ecc-shell[data-density="compact"]:not([data-workspace="verifier"]) .ecc-view .panel { padding-block:12px }
+@media (max-width:520px) {
+  .settings-grid { grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px }
+  .settings-grid .settings-card { min-height:0; padding:12px 10px }
+  .settings-card h2 { font-size:.95rem }
+  .settings-card p { font-size:.78rem }
+  .settings-card svg { width:20px;height:20px }
+  .settings-facts > div { grid-template-columns:1fr; gap:.2rem }
+}
+
+.settings-grid:has([data-spectral-ready]) {
+  display: block;
+  height: clamp(23rem, 66vh, 44rem);
+  overflow: clip;
+  border-radius: 14px;
+}
+.settings-grid:has([data-spectral-ready]) .settings-card {
+  position: absolute;
+  display: block;
+  left: var(--tile-left);
+  top: var(--tile-top);
+  width: var(--tile-width);
+  height: var(--tile-height);
+  min-height: 0;
+  padding: 0;
+  clip-path: var(--tile-face);
+  background: none;
+  box-shadow: none;
+  outline: none;
+}
+.settings-grid:has([data-spectral-ready]) .settings-card-label {
+  position: absolute;
+  left: var(--tile-label-x);
+  top: var(--tile-label-y);
+  width: 70%;
+  transform: translate(-50%, -50%);
+  justify-items: center;
+  gap: 4px;
+  text-align: center;
+}
+.settings-grid:has([data-spectral-ready]) .settings-card h2 {
+  max-width: 100%;
+  border-radius: 4px;
+  color: #f1f6ff;
+  font-size: var(--tile-font);
+  line-height: 1.1;
+  text-shadow: 0 1px 2px #000, 0 1px 6px #000, 0 0 12px #000;
+}
+.settings-grid:has([data-spectral-ready]) .settings-card svg {
+  width: var(--tile-font);
+  height: var(--tile-font);
+  color: #e1ebfd;
+  filter: drop-shadow(0 1px 3px #000);
+}
+.settings-grid:has([data-spectral-ready]) .settings-card p {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.settings-grid:has([data-spectral-ready]) .settings-card:is(:hover, :focus-visible) h2 {
+  background: #0a142c;
+  outline: 2px solid #d0e5ff;
+  outline-offset: 4px;
+}
+@media (max-width: 550px) {
+  .settings-grid:has([data-spectral-ready]) { height: clamp(15rem, 78vw, 24rem) }
+  .settings-grid:has([data-spectral-ready]) .settings-card-label { gap: 2px }
+  .settings-grid:has([data-spectral-ready]) .settings-card svg { width: 11px; height: 11px }
+}
+
+html[data-engineering-application="voyagewright"] .settings-grid:has([data-spectral-ready]) .settings-card svg {
+  color: var(--voyage-gold, #f0d594);
+}
+@media (max-width: 550px) {
+  .settings-detail .settings-preferences { padding-inline-end: 2.75rem }
+}

@@ -229,11 +229,13 @@ test('browser shows saved native receipts in the real Task and Project, not as h
   page.setDefaultTimeout(7_000);
   await page.goto(stage.origin + '/#tasks/' + task);
   assert.equal((await stage.run('/api/task-engine/v1',{op:'get',task_id:task})).body.landed_ci?.state,'pending');
+  const taskSections = page.getByRole('navigation',{name:'Task sections'});
+  await taskSections.getByRole('link',{name:'Delivery',exact:true}).click();
   const evidence = page.getByRole('region',{name:'Execution and delivery evidence'});
   await evidence.getByText('Native post-merge CI: Pending',{exact:true}).waitFor();
   await evidence.getByText('No owner review evidence recorded.',{exact:true}).waitFor();
   const notePanel = page.locator('#task-development-notes');
-  await page.getByRole('button',{name:'Development notes',exact:true}).click();
+  await taskSections.getByRole('link',{name:'Activity',exact:true}).click();
   await notePanel.getByText('Protected merge recorded',{exact:true}).waitFor();
   await notePanel.getByRole('status').getByText('Landed CI is pending.',{exact:true}).waitFor();
   assert.equal(await notePanel.getByText('Landed CI passed',{exact:true}).count(),0);
@@ -250,11 +252,12 @@ test('browser shows saved native receipts in the real Task and Project, not as h
   await advanceEngineeringKnowledge({db:part.DB,scope,priority:'delivery_outcomes'});
   assert.equal((await part.readTask()).body.version,version,'The native receipt does not amend the Task');
   await page.getByRole('button',{name:'Refresh records'}).click();
+  await taskSections.getByRole('link',{name:'Delivery',exact:true}).click();
   await evidence.getByText('Native post-merge CI: Passed',{exact:true}).waitFor();
   assert.equal(await evidence.getByRole('link',{name:'GitHub Actions run #42'}).getAttribute('href'),
     'https://github.com/' + repository + '/actions/runs/42');
   await page.reload();
-  await page.getByRole('button',{name:'Development notes',exact:true}).click();
+  await taskSections.getByRole('link',{name:'Activity',exact:true}).click();
   await notePanel.getByText('Landed CI passed',{exact:true}).click();
   assert.equal(await notePanel.getByText('Landed CI is pending.',{exact:true}).count(),0);
   const passedNote=notePanel.locator('details').filter({has:page.getByText('Landed CI passed',{exact:true})});
@@ -276,9 +279,13 @@ test('browser shows saved native receipts in the real Task and Project, not as h
   await page.setViewportSize({width:1250,height:1050});
 
   await page.goto(stage.origin + '/#projects/' + project);
+  const projectSections = page.getByRole('navigation',{name:'Project sections'});
+  await projectSections.getByRole('link',{name:'Delivery',exact:true}).click();
   const panel = page.locator('#project-verification');
   await panel.getByText('Native post-merge CI: Passed',{exact:true}).waitFor();
-  assert.equal(await panel.getByRole('link',{name:taskRecord.title,exact:true}).getAttribute('href'),'#tasks/'+task);
+  const receipt = panel.getByRole('listitem').filter({has:page.getByText('Native post-merge CI: Passed',{exact:true})});
+  assert.equal(await receipt.getByRole('link',{name:taskRecord.title,exact:true}).getAttribute('href'),'#tasks/'+task);
   await page.goto(stage.origin + '/#projects/' + otherProject);
+  await projectSections.getByRole('link',{name:'Delivery',exact:true}).click();
   await panel.getByText('No native post-merge CI receipt recorded.',{exact:true}).waitFor();
 });

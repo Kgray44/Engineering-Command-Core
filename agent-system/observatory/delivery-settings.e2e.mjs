@@ -70,7 +70,7 @@ test('delivery preferences default on and persist independently on the Merge pag
   activePartition.sqlite.close();
   activePartition=openPartition(path);
   stage=await startStage(activePartition,{assets,publishToken:'github_pat_'+'p'.repeat(32)});
-  await page.goto(stage.origin+'/#merge');
+  await page.goto(stage.origin+'/#merge?view=settings');
   await page.getByText('Repository authority is not configured.',{exact:false}).first().waitFor();
   assert.equal(await ci.isChecked(),true);
   assert.equal(await pr.isChecked(),true);
