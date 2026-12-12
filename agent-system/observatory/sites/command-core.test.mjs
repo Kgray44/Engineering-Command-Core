@@ -726,3 +726,28 @@ test('shared private collector has one tenant flag and only authenticated repo-s
   assert.ok(Object.values(requested.permissions).every(value=>value==='read'));
   assert.ok(reads.every(p=>!p.method||p.method==='GET'));
 });
+
+test('delivery settings connector reads exact saved live values without accepting edit or worker requests', async t=>{
+  const {call,rpc,workerRPC,requests}=setup(t,{deliveryIngress:true});
+  const names=['aetherwake','voyagewright'];
+  const defaults={auto_ci:true,auto_pr:true,auto_merge:true,pre_pr_completion_check:false};
+  const saved={auto_ci:false,auto_pr:true,auto_merge:false,pre_pr_completion_check:true};
+  const http='/api/integrations/v1';
+  const list=await call(0,'/mcp',{jsonrpc:'2.0',id:1,method:'tools/list'});
+  assert.deepEqual(list.body.result.tools.find(row=>row.name==='delivery_policy_v1')?.inputSchema.required,['application_id']);
+  assert.equal((await call(0,http,{op:'save_delivery_policy',expected_version:0,settings:saved})).status,200);
+  for(const [index,application_id] of names.entries()) {
+    const response=await rpc(0,'delivery_policy_v1',{application_id});
+    const result=response.body.result?.structuredContent;
+    const fromSite=(await call(index,http+'?delivery_policy')).body;
+    assert.deepEqual(result,{status:200,application_id,repository:index?'Kgray44/treasurehuntSoT':'Kgray44/Aetherwake',
+      source:index?'defaults':'saved',...fromSite});
+    assert.deepEqual(result.settings,index?defaults:saved);
+  }
+  assert.equal((await rpc(0,'delivery_policy_v1',{})).body.error.code,-32602);
+  assert.equal((await rpc(0,'delivery_policy_v1',{application_id:names[0],settings:defaults})).body.error.code,-32602);
+  assert.equal((await rpc(0,'delivery_policy_v1',{application_id:names[0],verification:crypto.randomUUID()})).body.error.code,-32602);
+  assert.equal((await workerRPC(0,'delivery_policy_v1',{application_id:names[0]},'a'.repeat(64))).status,403);
+  assert.deepEqual((await call(0,http+'?delivery_policy')).body.settings,saved);
+  assert.equal(requests.length,0);
+});

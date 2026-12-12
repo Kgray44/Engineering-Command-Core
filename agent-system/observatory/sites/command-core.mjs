@@ -15,7 +15,8 @@ import { applicationId, repositoryName, uuid } from './application-config.mjs';
 import { readBounded } from './github.mjs';
 import { projectOperation } from './projects.mjs';
 import { ciAccess } from './ci-controls.mjs';
-import { integrationAccess } from './integration-runs.mjs';
+import { integrationAccess, reviewDeliveryAccess } from './integration-runs.mjs';
+import { deliveryPolicy } from './delivery-policy.mjs';
 import { collectLandedObservation, landedObservationReader } from './landed-observation.mjs';
 import { generationTransferOperations } from './delivery-generation-worker.mjs';
 import { MAX_SYNC_BYTES } from './sync.mjs';
@@ -262,6 +263,9 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
               } }));
 
             return rpc({ tools: [...existing, { name: 'projects_v1', description: 'List and manage scoped engineering Projects, categories, and subprojects', inputSchema: toolSchema },
+              { name: 'delivery_policy_v1', description: 'Read the live saved repository delivery settings for an explicit application: automatic CI, pull requests, merge, and optional pre-PR completion check. Returns defaults only when nothing has been saved, with version and repository capabilities. Does not change settings.',
+                inputSchema: { type: 'object', additionalProperties: false, required: ['application_id'],
+                  properties: { application_id: toolSchema.properties.application_id } } },
               { name: 'list_applications', description: 'List engineering applications assigned to the authenticated caller',
                 inputSchema: { type: 'object', additionalProperties: false, properties: {} } }] });
           }
@@ -273,7 +277,7 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
             return rpc({ structuredContent, content: [{ type: 'text', text: JSON.stringify(structuredContent) }] });
           }
           const { application_id: selected, ...params } = args;
-          const compatible = !['projects_v1','landed_ci_v1'].includes(named) && originRuntime.application.id === legacyApplication;
+          const compatible = !['projects_v1','landed_ci_v1','delivery_policy_v1'].includes(named) && originRuntime.application.id === legacyApplication;
           if (selected === undefined && !compatible || selected !== undefined && (typeof selected !== 'string' || !applicationId.test(selected))) {
             return reject(-32602, 'Explicit application identity required');
           }
@@ -281,6 +285,17 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
           const scoped = resolve(env, owner, runtime);
           if (!scoped) return error('Application access denied', 403);
           if (!await checkPartition(env, runtime, scoped)) return error('Application partition unavailable', 503);
+          if (named==='delivery_policy_v1') {
+            if (Object.keys(params).length || request.headers.has('x-observatory-verification'))
+              return reject(-32602, 'Only an explicit live application is accepted');
+            const { status, body } = await deliveryPolicy({db:scoped.DB,owner,namespace:'live',
+              repository:runtime.application.repository,worker:false,body:{op:'delivery_policy'},
+              access:{...integrationAccess(scoped,owner,'live'),ci_enabled:ciAccess(scoped,owner,null).enabled,
+                ...reviewDeliveryAccess(scoped,owner,'live')}});
+            const structuredContent = { status, application_id:runtime.application.id, repository:runtime.application.repository,
+              ...(status === 200 ? {source:body.version?'saved':'defaults'} : {}), ...body };
+            return rpc({ structuredContent, content:[{type:'text',text:JSON.stringify(structuredContent)}], isError:status>=400 });
+          }
           if (named==='landed_ci_v1') {
             if(runtime!==originRuntime||params.verification!==undefined||request.headers.has('x-observatory-verification')||
               scoped.ECC_LANDED_RECEIPT_COLLECTION_ENABLED!=='true')return error('Application landed observation unavailable',403);

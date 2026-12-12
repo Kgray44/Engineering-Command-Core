@@ -472,7 +472,7 @@ a.github-activity-row:focus-visible{outline:2px solid var(--accent);outline-offs
 .delivery-settings legend { font-size: .82rem; font-weight: 600; }
 .delivery-settings p { margin: 0; }
 .delivery-settings button { justify-self: start; }
-.integration-workspace .delivery-setting label { display: flex; align-items: center; gap: .5rem; min-height: 24px; font-weight: 600; }
+.delivery-settings .delivery-setting label { display: flex; align-items: center; gap: .5rem; min-height: 24px; font-weight: 600; }
 .delivery-setting input { width: 1rem; height: 1rem; flex: none; margin: 0; accent-color: #7dd1db; }
 .delivery-setting p { margin-inline-start: 1.5rem; }
 .integration-revisions code, .integration-sha { overflow-wrap: anywhere; }
