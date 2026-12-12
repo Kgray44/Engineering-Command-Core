@@ -1,6 +1,6 @@
 import { planningDocumentHref } from '../src/planning-source.mjs';
 import { answerDepth } from './command-facts.mjs';
-import { needsFailureContext, selectChatReads, summarizeRecentPulls } from './ask-chat.mjs';
+import { needsFailureContext, presentChangedAnswer, selectChatReads, summarizeRecentPulls } from './ask-chat.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import PdfPrinter from 'pdfmake';
@@ -402,6 +402,20 @@ test('Ask preserves a pull request answer with a note when its records change du
   const fetched=(await stage.run(path,{op:'get_result',capability:'INT-08',subject:{question},resultId:updated.id})).body;
   assert.equal(fetched.state,'STALE');
   assert.equal(generated,6);
+});
+
+test('Ask does not preserve an update notice answer whose exact evidence became unavailable',()=>{
+  const input={evidence:[],missing:[]};
+  const overview={type:'overview',canonicalId:'overview',revision:'one'};
+  const draft={type:'planning-document',canonicalId:'phase.md',revision:'draft-revision'};
+  const run={type:'verifier',canonicalId:'requested-run',revision:'report-revision'};
+  const presentation={reply:{answer:'The records support this answer.',limitation:''}};
+  const after={input,sources:[overview]};
+  assert.equal(presentChangedAnswer(presentation,{input,sources:[overview,draft]},after),null);
+  const beforeRun={input,sources:[overview,run],exactVerifierIds:[run.canonicalId]};
+  assert.equal(presentChangedAnswer(presentation,beforeRun,after),null);
+  const sameRun={...after,sources:[overview,{...run,revision:'new-report-revision'}]};
+  assert.match(presentChangedAnswer(presentation,beforeRun,sameRun).reply.limitation,/Records updated/);
 });
 
 test('Attention analysis tracks actual issues and ignores unrelated heartbeat refreshes',async t=>{

@@ -217,6 +217,14 @@ export function uniqueChatSources(sources,prepared,projection=false) {
 export function presentChangedAnswer(presentation, before, after) {
   if (!presentation?.reply || !after.sources.length ||
       after.input.missing.some(kind=>!before.input.missing.includes(kind))) return null;
+  const exactVerifierIds=new Set(before.exactVerifierIds??[]);
+  const lostExactSource=before.sources.some(source=>{
+    if (source.type==='planning-document') return !after.sources.some(current=>current.type===source.type&&
+      current.canonicalId===source.canonicalId&&current.revision===source.revision);
+    return source.type==='verifier'&&exactVerifierIds.has(source.canonicalId)&&
+      !after.sources.some(current=>current.type===source.type&&current.canonicalId===source.canonicalId);
+  });
+  if (lostExactSource) return null;
   const hadCi=before.input.evidence.some(({type,record})=>type==='ci-run'||type==='running-work'&&record.github_ci!==null);
   if (hadCi&&after.input.evidence.some(({type,record})=>type==='running-work'&&record.github_ci_source==='GitHub Actions access unavailable')) return null;
   const limitation=[presentation.reply.limitation,'Records updated while this answer was being generated.'].filter(Boolean).join(' ');

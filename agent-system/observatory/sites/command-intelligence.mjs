@@ -268,6 +268,7 @@ export async function prepareCommand({kind,reads,subject,fitsTextInput,retrieval
   const hasPlanningDocs=Object.keys(documentLocations).length>0;
   const summary=pullSummary??(workspaceOverview?workspaceSummary(evidence):null);
   return {input,
+    ...(chat?{exactVerifierIds:operations.filter(operation=>operation.kind==='verifier-run').map(operation=>operation.id)}:{}),
     ...(planningUnavailable?{planningUnavailable}:{}),
     ...(recordedReply?{heading:recordedReply.heading,recordedReply}:{}),
     ...(workspaceOverview?{heading:'Workspace overview'}:{}),
