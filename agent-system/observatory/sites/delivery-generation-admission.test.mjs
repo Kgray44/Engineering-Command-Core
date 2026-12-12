@@ -1,3 +1,4 @@
+import {verifierOperation} from './verifier.mjs';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {applyMigrations,openPartition} from './sqlite-runtime.mjs';
@@ -13,7 +14,9 @@ test('current native CI generation enqueues the original Task and appends once i
   const head=sha('d'), parent=sha('b'), main=sha('a'), tree=sha('e'), attempt_session=uuid(), verifier_session=uuid(), review_id=uuid();
   const report_digest='a'.repeat(64), event_id=uuid();
   const grant={task_id,repository,lane_ruleset_id:71,expires_at:2000,spec_version:2};
-  const task={id:task_id,repository,owner_acceptance:'not_reviewed',prerequisites:{task_ids:[],capabilities:[]}};
+  const task={id:task_id,repository,title:'Runtime test',objective:'Complete the protected Task',revision:main,
+    acceptance:{criteria:[{id:'coverage',description:'Required coverage'}]},owner_acceptance:'not_reviewed',
+    prerequisites:{task_ids:[],capabilities:[]}};
   const branch='codex/aads-task-'+task_id.slice(5);
   const engine={state:'verifying',executor:'codex',spec_version:2,attempts:[
     {id:initial_attempt,state:'checkpointed',revision:main,candidate_revision:parent,session_id:attempt_session,branch,spec_version:2},
@@ -77,27 +80,53 @@ test('current native CI generation enqueues the original Task and appends once i
   assert.deepEqual(ledger()[0],seed);
   assert.equal((await req()).status,409);
   assert.equal(ledger().length,2);
-  // The unshipped worker interface is simulated with exact persisted evidence
-  // so the real SQL reservation CAS can be qualified before dispatch wiring.
-  const active=ledger()[1], next=read(), successor=sha('f'), successor_id='attempt_'+uuid(), successor_review_id=uuid();
-  const successor_tree=sha('1'), successor_digest='9'.repeat(64);
-  next.state='verifying';
-  next.attempts.push({...next.attempts.at(-1),id:successor_id,state:'verifying',revision:head,candidate_revision:successor});
-  next.event={operation_id:uuid()};
-  sqlite.prepare('UPDATE proposals SET engine=?,version=10 WHERE task_id=?').run(JSON.stringify(next),task_id);
-  const nextBinding={...binding,head_sha:head};
-  const snapshot={purpose:'full',delivery_generation_id:active.generation_id,published_binding:nextBinding};
-  const result={outcome:'passed',tree:successor_tree,session_id:uuid()};
-  sqlite.prepare(`INSERT INTO verifier_reviews(owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,policy_id,state,snapshot,report,report_digest,updated_at)
-    VALUES(?,?,?,?,?,?,?,?,?,'passed',?,?,?,?)`).run(owner,namespace,repository,successor_review_id,task_id,10,successor_id,successor,policy_id,
-      JSON.stringify(snapshot),JSON.stringify(result),successor_digest,now);
+  // Actual native Task and Verifier leases, no simulated execution result
+  // until the authenticated worker reports the exact candidate.
+  const active=ledger()[1], successor=sha('f'), successor_tree=sha('1');
+  const taskWorker=(body,at=now+1)=>taskOperation({db,owner,namespace,repository,access:'worker',projectAware:true,validate:()=>true,
+    now:at,body:{operation_id:uuid(),...body}});
+  assert.equal((await taskWorker({op:'claim',conversation_continuation:true})).body.claim,null);
+  const taskClaim=(await taskWorker({op:'claim',conversation_continuation:true,supports_delivery_generations:true})).body.claim;
+  assert.equal(taskClaim.delivery_generation_id,active.generation_id);
+  assert.equal(taskClaim.attempt.revision,head);
+  assert.equal(taskClaim.attempt.resume_session_id,attempt_session);
+  assert.equal((await taskWorker({op:'report',task_id,attempt_id:taskClaim.attempt.id,lease:taskClaim.lease,
+    report:{type:'finished',result:'candidate',revision:successor,session_id:attempt_session,branch}},now+2)).status,200);
+  const successor_id=taskClaim.attempt.id;
+  const version=sqlite.prepare('SELECT version FROM proposals WHERE task_id=?').get(task_id).version;
+  const delivery={automatic_delivery_enabled:true,automatic_delivery_tasks:[task_id],publish_enabled:true,automatic_delivery_verifier_grant:grant};
+  const verifier=(body,at=now+3)=>verifierOperation({db,owner,namespace,repository,access:'worker',now:at,
+    reviewDeliveryAccess:delivery,taskValidate:()=>true,body});
+  assert.equal((await verifier({op:'claim',receipt:uuid(),worker_id:uuid()})).body.claim,null);
+  const receipt=uuid(),worker_id=uuid();
+  const {claim}= (await verifier({op:'claim',receipt,worker_id,supports_delivery_generations:true})).body;
+  assert.equal(claim.delivery_generation_id,active.generation_id);
+  assert.equal(claim.attempt_id,successor_id);
+  assert.equal(claim.purpose,'full');
+  assert.equal(claim.published_binding.head_sha,head);
+  assert.equal(claim.ci_source_repair.jobs[0].run_id,101,'a previous native failure must not be substituted');
+  const result={base:head,revision:successor,outcome:'passed',tree:successor_tree,session_id:uuid(),
+    criteria:[{id:'coverage',status:'passed',finding:'Coverage satisfied',
+      evidence:[{type:'source',path:'src/item.mjs',detail:'Exact source reviewed'}]}]};
+  assert.notEqual((await verifier({op:'report',id:claim.id,receipt,worker_id:uuid(),report:result},now+4)).status,200);
+  assert.equal((await verifier({op:'report',id:claim.id,receipt,worker_id,report:result},now+4)).status,409);
+  assert.equal((await verifier({op:'events',id:claim.id,receipt,worker_id,
+    events:[{id:uuid(),kind:'candidate_validated',tree:successor_tree}]},now+4)).status,200);
+  assert.equal((await verifier({op:'report',id:claim.id,receipt,worker_id,report:result},now+5)).status,200);
+  const successor_review_id=claim.id;
+  const successor_digest=sqlite.prepare('SELECT report_digest FROM verifier_reviews WHERE id=?').get(claim.id).report_digest;
   const policy={id:policy_id,max_repairs:2,expires_at:2000};
   const review={purpose:'full',outcome:'passed',policy_id,repository,integration_id,task_id,pr_number:32,base:main,
     review_generation_id:active.generation_id,prior:head,head:successor,tree:successor_tree,
-    attempt_id:successor_id,task_version:10,review_id:successor_review_id,report_digest:successor_digest,
+    attempt_id:successor_id,task_version:version,review_id:successor_review_id,report_digest:successor_digest,
     implementation_session:attempt_session,verifier_session:result.session_id};
+  const github={samePullSource:async input=>({repository,pr_number:input.pr_number,branch:input.branch,
+    head_sha:input.prior,base_sha:input.base,proof_branch:input.proof_branch,proof_head:input.candidate,proof_tree:input.tree}),
+    repairDiffAllowed:async (prior,candidate,paths)=>prior===head&&candidate===successor&&paths.join(',')==='src/item.mjs'};
   const reserve=(overrides={})=>reserveCurrentGeneration({db,owner,namespace,run,history:[seed,active],policy,grant,now,review,
-    expected_generation:active.generation_id,event_id:uuid(),...overrides});
+    expected_generation:active.generation_id,event_id:uuid(),github,active:async()=>true,...overrides});
+  assert.equal(await reserve({github:{...github,repairDiffAllowed:async()=>false}}),null);
+  assert.equal(await reserve({active:async()=>false}),null);
   assert.equal(await reserve({review:{...review,report_digest:'8'.repeat(64)}}),null);
   sqlite.prepare('UPDATE verifier_reviews SET cancelled_at=1000 WHERE id=?').run(successor_review_id);
   assert.equal(await reserve(),null);

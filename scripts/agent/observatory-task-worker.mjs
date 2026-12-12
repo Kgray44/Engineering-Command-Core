@@ -1486,7 +1486,7 @@ async function main(configPath) {
     nextPulse = Date.now() + 15_000;
     pulseRequest = observations.call({
       request: { op:'worker_pulse', worker_id:workerId, worker_state:state,
-        conversation_continuation:appServer, ...(scope ? { task_ids:scope } : {}) },
+        conversation_continuation:appServer,supports_delivery_generations:appServer, ...(scope ? { task_ids:scope } : {}) },
       worker_key:credential, ...(verification ? { verification } : {}),
     },tool).catch(() => { /* An unavailable observation must not block claims or leases. */ })
       .finally(() => { pulseRequest = undefined; });
@@ -1530,7 +1530,7 @@ async function main(configPath) {
   }
   const claimNext=createLocalClaimDispatch({send,signal,makeRequest:()=>{
     const recoveryKey=appServer?randomBytes(32).toString('hex'):undefined;
-    return {recoveryKey,request:{op:'claim',operation_id:randomUUID(),worker_id:workerId,conversation_continuation:appServer,
+    return {recoveryKey,request:{op:'claim',operation_id:randomUUID(),worker_id:workerId,conversation_continuation:appServer,supports_delivery_generations:appServer,
       ...(appServer?{execution_selectors:true}:{}),
       ...(recoveryKey?{recovery_commitment:createHash('sha256').update(recoveryKey).digest('hex')}:{}),
       live_addenda:appServer,separate_execution_notes:true,...(scope?{task_ids:scope}:{})}};

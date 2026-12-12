@@ -30,6 +30,10 @@ export async function appendGenerationEvent({db,owner,namespace,repository,integ
         AND v.repository=? AND v.id=? AND v.task_version=p.version AND v.attempt_id=? AND v.revision=?
         AND v.state='passed' AND v.cancelled_at IS NULL AND v.diagnostic_request_id IS NULL AND v.report_digest=?
         AND json_extract(v.report,'$.outcome')='passed' AND json_extract(v.report,'$.tree')=?
+        AND json_extract(v.report,'$.session_id')<>json_extract(p.engine,'$.attempts[#-1].session_id')
+        AND json_extract(v.snapshot,'$.implementation_session')=json_extract(p.engine,'$.attempts[#-1].session_id')
+        AND json_extract(v.snapshot,'$.spec_version')=json_extract(p.engine,'$.attempts[#-1].spec_version')
+        AND json_extract(v.snapshot,'$.base_revision')=json_extract(p.engine,'$.attempts[#-1].revision')
         AND json_extract(v.snapshot,'$.purpose')='full' AND json_extract(v.snapshot,'$.delivery_generation_id')=?
         AND json_extract(v.snapshot,'$.published_binding.integration_id')=i.id
         AND json_extract(v.snapshot,'$.published_binding.pr_number')=i.pr_number
@@ -57,9 +61,18 @@ export async function appendGenerationEvent({db,owner,namespace,repository,integ
 // returned a new receipt. A late result uses the existing readback path, not
 // an unrelated replacement reservation. No production worker consumes this
 // until it can create and install the generation-scoped review snapshot.
-export async function reserveCurrentGeneration({db,owner,namespace,run,history,policy,grant,now,review,expected_generation,event_id}) {
+export async function reserveCurrentGeneration({db,owner,namespace,run,history,policy,grant,now,review,expected_generation,event_id,
+  github,active}) {
   const event=reserveGenerationAdvance({run,history,policy,grant,now,review,expected_generation,event_id});
-  return event&&await appendGenerationEvent({db,owner,namespace,repository:run.repository,integration_id:run.id,
+  if(!event||!github?.samePullSource||!github?.repairDiffAllowed||typeof active!=='function')return null;
+  const observation=await github.samePullSource({integration_id:run.id,pr_number:run.pr_number,branch:run.published_branch,
+    prior:event.previous_head,candidate:event.head,tree:event.tree,base:event.base_stop,proof_branch:event.proof_branch,
+    repair_id:event.attempt_id.slice(8),lane_ruleset_id:event.lane_ruleset_id});
+  if(!observation||observation.repository!==event.repository||observation.pr_number!==event.pr_number||
+    observation.branch!==event.branch||observation.head_sha!==event.previous_head||observation.base_sha!==event.base_stop||
+    observation.proof_branch!==event.proof_branch||observation.proof_head!==event.head||observation.proof_tree!==event.tree||
+    !await github.repairDiffAllowed(event.previous_head,event.head,event.paths)||!await active())return null;
+  return await appendGenerationEvent({db,owner,namespace,repository:run.repository,integration_id:run.id,
     expected_version:run.version,expected_head:run.head_sha,previous_event_id:event.opening_event_id,
     strict_reservation:true,event:{...event,reserved_at:now}});
 }

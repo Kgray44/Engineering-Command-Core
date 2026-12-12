@@ -687,6 +687,7 @@ function claimPayload(task,lifecycle,attempt,separateNotes) {
   return {
     task: separateNotes || !feedback.length ? task : {...task, objective:[task.objective, ...feedback].join('\n\n')},
     attempt:exposeAttempt(attempt), lease:attempt.lease,
+    ...(lifecycle.delivery_generation_id?{delivery_generation_id:lifecycle.delivery_generation_id}:{}),
     ...(interrupted ? {interrupted_checkout:{attempt_id:interrupted.id,
       recovery_commitment:interrupted.recovery_commitment,branch:interrupted.branch}} : {}),
     ...(separateNotes && feedback.length ? { execution_notes:feedback } : {}),
@@ -975,6 +976,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
         return !blockedTasks.has(row.task_id)&&
           (!(lifecycle.execution_model||lifecycle.execution_thinking)||body.execution_selectors===true)&&
           (!needsContinuation(lifecycle)||body.conversation_continuation===true)&&
+          (!lifecycle.delivery_generation_id||body.supports_delivery_generations===true)&&
           waitState(record(row),lifecycle,rows,now).state==='ready';
       })
       .sort((a, b) => priorities.indexOf(b.priority) - priorities.indexOf(a.priority) ||

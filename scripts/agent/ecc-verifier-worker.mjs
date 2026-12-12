@@ -364,7 +364,7 @@ export async function runVerifierCycle({store,transport,resolveWorkspace,execute
   }
   if(record.phase==='claim') {
     await ping(false);
-    const {claim}=await retryVerifierPoll('claim',()=>transport({op:'claim',receipt:record.receipt,...worker,...(supportsCustody?{supports_custody:true}:{})}));
+    const {claim}=await retryVerifierPoll('claim',()=>transport({op:'claim',receipt:record.receipt,...worker,supports_delivery_generations:true,...(supportsCustody?{supports_custody:true}:{})}));
     if(!claim) {
       await save({...record,phase:'idle'});
       return {status:'idle'};
@@ -431,7 +431,8 @@ export async function runVerifierCycle({store,transport,resolveWorkspace,execute
   }
   if(record.phase==='report') {
     await flush();
-    const response=await durableMutation({op:'report',id:record.claim.id,receipt:record.receipt,report:record.report});
+    const response=await durableMutation({op:'report',id:record.claim.id,receipt:record.receipt,report:record.report,
+      ...(record.claim.delivery_generation_id?worker:{})});
     if(!response)return {status:'receipt_deferred',claim_id:record.claim.id};
     if(response.expired){
       const claim_id=record.claim.id;

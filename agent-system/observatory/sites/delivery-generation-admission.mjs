@@ -47,3 +47,32 @@ export async function generationAdmission({query,owner,namespace,repository,task
   if(!event||JSON.stringify(event.native_jobs)!==JSON.stringify(repair.jobs))return null;
   return {...event,previous_review_id:old.review_id,previous_report_digest:pinned.report_digest};
 }
+
+// Builds review context only from the currently open native CI generation.
+// Older receipts stay in the Task history and may never masquerade as the
+// trigger for this generation's candidate.
+export async function generationReviewContext({query,owner,namespace,repository,task,engine,attempt,policyId,grant,now}) {
+  const generation=engine.delivery_generation_id;
+  if(!generation||!policyId||grant?.task_id!==task.id||grant.repository!==repository||grant.expires_at<=now)return null;
+  const selected=await query(`SELECT h.record AS generation,i.record AS integration FROM delivery_generation_events h
+    JOIN integration_runs i ON i.owner_id=h.owner_id AND i.namespace=h.namespace AND i.id=h.integration_id
+    WHERE h.owner_id=? AND h.namespace=? AND h.repository=? AND h.task_id=? AND h.generation_id=? AND h.kind='generation_opened'
+      AND NOT EXISTS(SELECT 1 FROM delivery_generation_events n WHERE n.owner_id=h.owner_id AND n.namespace=h.namespace
+        AND n.repository=h.repository AND n.integration_id=h.integration_id AND n.ordinal>h.ordinal)
+      AND i.task_id=h.task_id AND i.state='blocked' AND COALESCE(json_extract(i.record,'$.stopped'),0)=0`,
+    owner,namespace,repository,task.id,generation).first();
+  if(!selected)return null;
+  const opened=JSON.parse(selected.generation), run=JSON.parse(selected.integration), prior=engine.attempts.at(-2);
+  if(opened.policy_id!==policyId||opened.lane_ruleset_id!==grant.lane_ruleset_id||attempt.spec_version!==grant.spec_version||
+    !prior||prior.state!=='checkpointed'||prior.id!==opened.previous_attempt||prior.candidate_revision!==opened.previous_head||
+    attempt.revision!==prior.candidate_revision||prior.session_id!==attempt.session_id||prior.branch!==attempt.branch||
+    run.id!==opened.integration_id||run.pr_number!==opened.pr_number||run.repository!==repository||
+    run.head_sha!==opened.previous_head||run.same_pull_lane?.ruleset_id!==opened.lane_ruleset_id||
+    run.same_pull_advance?.status!=='observed'||run.same_pull_advance.base!==opened.base_stop||run.same_pull_advance.tree!==opened.previous_tree||
+    run.reviewed_source?.attempt_id!==opened.previous_attempt||run.reviewed_source?.task_version!==opened.previous_task_version||
+    !Array.isArray(opened.paths)||!Array.isArray(opened.native_jobs))return null;
+  return {delivery_generation_id:generation,repair_count:opened.spent,continuation_scope:'not_configured',
+    published_binding:{integration_id:run.id,pr_number:run.pr_number,head_sha:run.head_sha,base_sha:opened.base_stop,lane_ruleset_id:opened.lane_ruleset_id},
+    ci_source_repair:{integration_id:run.id,pr_number:run.pr_number,base_sha:opened.base_stop,revision:opened.previous_head,
+      paths:opened.paths,source_attempt_id:prior.id,jobs:opened.native_jobs}};
+}
