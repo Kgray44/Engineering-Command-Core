@@ -672,7 +672,7 @@ test('idle/proposed claims expose only a bounded phase and safe provider class o
   const msg={op:'claim',receipt:crypto.randomUUID(),worker_id:crypto.randomUUID(),supports_custody:true,
     supports_completion_review:true,supports_staged_reviews:true,supports_delivery_generations:true};
   assert.deepEqual(await run(msg,'worker',1000,options),{status:200,body:{claim:null}});
-  for(const [needle,phase] of [["SET interrupted_at=?",'expired_sweep'],["SELECT p.task_id,p.engine FROM verifier_policies",'eligible_list'],["SET state='active',receipt=?",'queue_reservation']]){
+  for(const [needle,phase] of [["SET interrupted_at=?",'expired_sweep'],["WITH eligible_purposes AS MATERIALIZED",'eligible_list'],["SET state='active',receipt=?",'queue_reservation']]){
     let hit=0;
     const failing={prepare(sql){
       if(sql.includes(needle)){
@@ -689,7 +689,7 @@ test('idle/proposed claims expose only a bounded phase and safe provider class o
     assert.doesNotMatch(JSON.stringify(result),/secret_fixture_identifier|SELECT|UPDATE/);
   }
   const failing={prepare(sql){
-    if(sql.includes("SELECT p.task_id,p.engine FROM verifier_policies"))
+    if(sql.includes("WITH eligible_purposes AS MATERIALIZED"))
       throw Object.assign(Error('opaque provider error; confidential SQL not returned'),{code:'D1_ERROR'});
     return db.prepare(sql);
   }};
@@ -735,7 +735,7 @@ test('eligible Verifier scan prepares one exact publication predicate for both d
     {reviewDeliveryAccess:stagedAccess})).status,200);
   const scans=[];
   const capture={prepare(sql){
-    if(sql.includes('SELECT p.task_id,p.engine FROM verifier_policies')) scans.push(sql);
+    if(sql.includes('WITH eligible_purposes AS MATERIALIZED')) scans.push(sql);
     return db.prepare(sql);
   }};
   const result=await run({op:'claim',receipt:crypto.randomUUID(),worker_id:crypto.randomUUID(),supports_custody:true,
@@ -743,6 +743,8 @@ test('eligible Verifier scan prepares one exact publication predicate for both d
     {db:capture,reviewDeliveryAccess:stagedAccess,taskValidate:()=>true});
   assert.deepEqual(result,{status:200,body:{claim:null}});
   assert.equal(scans.length,1);
+  assert.match(scans[0],/^WITH eligible_purposes AS MATERIALIZED[\s\S]*SELECT 1 FROM integration_runs i[\s\S]*FROM eligible_purposes e[\s\S]*WHERE NOT EXISTS \(SELECT 1 FROM verifier_reviews v/,
+    'compute the exact publication purpose before the review anti-join');
   assert.equal([...scans[0].matchAll(/SELECT 1 FROM integration_runs i/g)].length,1,
     'the deeply nested publication predicate must not be compiled twice');
 });
@@ -756,9 +758,9 @@ test('scoped worker can isolate an opaque eligible-list rejection without report
   let steps=0,reservations=0;
   const failing={prepare(sql){
     if(sql.includes("SET state='active',receipt=?")) reservations++;
-    if(sql.includes('/* ecc_eligible_probe') || sql.includes('SELECT p.task_id,p.engine FROM verifier_policies')){
+    if(sql.includes('/* ecc_eligible_probe') || sql.includes('WITH eligible_purposes AS MATERIALIZED')){
       if(sql.includes('/* ecc_eligible_probe')) steps++;
-      if(sql.includes('ecc_eligible_probe:publication_plan') || sql.includes('SELECT p.task_id,p.engine FROM verifier_policies'))
+      if(sql.includes('ecc_eligible_probe:publication_plan') || sql.includes('WITH eligible_purposes AS MATERIALIZED'))
         throw Error('provider refused restricted SQL containing sensitive fixture data');
     }
     return db.prepare(sql);
