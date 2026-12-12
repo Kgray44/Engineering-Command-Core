@@ -8,7 +8,8 @@ const object=properties=>({type:'object',properties,required:Object.keys(propert
 const keyPointLimit=220;
 const sectionBodyLimit=620;
 const sectionPointLimit=300;
-export const chatHistory=list(object({question:text(420,1),reply:text(380)}),3);
+export const chatHistory=list({...object({question:text(420,1),reply:text(380),
+  taskIds:list({type:'string',pattern:'^task_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$'},6)}),required:['question','reply']},3);
 export const chatOutput=object({
   title:text(120),
   answer:text(520,1),
@@ -40,6 +41,7 @@ export const chatPrompt='Use conversation only to resolve what the current quest
   'If a user refers to a failure or problem, name the recorded problem and keep different failures separate. If the records do not identify a unique problem, say so and ask which one. '+
   'For a Verifier run, explain its exact recorded outcome, blocked objective, and stated reason. Externally blocked is an incomplete assessment; report any independently passed or failed objectives separately and do not infer Task acceptance or release authority. If the record does not identify a cause, say so. '+
   'When running-work evidence is supplied, account for task execution, Verifier runs, delivery operations and GitHub CI separately. Name concrete active work when records identify it. Queued or waiting work is separate. Treat stale or unavailable CI as uncertain and do not add counts across categories as if all records were unrelated. '+
+  'When visualEvidence is supplied, add context the visualization does not already show. For a brief activity answer, the interface shows the groups, counts and named work directly. For Task failures, use the recorded failure message if present and distinguish reported symptoms from root cause. '+
   'For worker activity, report recorded Task assignments separately from heartbeats. An available heartbeat does not establish that a worker is idle. Use the recorded Task and worker identifiers to name assignments. If an executing Task has no recorded worker identity, say so without inferring which worker owns it. '+
   'If a user asks whether it occurred before, say whether there is a named historical match. Missing history does not prove it never happened. '+
   'Use blockerScope to identify whether blockers refer to a selected project and its subprojects or the workspace. Distinguish blocked tasks from an unmet acceptance decision. Name the relevant verifying or blocked task and its subproject when those rows are present. Say if no project is selected and never guess which one the user means. '+
@@ -57,6 +59,12 @@ function priorFailureQuestion(history) {
 
 export function needsFailureContext({question,history=[],taskId,projectId,verifierRunId}) {
   return !taskId&&!projectId&&!verifierRunId&&bareFailureReference.test(question.trim())&&!priorFailureQuestion(history);
+}
+
+export function failureFollowupScope(subject) {
+  if(subject.taskId||subject.verifierRunId) return null;
+  const taskIds=subject.history?.at(-1)?.taskIds??[];
+  return taskIds.length||subject.workspaceView==='tasks'?{kind:'task-failures',taskIds,projectId:subject.projectId}:null;
 }
 
 export function isPlanningFollowup(question) {
@@ -196,9 +204,11 @@ export function presentChatSources(prepared) {
 }
 
 export function uniqueChatSources(sources,prepared,projection=false) {
-  const seen=new Set();
+  const unique=new Map();
   const records=projection?new Map(prepared.input.evidence.map(({id,record})=>[id,record])):null;
-  return sources.filter(({id,type,canonicalId})=>{
+  const aliases=new Set(prepared.visual?.groups?.flatMap(group=>group.items.map(item=>item.source)));
+  for(const source of sources) {
+    const {id,type,canonicalId}=source;
     const record=records?.get(id);
     let key=type+':'+canonicalId;
     if(type==='planning-document') key=planningDocumentHref(canonicalId,prepared.documentLocations?.[id])??key;
@@ -208,10 +218,10 @@ export function uniqueChatSources(sources,prepared,projection=false) {
       else if(record?.kind==='verified') key='verifier:'+record.subject;
       else if(/^task_[a-f0-9-]{36}$/i.test(record?.subject??'')) key='task:'+record.subject;
     }
-    if(seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+    const previous=unique.get(key);
+    if(!previous||aliases.has(id)&&!aliases.has(previous.id)) unique.set(key,source);
+  }
+  return [...unique.values()];
 }
 
 export function presentChangedAnswer(presentation, before, after) {
@@ -233,6 +243,7 @@ export function presentChangedAnswer(presentation, before, after) {
 
 export function presentChat(value,prepared) {
   if(prepared.notice) return {...prepared.notice,metrics:[],sources:[]};
+  const visual=directVisual(prepared);
   const metrics=prepared.input.allowCards===false?[]
     :prepared.summary?.metrics??prepared.input.metrics.filter(metric=>value.metricIds.includes(metric.id));
   const sources=presentChatSources(prepared);
@@ -249,7 +260,16 @@ export function presentChat(value,prepared) {
       points:section.points.map(point=>completeDetail(point,sectionPointLimit)).filter(Boolean),
     })).filter(section=>section.heading&&(section.body||section.points.length))}:{}),
   };
-  return {heading:prepared.heading??conciseHeading(visibleChatText(value.title)),reply,metrics,sources};
+  const activityOnly=visual?.kind==='activity'&&prepared.input.responseDepth==='brief'&&prepared.activityOnly;
+  const answer=prepared.failureChoice?prepared.recordedReply.reply
+    :activityOnly?{...reply,answer:'',keyPoints:[],nextStep:''}:reply;
+  return {heading:(prepared.failureChoice?prepared.recordedReply.heading:prepared.heading)??conciseHeading(visibleChatText(value.title)),reply:answer,
+    metrics:visual?.kind==='activity'||visual?.kind==='outcomes'?[]:metrics,sources,...(visual&&{visual})};
+}
+
+function directVisual(prepared) {
+  return /\b(?:in (?:one|a single) sentence|just the (?:count|number|answer))\b/i.test(prepared.input.question)
+    ?null:prepared.visual;
 }
 
 export function acceptChat(value,prepared,refs) {
@@ -258,5 +278,6 @@ export function acceptChat(value,prepared,refs) {
 }
 
 export function safeChatHistory(history=[]) {
-  return history.map(({question,reply})=>({question:redactText(question),reply:visibleChatText(redactText(reply))}));
+  return history.map(({question,reply,taskIds})=>({question:redactText(question),reply:visibleChatText(redactText(reply)),
+    ...(taskIds?.length?{taskIds:[...new Set(taskIds)]}:{})}));
 }
