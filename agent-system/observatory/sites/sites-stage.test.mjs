@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { applyMigrations, openPartition } from './sqlite-runtime.mjs';
 import { createSitesStage } from './sites-stage.mjs';
+import { mintLandedObservation } from './landed-observation.mjs';
 
 const applications = [
   { id: 'aetherwake', name: 'Aetherwake', repository: 'Kgray44/Aetherwake', origin: 'https://aetherwake.test.chatgpt.site', binding: 'AW' },
@@ -64,4 +65,45 @@ test('two private Sites share an engine and keep durable Projects in distinct da
   assert.equal((await call(0, '/api/projects', undefined, '', { 'x-ecc-bridge-key': 'f'.repeat(64) })).status, 403);
   assert.equal(parts[0].sqlite.prepare('SELECT COUNT(*) AS count FROM projects').get().count, 1);
   assert.equal(parts[1].sqlite.prepare('SELECT COUNT(*) AS count FROM projects').get().count, 1);
+
+  const landedRoute='/api/landed-ci/v1';
+  const operations=applications.map(({repository},index)=>{
+    const {sqlite}=parts[index];
+    const makeId=()=>crypto.randomUUID();
+    const id=makeId(), task_id='task_'+makeId(), attempt_id='attempt_'+makeId();
+    const [head,tree,parent,landed]=['1','2','3','4'].map(digit=>digit.repeat(40));
+    const now=Date.now(), at=new Date(now).toISOString();
+    const task={id:task_id,attempt_id,head_sha:head,tree_sha:tree,parent_sha:parent,branch:'codex/stage-fixture'};
+    const run={id,repository,state:'merged',version:1,target:'main',task,head_sha:head,pr_number:42,
+      policy:{approval:'verified_delivery_defaults'},evidence:{state:'merged',pr_number:42,observed_head:head,tree_sha:tree,merged_sha:landed},
+      merge_attempt:{id:makeId(),head_sha:head,base_sha:parent,status:'merged',checks:[{context:'verification',app:1}]},
+      landed_ci:{state:'passed',head:landed,tree,runs:[19]}};
+    run.landed_observation=mintLandedObservation({run,repository,taskVersion:1,now});
+    const recorded={repository,owner_acceptance:'not_reviewed'};
+    const engine={attempts:[{id:attempt_id,candidate_revision:head}],event:{operation_id:makeId()}};
+    sqlite.prepare('INSERT INTO proposals(owner_id,namespace,task_id,created_at,record,engine,version) VALUES (?,?,?,?,?,?,1)')
+      .run('ecc-stage-owner','live',task_id,at,JSON.stringify(recorded),JSON.stringify(engine));
+    sqlite.prepare(`INSERT INTO integration_runs(owner_id,namespace,id,task_id,task_attempt_id,head_sha,pr_number,state,version,updated_at,record,event)
+      VALUES (?,?,?,?,?,?,?,?,1,?,?,?)`).run('ecc-stage-owner','live',id,task_id,attempt_id,head,42,'merged',at,JSON.stringify(run),
+      JSON.stringify({operation_id:makeId(),kind:'landed_ci_observed',at,head_sha:head,pr_number:42}));
+    return {integration_id:id,operation_id:makeId()};
+  });
+  envs[0].AW_ECC_LANDED_RECEIPT_COLLECTION_ENABLED='true';
+  assert.equal((await call(1,landedRoute,operations[1])).status,403);
+  envs[0].VW_ECC_LANDED_RECEIPT_COLLECTION_ENABLED='true';
+  assert.equal((await call(1,'/mcp',operations[1])).status,404);
+  for(const index of [0,1]) {
+    const receipt=await call(index,landedRoute,operations[index]);
+    assert.equal(receipt.status,200);
+    assert.deepEqual(await receipt.json(),{state:'passed',replayed:true});
+    assert.equal((await call(index,landedRoute,operations[1-index])).status,404);
+    assert.equal((await call(index,landedRoute)).status,405);
+    assert.equal((await call(index,landedRoute,operations[index],envs[1-index].ECC_SITE_OWNER_ID)).status,403);
+    assert.equal((await call(index,landedRoute,operations[index],undefined,{'x-observatory-verification':crypto.randomUUID()})).status,403);
+    assert.equal((await call(index,landedRoute,{...operations[index],application_id:applications[1-index].id})).status,400);
+  }
+  const crossed=new Request(applications[1].origin+landedRoute,{method:'POST',headers:{
+    'content-type':'application/json',origin:applications[0].origin,'oai-authenticated-user-id':envs[1].ECC_SITE_OWNER_ID,
+  },body:JSON.stringify(operations[1])});
+  assert.equal((await sites[1].fetch(crossed,envs[1])).status,403);
 });
