@@ -1,3 +1,4 @@
+import {verifierCleanupEligibility} from './verifier-cleanup-eligibility.mjs';
 import {generationReviewContext} from './delivery-generation-admission.mjs';
 import {initialPublicationPaths} from './initial-publication-scope.mjs';
 import { taskOperation } from './task-engine.mjs';
@@ -210,6 +211,10 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
     case 'heartbeat':
     case 'interrupt':
       return verifierTelemetryOperation({db,args,body,access,now,sourceCurrent});
+    case 'cleanup_eligibility': {
+      if (access!=='worker'||namespace!=='live') return fail(403,'Live Verifier worker access required');
+      return ok(await verifierCleanupEligibility({db,owner,namespace,repository,body}));
+    }
     case 'list': {
       if (access!=='owner') return fail(403,'Verifier owner access required');
       const {results}=await q(`${select} WHERE ${whereScope} ORDER BY updated_at DESC,id LIMIT ?`,...args,maxRows).all();

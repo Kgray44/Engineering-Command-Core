@@ -27,17 +27,18 @@ test('trace requires an independent completed native session and real non-overla
 
 test('lost result response replays identical report without launching another review',async()=>{
   const {runVerifierCycle}=await import('./ecc-verifier-worker.mjs');
-  let record, launches=0, sends=0;
+  let record, launches=0, sends=0, released=0;
   const store={load:async()=>record,save:async value=>{record=structuredClone(value);}};
   const claim={id:'review',task_id:'task',repository:'owner/repo'};
   const transport=async body=>{
     if(body.op==='claim') return {claim};
     sends++;
+    assert.equal(released,1,'checkout lock released before network mutation');
     if(sends===1) throw Error('lost report response');
     assert.deepEqual(body.report,{outcome:'passed'});
     return {review:{state:'passed'}};
   };
-  const options={store,transport,resolveWorkspace:async()=>'/tmp/pin',execute:async()=>{launches++;return {outcome:'passed'};}};
+  const options={store,transport,releaseWorkspace:async()=>{released++;},resolveWorkspace:async()=>'/tmp/pin',execute:async()=>{launches++;return {outcome:'passed'};}};
   await assert.rejects(runVerifierCycle(options),/lost report/);
   assert.equal(record.phase,'report');
   assert.equal((await runVerifierCycle(options)).review.state,'passed');
@@ -453,4 +454,36 @@ test('legacy worker behavior remains compatible with a server advertising storag
   assert.equal(state.phase,'admitted');
   assert.equal(requests.some(op=>op==='storage_wait'),false);
   assert.equal(requests.includes('heartbeat'),true);
+});
+
+test('the housekeeping slot continues during a durable capacity wait, never during receipt replay or an active checkout',async()=>{
+  const {runVerifierCleanupSlot}=await import('./ecc-verifier-cli.mjs');
+  const now=1_000_000;
+  const calls=[];
+  const run=(status,more={})=>runVerifierCleanupSlot({mode:'audit',status,now,
+    readCheckpoint:async()=>({checked_at:now-900_000,cursor:'a'.repeat(40)}),
+    saveCheckpoint:async value=>calls.push(['checkpoint',value]),
+    sweep:async options=>{calls.push(['sweep',options]);return {status:'legacy_only',cursor:'b'.repeat(40)};},...more});
+  for(const status of ['reported','receipt_deferred','workspace_storage_denied','reconciliation_required'])
+    assert.equal(await run(status),null);
+  assert.equal(await run('workspace_storage_wait',{checkoutInUse:true}),null);
+  assert.equal(await run('workspace_storage_wait',{mode:'off'}),null);
+  assert.equal(await run('idle',{readCheckpoint:async()=>({checked_at:now-1})}),null);
+  assert.equal(calls.length,0);
+  assert.deepEqual(await run('workspace_storage_wait'),{status:'legacy_only',cursor:'b'.repeat(40)});
+  assert.deepEqual(calls,[['sweep',{apply:false,cursor:'a'.repeat(40)}],
+    ['checkpoint',{status:'legacy_only',cursor:'b'.repeat(40),checked_at:now,trigger:'workspace_storage_wait'}]]);
+});
+
+test('cleanup defaults ON only for isolated Windows D: custody and supports an explicit dry run or opt-out', async () => {
+  const {resolveVerifierCleanupMode} = await import('./ecc-verifier-cli.mjs');
+  const choose = (mode, supported = true) => resolveVerifierCleanupMode(mode, supported);
+  assert.equal(choose(undefined), 'apply');
+  assert.equal(choose('audit'), 'audit');
+  assert.equal(choose('off'), 'off');
+  assert.equal(choose(undefined, false), 'off');
+  assert.equal(choose('off', false), 'off');
+  assert.throws(() => choose('apply', false), /isolated D:/);
+  assert.throws(() => choose('audit', false), /isolated D:/);
+  assert.throws(() => choose('on'), /Invalid verifier cleanup mode/);
 });

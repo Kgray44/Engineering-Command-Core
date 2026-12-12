@@ -322,3 +322,17 @@ The deployment is separately authorized with `OBSERVATORY_AUTOMATIC_DELIVERY_OWN
 Set the repository-scoped OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE to a JSON array of one or two exact Task IDs for a controlled rollout. An absent or invalid scope permits no scheduled writes. The explicit value all permits eligible Tasks across that repository only and should be set only after production qualification; the accepted-at cutoff, independent review, per-feature preferences and GitHub protection still apply.
 
 For retained local candidates, enable the existing candidate-transfer mechanism and configure the scheduler with ECC_DELIVERY_CHECKOUT_ROOT, ECC_DELIVERY_TRUSTED_GIT, and a separate ECC_DELIVERY_TRANSFER_TOKEN. For the scoped independent-Verifier VoyageWright lane on a linked checkout, point the dedicated delivery worker’s `ECC_DELIVERY_VERIFIER_CUSTODY_ROOT` at the trusted local Verifier’s `ECC_VERIFIER_WORKSPACES`, isolated from the delivery scratch and implementation roots. Grant the delivery process read-only access there. It can publish only an exact sealed Task, attempt, commit, base and tree; it never adopts the linked checkout. A successful merge is not deployment or physical acceptance; the worker separately observes exact landed-tree CI on main. Independent source-repair enrollment is separate. Leave write credentials unset until the worker and the repository’s exact native CI checks are qualified.
+
+### Verifier checkout cleanup
+
+Automatic deletion defaults on for managed Verifier snapshots on a supported Windows
+worker with isolated D: custody and state. Set **ECC_VERIFIER_CLEANUP_MODE=audit**
+to report what would be removed, or **ECC_VERIFIER_CLEANUP_MODE=off** to disable it.
+Unsupported layouts default off; explicitly asking to enable cleanup there fails closed.
+Switching off pauses deletion without forgetting new managed snapshots.
+
+ECC only deletes a clean, unused, managed snapshot after the Task is marked complete,
+independent review passed for that exact candidate, and its Git tree has verified
+GitHub PR, protected-main, and successful post-merge CI evidence. An open PR, an
+unmerged or failed Task, or a stale/superseded receipt does not qualify. Legacy
+snapshots and implementation checkouts are not removed by this Verifier policy.

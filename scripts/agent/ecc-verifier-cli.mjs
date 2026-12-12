@@ -6,11 +6,34 @@ import {fileURLToPath} from 'node:url';
 import {openCommandCoreStageConnector} from './command-core-stage-connector.mjs';
 import {atomicWriteFile} from './ecc-cloud-worker-fs.mjs';
 import {runVerifierCycle,retryVerifierPoll,verifierDiscoveryAdmission,verifierFailureClass} from './ecc-verifier-worker.mjs';
-import {prepareVerifierCustody,verifierCustodyBudget,verifierStorageReady} from './ecc-verifier-custody.mjs';
+import {acquireVerifierCustodyUse,prepareVerifierCustody,sweepVerifierCustody,verifierCustodyBudget,verifierStorageReady} from './ecc-verifier-custody.mjs';
 import {isolatedVerifierScratch} from './ecc-verifier-scratch.mjs';
 
 const repos={aetherwake:'Kgray44/Aetherwake',voyagewright:'Kgray44/treasurehuntSoT'};
 const taskPattern=/^task_[0-9a-f-]{36}$/;
+
+
+export function resolveVerifierCleanupMode(configured,supported) {
+  const mode=configured??(supported?'apply':'off');
+  if(!['off','audit','apply'].includes(mode)) throw Error('Invalid verifier cleanup mode');
+  if(mode!=='off'&&!supported) throw Error('Verifier cleanup requires isolated D: custody and supervisor state');
+  return mode;
+}
+
+export async function runVerifierCleanupSlot({mode,status,checkoutInUse,now=Date.now(),readCheckpoint,saveCheckpoint,sweep}) {
+  if(!['audit','apply'].includes(mode)||checkoutInUse||!['idle','workspace_storage_wait'].includes(status))
+    return null;
+  try {
+    const last=await readCheckpoint();
+    if(last&&(!Number.isSafeInteger(last.checked_at)||last.checked_at<0||
+        (last.cursor!=null&&!/^[a-f0-9]{40}$/.test(last.cursor))))
+      return {status:'held',reason:'cleanup_checkpoint_unavailable'};
+    if(last&&now-last.checked_at<15*60_000)return null;
+    const cleanup=await sweep({apply:mode==='apply',cursor:last?.cursor});
+    await saveCheckpoint({...cleanup,checked_at:now,trigger:status});
+    return cleanup;
+  } catch {return {status:'held',reason:'cleanup_checkpoint_unavailable'};}
+}
 
 export async function runOnce(env=process.env) {
   const app=env.ECC_VERIFIER_APPLICATION;
@@ -40,9 +63,20 @@ export async function runOnce(env=process.env) {
   if(scratchRoot&&!isolatedVerifierScratch(await realpath(scratchRoot),[directory,workspaceRoot,...(implementationRoot?[await realpath(implementationRoot)]:[])]))
     throw Error('Verifier scratch cannot overlap review or implementation state');
   if (process.platform!=='win32'&&((await stat(directory)).mode&0o077)) throw Error('Verifier state directory must be private');
+  const cleanupSupported=Boolean(implementationRoot&&process.platform==='win32'&&
+    /^D:[\\/]/i.test(workspaceRoot)&&/^D:[\\/]/i.test(directory)&&
+    isolatedVerifierScratch(workspaceRoot,[directory,await realpath(implementationRoot)]));
+  const cleanupMode=resolveVerifierCleanupMode(env.ECC_VERIFIER_CLEANUP_MODE,cleanupSupported);
   const lockPath=join(directory,'supervisor.lock');
   const lock=await open(lockPath,'wx',0o600);
   const dataPath=join(directory,app+'-review.json');
+  let releaseCustody;
+  const releaseWorkspace=async()=>{
+    if(!releaseCustody)return;
+    const release=releaseCustody;
+    releaseCustody=undefined;
+    await release();
+  };
   try {
     const identityPath=join(directory,app+'-worker-id');
     let workerId;
@@ -78,7 +112,7 @@ export async function runOnce(env=process.env) {
     const result=await runVerifierCycle({
       ...(implementationRoot?{checkStorage:requiredBytes=>verifierStorageReady({targetRoot:workspaceRoot,
         systemDrive:env.SystemDrive,requiredBytes:BigInt(requiredBytes)})}:{}),
-      workerId,
+      workerId,releaseWorkspace,
       supportsCustody:Boolean(implementationRoot&&gitBin),
       storageScope:createHash('sha256').update(JSON.stringify([workspaceRoot,implementationRoot,registryPath,env.SystemDrive])).digest('hex'),
       store,
@@ -92,7 +126,9 @@ export async function runOnce(env=process.env) {
           const budget=Math.max(verifierCustodyBudget(claim.lease_until,now),
             app==='voyagewright'&&registryPath?verifierCustodyBudget(claim.lease_until,now,{largeVoyage:true}):0);
           if(budget<=0) return null;
+          releaseCustody=await acquireVerifierCustodyUse({targetRoot:workspaceRoot,application:app,repository:repos[app],claim,waitMs:Math.min(8000,budget)});
           const snapshot=await prepareVerifierCustody({sourceRoot:implementationRoot,targetRoot:workspaceRoot,
+            trackRetirement:cleanupSupported,
             gitBin,claim,application:app,repository:repos[app],registryPath,systemDrive:env.SystemDrive,
             signal:AbortSignal.timeout(budget),onDeferred,priorRequiredBytes});
           if(!snapshot) return null;
@@ -109,8 +145,17 @@ export async function runOnce(env=process.env) {
           timeoutMs:Math.min(20*60_000,Math.max(1000,Date.parse(claim.lease_until)-Date.now()-2000))};
       },
     });
-    return {status:result.status,review_id:result.review?.id??result.claim_id??null};
+    // A durable capacity wait runs no checkout. It must not prevent a bounded
+    // sweep of other eligible copies. Never sweep while this turn has custody.
+    const auditPath=join(directory,app+'-checkout-cleanup.json');
+    const cleanup=await runVerifierCleanupSlot({mode:cleanupMode,status:result.status,checkoutInUse:Boolean(releaseCustody),
+      readCheckpoint:()=>readFile(auditPath,'utf8').then(JSON.parse,error=>{if(error.code==='ENOENT')return null;throw error;}),
+      saveCheckpoint:value=>atomicWriteFile(auditPath,JSON.stringify(value)+'\n'),
+      sweep:slot=>sweepVerifierCustody({targetRoot:workspaceRoot,application:app,repository:repos[app],gitBin,...slot,
+        observe:request=>connector.call({request:{op:'cleanup_eligibility',...request}},'verifier_v1')})});
+    return {status:result.status,review_id:result.review?.id??result.claim_id??null,...(cleanup?{cleanup}:{})};
   } finally {
+    await releaseWorkspace().catch(()=>{});
     await lock.close();
     await rm(lockPath,{force:true});
   }
