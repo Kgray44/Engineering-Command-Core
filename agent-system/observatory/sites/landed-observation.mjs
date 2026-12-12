@@ -1,5 +1,8 @@
 import {observedAdvanceParent} from './landed-check-lineage.mjs';
 import {isRevision} from './github.mjs';
+import {githubAppRepositoryReader} from './github-app-reader.mjs';
+import {githubIntegration} from './github-integration.mjs';
+import {collectSentGenerationLanding} from './delivery-generation-merge.mjs';
 
 const id = x => typeof x==='string' && /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/.test(x);
 const taskId = x => typeof x==='string' && x.startsWith('task_') && id(x.slice(5));
@@ -39,6 +42,14 @@ export function mintLandedObservation({run,repository,taskVersion,now}) {
     checks:merge.checks.map(({context,app})=>({context,app:app??null})),issued_at:now,expires_at:now+maxAge};
 }
 
+export async function landedObservationReader({env,repository,fetcher}) {
+  const token=await githubAppRepositoryReader({issuer:env.ECC_GITHUB_CHECKS_APP_ID,
+    installation:env.ECC_GITHUB_CHECKS_INSTALLATION_ID,secret:env.ECC_GITHUB_CHECKS_APP_PEM,repository,fetcher})();
+  if(!token)return null;
+  const {inspect,inspectLanded}=githubIntegration(fetcher,token,null,null,repository);
+  return {inspect,inspectLanded};
+}
+
 export async function collectLandedObservation({db,owner,namespace,repository,body,read,clock=Date.now,enabled}) {
   const result=(status,data)=>({status,body:data});
   if(!enabled||!owner||namespace!=='live'||!scopeRepo(repository))return result(403,{error:'Landed observation unavailable'});
@@ -55,7 +66,11 @@ export async function collectLandedObservation({db,owner,namespace,repository,bo
       AND json_extract(r.record,'$.landed_observation.head')=r.head_sha
       AND json_extract(r.record,'$.landed_observation.pr')=r.pr_number`,
     owner,namespace,body.integration_id,repository,repository).first();
-  if(!row)return result(404,{error:'No current prospective landed observation'});
+  if (!row) {
+    const generation=await collectSentGenerationLanding({db,owner,namespace,repository,
+      integrationId:body.integration_id,operation_id:body.operation_id,read,clock});
+    return generation?result(200,generation):result(404,{error:'No current prospective landed observation'});
+  }
   const run=JSON.parse(row.record), grant=run.landed_observation, now=clock();
   if(!Number.isSafeInteger(now)||!Number.isSafeInteger(grant.issued_at)||grant.issued_at>now||grant.expires_at<=now||
     !exact(grant,mintLandedObservation({run,repository,now:grant.issued_at,taskVersion:row.task_version})))
