@@ -352,7 +352,8 @@ test('Ask gives lookalike Task links distinct visible labels', ()=>{
     'Sensor readiness: Final checks — continuation','Capture workflow: Software qualification'];
   const sources=titles.map((_title,index)=>({id:'s'+index,type:'task',canonicalId:'task_'+crypto.randomUUID()}));
   const evidence=titles.map((title,index)=>({id:sources[index].id,record:{title,state:'failed'}}));
-  const [{items}]=askVisual('task-failures',{},evidence,sources).groups;
+  const visual=askVisual('task-failures',{},evidence,sources);
+  const [{items}]=redactPayload(visual,0,false).groups;
   assert.deepEqual(items.map(item=>item.title),[...titles.slice(0,3),'Capture workflow']);
   assert.notEqual(items[1].description,items[2].description);
   assert.equal(items[3].description,'Software qualification');
