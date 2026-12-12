@@ -777,3 +777,122 @@ test('scoped worker can isolate an opaque eligible-list rejection without report
   assert.equal(steps,4);
   assert.equal(reservations,0);
 });
+
+// A capacity stop does not spend the one crash recovery or extend policy.
+test('storage wait parks and resumes the same scoped review and retains crash recovery',async t=>{
+  const {run,sqlite}=fixture(t);
+  const worker_id=crypto.randomUUID(),receipt=crypto.randomUUID(),profile='d'.repeat(64);
+  const duration=45*60_000, expires_at=3*duration+5000;
+  assert.equal((await run({op:'policy',task_id,mode:'independent',model:'gpt-6.2-sol',thinking:'medium',expires_at})).status,200);
+  const {body:{claim}}=await run({op:'claim',receipt,worker_id},'worker',1100);
+  assert.ok(claim);
+  const key={id:claim.id,receipt,worker_id,storage_profile:profile,operation_id:crypto.randomUUID()};
+  const park={op:'storage_wait',...key,lease_until:claim.lease_until,required_bytes:28361383536};
+  assert.equal((await run(park,'owner',1200)).status,403);
+  assert.equal((await run({...park,worker_id:crypto.randomUUID()},'worker',1200)).status,409);
+  assert.equal((await run(park,'worker',1200)).body.waiting,true);
+  assert.equal((await run(park,'worker',1250)).body.waiting,true);
+  assert.equal((await run({op:'report',id:claim.id,receipt,worker_id,report:successful()},'worker',1300)).status,409);
+  assert.equal((await run({op:'list'},'owner',1400)).body.reviews[0].storage_wait.required_bytes,park.required_bytes);
+  const resumedAt=duration+2000;
+  assert.equal((await run({op:'claim',worker_id,receipt:crypto.randomUUID()},'worker',resumedAt)).body.claim,null);
+  assert.equal(sqlite.prepare('SELECT count(*) AS n FROM verifier_reviews').get().n,1);
+  const resume={op:'storage_resume',...key};
+  assert.equal((await run({...resume,storage_profile:'a'.repeat(64)},'worker',resumedAt)).status,409);
+  const active=(await run(resume,'worker',resumedAt)).body.claim;
+  assert.equal(active.id,claim.id);
+  assert.equal(active.revision,claim.revision);
+  assert.equal((await run(resume,'worker',resumedAt+100)).body.claim.lease_until,active.lease_until);
+  assert.equal((await run(park,'worker',resumedAt+100)).status,409);
+  const afterCrash=(await run({op:'claim',worker_id,receipt:crypto.randomUUID()},'worker',resumedAt+duration+100)).body.claim;
+  assert.notEqual(afterCrash.id,claim.id);
+  assert.equal(afterCrash.previous_review_id,claim.id);
+  assert.ok(Date.parse(afterCrash.lease_until)<=expires_at);
+});
+
+test('parked capacity review leaves both admission slots available, can resume only with a free slot',async t=>{
+  const {run,sqlite,task,engine}=fixture(t);
+  const worker_id=crypto.randomUUID(),receipt=crypto.randomUUID(),expiry=4*45*60_000;
+  await run({op:'policy',task_id,mode:'independent',model:'gpt-6.2-sol',thinking:'medium',expires_at:expiry});
+  const found=(await run({op:'claim',worker_id,receipt},'worker',1100)).body.claim;
+  const key={id:found.id,receipt,worker_id,storage_profile:'a'.repeat(64),operation_id:crypto.randomUUID()};
+  assert.equal((await run({op:'storage_wait',...key,lease_until:found.lease_until,required_bytes:240000},'worker',1200)).status,200);
+  assert.equal((await run({op:'interrupt',id:found.id,receipt,worker_id,reason:'execution_stopped'},'worker',1210)).status,409);
+  for(let offset=0;offset<2;offset++) {
+    const task_id='task_'+crypto.randomUUID(), attempt_id='attempt_'+crypto.randomUUID();
+    sqlite.prepare('INSERT INTO proposals (owner_id,namespace,task_id,created_at,record,engine,version) VALUES (?,?,?,?,?,?,?)')
+      .run('owner','live',task_id,'2026-12-10T00:00:00Z',JSON.stringify({...task,id:task_id}),
+        JSON.stringify({...engine,event:{operation_id:crypto.randomUUID()},attempts:[{...engine.attempts[0],id:attempt_id}]}),1);
+    const enroll=await run({op:'enroll',task_id,attempt_id,revision},'owner',1300+offset);
+    assert.equal(enroll.status,200);
+    const ordinary=(await run({op:'claim',receipt:crypto.randomUUID()},'worker',1330+offset)).body.claim;
+    assert.equal(ordinary.task_id,task_id);
+  }
+  const resume={op:'storage_resume',...key};
+  assert.deepEqual((await run(resume,'worker',1400)).body,{claim:null,waiting:true});
+  assert.equal((await run(resume,'worker',45*60_000+2000)).body.claim.id,found.id);
+});
+
+test('capacity wait cannot outlive its policy, source revision, owner cancellation, or worker identity',async t=>{
+  for(const changed of ['expired','superseded','cancelled','worker','policy-revoked']) await t.test(changed,async t=>{
+    const {run,sqlite}=fixture(t);
+    const worker_id=crypto.randomUUID(),receipt=crypto.randomUUID(), expires_at=5*60_000;
+    await run({op:'policy',task_id,mode:'independent',model:'gpt-6.2-sol',thinking:'medium',expires_at});
+    const claim=(await run({op:'claim',worker_id,receipt},'worker',1200)).body.claim;
+    const key={id:claim.id,receipt,worker_id,storage_profile:'d'.repeat(64),operation_id:crypto.randomUUID()};
+    const park={op:'storage_wait',...key,lease_until:claim.lease_until,required_bytes:40000};
+    assert.equal((await run(park,'worker',1250)).status,200);
+    const when=changed==='expired'?expires_at:1400;
+    if(changed==='superseded') sqlite.exec('UPDATE proposals SET version=2');
+    if(changed==='cancelled') assert.equal((await run({op:'cancel',id:claim.id},'owner',1350)).status,200);
+    if(changed==='policy-revoked') assert.equal((await run({op:'policy',mode:'manual',task_id},'owner',1350)).status,200);
+    assert.equal((await run({op:'storage_resume',...key,...(changed==='worker'?{worker_id:crypto.randomUUID()}:{})},'worker',when)).status,409);
+    assert.equal(sqlite.prepare('SELECT lease_until FROM verifier_reviews WHERE id=?').get(claim.id).lease_until,0);
+  });
+});
+
+test('durable worker and real verifier scheduler survive a capacity stop and record exactly one verdict',async t=>{
+  const {run,sqlite}=fixture(t);
+  const {runVerifierCycle}=await import('../../../scripts/agent/ecc-verifier-worker.mjs');
+  const {mkdtemp,readFile,writeFile,unlink,rmdir}=await import('node:fs/promises');
+  const {join}=await import('node:path');
+  const {tmpdir}=await import('node:os');
+  const directory=await mkdtemp(join(tmpdir(),'ecc-exact-storage-wait-'));
+  const file=join(directory,'supervisor.json');
+  t.after(async()=>{await unlink(file);await rmdir(directory);});
+  const store=()=>({load:async()=>{try{return JSON.parse(await readFile(file,'utf8'));}
+    catch(error){if(error.code==='ENOENT')return null;throw error;}},
+    save:value=>writeFile(file,JSON.stringify(value),'utf8')});
+  const workerId=crypto.randomUUID(), storageScope='a'.repeat(64), duration=45*60_000;
+  let now=Date.now(),available=false,prep=0,executed=0,reportWrites=0;
+  const clock=t.mock.method(Date,'now',()=>now);
+  t.after(()=>clock.mock.restore());
+  assert.equal((await run({op:'policy',task_id,mode:'independent',model:'gpt-6.2-sol',
+    thinking:'medium',expires_at:now+2*duration},'owner',now)).status,200);
+  let lost=0;
+  const transport=async request=>{
+    const response=await run(request,'worker',now);
+    if(response.status!==200)throw Object.assign(Error('Review request withheld'),{status:response.status});
+    if(request.op==='report'&&reportWrites++===0)throw Object.assign(Error('Lost report reply'),{status:503});
+    if(request.op==='storage_resume'&&lost++===0)throw Object.assign(Error('Lost resume reply'),{status:503});
+    return response.body;
+  };
+  const invoke=()=>runVerifierCycle({workerId,storageScope,transport,store:store(),checkStorage:async()=>available,
+    resolveWorkspace:async(_claim,observe)=>{prep++;if(available)return {cwd:directory};
+      await observe({kind:'workspace_storage_denied',required_bytes:28361383536});return null;},
+    execute:async()=>{executed++;return successful();}});
+  assert.equal((await invoke()).status,'workspace_storage_wait');
+  const first=await store().load();
+  assert.equal(first.phase,'storage_wait');
+  now+=duration+1000;
+  assert.equal((await run({op:'claim',receipt:crypto.randomUUID(),worker_id:crypto.randomUUID()},'worker',now)).body.claim,null);
+  assert.equal((await invoke()).status,'workspace_storage_wait');
+  assert.equal(prep,1);assert.equal(executed,0);
+  available=true;
+  assert.equal((await invoke()).status,'workspace_storage_wait');
+  assert.equal((await invoke()).status,'receipt_deferred');
+  assert.equal((await invoke()).status,'reported');
+  const rows=sqlite.prepare('SELECT id,state,report_digest FROM verifier_reviews').all();
+  assert.equal(rows.length,1);assert.equal(rows[0].id,first.claim.id);assert.equal(rows[0].state,'passed');assert.ok(rows[0].report_digest);
+  assert.equal(reportWrites,2);assert.equal(executed,1);assert.equal(prep,2);
+});

@@ -19,7 +19,7 @@ const runLabels = {
   active:'Running', running:'Running', verifying:'Running', queued:'Queued', passed:'Passed', failed:'Failed',
   'repair-required':'Repair required', 'externally-blocked':'Externally blocked', cancelled:'Cancelled',
   rejected:'Rejected', superseded:'Superseded', interrupted:'Interrupted', inconclusive:'Inconclusive',
-  'awaiting-verification':'Awaiting verification',
+  'awaiting-verification':'Awaiting verification', 'waiting-for-storage':'Waiting for checkout space',
   blocked:'Blocked', pending:'Pending', unverified:'Unverified', skipped:'Skipped', 'not-applicable':'Not applicable',
 };
 const statuses = {
@@ -28,7 +28,7 @@ const statuses = {
   'externally-blocked':[CircleAlert, 'blocked'], queued:[Clock3, 'proposed'], pending:[Clock3, 'proposed'],
   active:[CircleDot, 'running'], running:[CircleDot, 'running'], verifying:[CircleDot, 'running'],
   'awaiting-verification':[Clock3, 'proposed'],
-  'report-pending':[Clock3, 'proposed'], 'worker-stopped-reporting':[CircleAlert, 'blocked'],
+  'waiting-for-storage':[CircleAlert, 'blocked'], 'report-pending':[Clock3, 'proposed'], 'worker-stopped-reporting':[CircleAlert, 'blocked'],
 };
 const eventLabels = {
   queued:'Verification queued', assigned:'Worker assigned', worker_started:'Worker started',

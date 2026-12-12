@@ -179,6 +179,11 @@ function redactFindings(items, field) {
     evidence:item.evidence.map(proof=>({...proof,path:redactVerifierText(proof.path),detail:redactVerifierText(proof.detail)}))}));
 }
 
+function claimedReview(row, repository) {
+  return {id:row.id,task_id:row.task_id,attempt_id:row.attempt_id,repository,
+    lease_until:nowISO(row.lease_until),...JSON.parse(row.snapshot),storage_wait_supported:true};
+}
+
 function publicReview(row, now) {
   const snapshot=JSON.parse(row.snapshot), report=row.report ? JSON.parse(row.report) : null;
   const {task_id,attempt_id,revision,id}=row;
@@ -187,6 +192,8 @@ function publicReview(row, now) {
       snapshot.criteria?.map(x=>({id:x.id,status:'pending'}))??[],
     ...(Array.isArray(report?.nonblocking_findings)?{nonblocking_findings:redactFindings(report.nonblocking_findings,'summary')}:{}),
     state:row.cancelled_at!==null?'cancelled':!row.current?'superseded':row.state==='active'&&row.lease_until<=now?'externally-blocked':row.state,
+    ...(row.storage_wait_bytes!=null&&row.current&&row.cancelled_at===null&&snapshot.policy?.expires_at>now
+      ?{storage_wait:{required_bytes:row.storage_wait_bytes}}:{}),
     outcome:report?.outcome??null,purpose:snapshot.purpose??'full',previous_review_id:snapshot.previous_review_id??null,diagnostic:Boolean(row.diagnostic_request_id),
     telemetry:report?.telemetry??null,authority:'independent_assessment_only',updated_at:nowISO(row.updated_at)};
 }
@@ -296,7 +303,7 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
       if (access!=='owner') return fail(403,'Verifier owner access required');
       if (!uuid(body.id)) return fail(400,'Exact review ID required');
       await q(`UPDATE verifier_reviews AS v SET cancelled_at=?,updated_at=?
-        WHERE ${whereScope} AND id=? AND state='queued' AND cancelled_at IS NULL AND ${sourceCurrent}`,
+        WHERE ${whereScope} AND id=? AND (state='queued' OR (state='active' AND storage_wait_bytes IS NOT NULL)) AND cancelled_at IS NULL AND ${sourceCurrent}`,
         now,now,...args,body.id).run();
       const row=await q(`${select} WHERE ${whereScope} AND id=?`,...args,body.id).first();
       if (!row) return fail(404,'Review unavailable');
@@ -311,7 +318,7 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
         ok({review:publicReview(replay,now)}) : fail(409,'Verification operation ID belongs to another request');
       const prior=await q(`${select} WHERE ${whereScope} AND id=?`,...args,body.id).first();
       if (!prior) return fail(404,'Review unavailable');
-      if ((prior.state==='queued'&&prior.cancelled_at===null)||(prior.state==='active'&&prior.lease_until>now))
+      if ((prior.state==='queued'&&prior.cancelled_at===null)||(prior.state==='active'&&(prior.lease_until>now||(prior.storage_wait_bytes!=null&&JSON.parse(prior.snapshot).policy?.expires_at>now))))
         return fail(409,'Wait for the exact prior review to finish');
       const taskRow=await q('SELECT * FROM proposals WHERE owner_id=? AND namespace=? AND task_id=?',owner,namespace,prior.task_id).first();
       if (!taskRow?.engine||taskRow.version!==prior.task_version) return fail(409,'Prior review no longer matches the current Task revision');
@@ -325,20 +332,72 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
         SELECT ?,?,?,?,?,?,?,?,'queued',?,?,?,? FROM proposals p WHERE p.owner_id=? AND p.namespace=? AND p.task_id=? AND p.version=?
         AND NOT EXISTS (SELECT 1 FROM verifier_reviews q WHERE q.owner_id=p.owner_id AND q.namespace=p.namespace
           AND q.repository=? AND q.task_id=p.task_id AND q.task_version=p.version AND q.attempt_id=? AND q.revision=?
-          AND q.cancelled_at IS NULL AND (q.state='queued' OR (q.state='active' AND q.lease_until>?)))
+          AND q.cancelled_at IS NULL AND (q.state='queued' OR (q.state='active' AND (q.lease_until>? OR (q.storage_wait_bytes IS NOT NULL AND json_extract(q.snapshot,'$.policy.expires_at')>?)))))
         ON CONFLICT DO NOTHING`,...args,crypto.randomUUID(),prior.task_id,prior.task_version,prior.attempt_id,prior.revision,
-        snapshot,now,now,body.operation_id,owner,namespace,prior.task_id,prior.task_version,repository,prior.attempt_id,prior.revision,now).run();
+        snapshot,now,now,body.operation_id,owner,namespace,prior.task_id,prior.task_version,repository,prior.attempt_id,prior.revision,now,now).run();
       const saved=await existing();
       if (!saved) return fail(409,'An exact review is already queued or running, or the candidate advanced');
       return JSON.parse(saved.snapshot).previous_review_id===body.id ?
         ok({review:publicReview(saved,now)}) : fail(409,'Verification operation ID belongs to another request');
+    }
+    case 'storage_wait':
+    case 'storage_resume': {
+      if (access!=='worker') return fail(403,'Independent verifier worker access required');
+      if (![body.id,body.receipt,body.operation_id].every(uuid)||!isVerifierWorkerId(body.worker_id)||
+          typeof body.storage_profile!=='string'||!/^[a-f0-9]{64}$/.test(body.storage_profile))
+        return fail(400,'Exact review, receipt, worker and storage profile required');
+      const read=()=>q(`${select} WHERE ${whereScope} AND id=? AND receipt=?`,...args,body.id,body.receipt).first();
+      const row=await read();
+      if (!row?.current||row.worker_id!==body.worker_id||row.cancelled_at!==null||
+          row.state!=='active'||row.report_digest!==null)
+        return fail(409,'Storage wait no longer matches the current review');
+      const snapshot=JSON.parse(row.snapshot),expiry=snapshot.policy?.expires_at;
+      if((snapshot.purpose==='custody'||snapshot.delivery_generation_id)&&prGrant?.task_id!==row.task_id)
+        return fail(409,'Scoped custody or delivery authority is no longer active');
+      if (!row.policy_id||!Number.isSafeInteger(expiry)||expiry<=now)
+        return fail(409,'The original independent review policy is no longer active');
+      const sameWait=r=>r?.current&&r.state==='active'&&r.cancelled_at===null&&r.worker_id===body.worker_id&&
+        r.storage_wait_operation===body.operation_id&&r.storage_wait_profile===body.storage_profile;
+      const mayUpdate=`${whereScope} AND id=? AND receipt=? AND worker_id=? AND state='active' AND cancelled_at IS NULL
+        AND report_digest IS NULL AND ${sourceCurrent}
+        AND EXISTS (SELECT 1 FROM verifier_policies k WHERE k.owner_id=v.owner_id AND k.namespace=v.namespace
+          AND k.repository=v.repository AND k.task_id=v.task_id AND k.id=v.policy_id AND k.expires_at>?)`;
+      const identity=[...args,body.id,body.receipt,body.worker_id,now];
+      if (body.op==='storage_wait') {
+        const lease=typeof body.lease_until==='string'?Date.parse(body.lease_until):NaN;
+        if (!Number.isSafeInteger(lease)||!Number.isSafeInteger(body.required_bytes)||body.required_bytes<=0)
+          return fail(400,'Positive storage requirement and exact lease required');
+        if (sameWait(row)&&row.storage_wait_bytes===body.required_bytes) return ok({waiting:true});
+        if (lease!==row.lease_until||lease<=now||row.started_at!==null||row.interrupted_at!==null)
+          return fail(409,'Review is no longer in the matching preparation lease');
+        await q(`UPDATE verifier_reviews AS v SET lease_until=0,storage_wait_bytes=?,storage_wait_profile=?,
+          storage_wait_operation=?,updated_at=? WHERE ${mayUpdate} AND lease_until=?
+          AND storage_wait_bytes IS NULL AND started_at IS NULL AND interrupted_at IS NULL
+          AND (storage_wait_operation IS NULL OR storage_wait_operation<>?)`,
+          body.required_bytes,body.storage_profile,body.operation_id,now,...identity,lease,body.operation_id).run();
+        const saved=await read();
+        return sameWait(saved)&&saved.storage_wait_bytes===body.required_bytes ? ok({waiting:true}) :
+          fail(409,'The current preparation lease changed');
+      }
+      if (!sameWait(row)) return fail(409,'The exact storage wait is no longer active');
+      if (row.storage_wait_bytes===null&&row.lease_until>now) return ok({claim:claimedReview(row,repository)});
+      if (row.storage_wait_bytes===null) return fail(409,'The resumed lease expired');
+      await q(`UPDATE verifier_reviews AS v SET lease_until=?,storage_wait_bytes=NULL,updated_at=?,heartbeat_at=?
+        WHERE ${mayUpdate} AND storage_wait_profile=? AND storage_wait_operation=?
+        AND lease_until=0 AND storage_wait_bytes IS NOT NULL
+        AND (SELECT COUNT(*) FROM verifier_reviews r WHERE r.owner_id=v.owner_id AND r.namespace=v.namespace
+          AND r.repository=v.repository AND r.state='active' AND r.lease_until>?)<2`,
+        Math.min(now+leaseMs,expiry),now,now,...identity,body.storage_profile,body.operation_id,now).run();
+      const saved=await read();
+      if (!sameWait(saved)) return fail(409,'The current storage wait changed');
+      return saved.storage_wait_bytes!==null ? ok({claim:null,waiting:true}) : ok({claim:claimedReview(saved,repository)});
     }
     case 'claim': {
       if (access!=='worker') return fail(403,'Independent verifier worker access required');
       if (!uuid(body.receipt) || (body.worker_id!==undefined&&!isVerifierWorkerId(body.worker_id))) return fail(400,'Stable claim receipt required');
       function claimBody(row) {
         return ok({claim:row?.state==='active'&&row.current&&row.lease_until>now&&(!row.worker_id||row.worker_id===body.worker_id) ?
-          {id:row.id,task_id:row.task_id,attempt_id:row.attempt_id,repository,lease_until:nowISO(row.lease_until),...JSON.parse(row.snapshot)}:null});
+          claimedReview(row,repository):null});
       }
       const byReceipt=()=>q(`${select} WHERE ${whereScope} AND receipt=?`,...args,body.receipt).first();
       let phase='receipt_lookup',eligibleSql;
@@ -348,7 +407,7 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
       phase='expired_sweep';
       await q(`UPDATE verifier_reviews SET interrupted_at=?,interruption_reason='lease_expired',updated_at=?
         WHERE ${scope} AND id IN (SELECT id FROM verifier_reviews WHERE ${scope}
-          AND state='active' AND lease_until<=? AND assigned_at IS NOT NULL AND interrupted_at IS NULL
+          AND state='active' AND lease_until<=? AND assigned_at IS NOT NULL AND interrupted_at IS NULL AND storage_wait_bytes IS NULL
           ORDER BY lease_until,id LIMIT 16)`,now,now,...args,...args,now).run();
       // A stopped/expired native review gets at most one fresh, independently
       // leased successor. Keep the original receipt and events as evidence.
@@ -376,8 +435,8 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
           AND NOT EXISTS (SELECT 1 FROM verifier_reviews other WHERE other.owner_id=v.owner_id AND other.namespace=v.namespace
             AND other.repository=v.repository AND other.task_id=v.task_id AND other.task_version=v.task_version
             AND other.attempt_id=v.attempt_id AND other.revision=v.revision AND other.cancelled_at IS NULL
-            AND (other.state='queued' OR (other.state='active' AND other.lease_until>?)))
-          ON CONFLICT DO NOTHING`,crypto.randomUUID(),snapshot,now,now,...args,prior.id,now,now).run();
+            AND (other.state='queued' OR (other.state='active' AND (other.lease_until>? OR (other.storage_wait_bytes IS NOT NULL AND json_extract(other.snapshot,'$.policy.expires_at')>?)))))
+          ON CONFLICT DO NOTHING`,crypto.randomUUID(),snapshot,now,now,...args,prior.id,now,now,now).run();
       }
       if(taskValidate) {
         phase='repair_list';

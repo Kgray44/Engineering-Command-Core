@@ -330,7 +330,7 @@ function storageDeferralIdentity(record, scope) {
 // The supervisor must serialize calls per durable store and bind resolveWorkspace to
 // its authorized repository and checkout registry. It must not use model-supplied paths.
 export async function runVerifierCycle({store,transport,resolveWorkspace,execute=executeVerifier,
-  confirmCustody=confirmVerifierCustody,supportsCustody=false,workerId,workerVersion,heartbeatIntervalMs=30_000,storageScope}) {
+  confirmCustody=confirmVerifierCustody,supportsCustody=false,workerId,workerVersion,heartbeatIntervalMs=30_000,storageScope,checkStorage}) {
   let record=await store.load();
   const save=async value=>{await store.save(value);record=value;};
   let delivered=0, delivery, heartbeat;
@@ -358,6 +358,52 @@ export async function runVerifierCycle({store,transport,resolveWorkspace,execute
     if (!heartbeat) heartbeat=Promise.resolve().then(()=>transport({op:'heartbeat',...worker,version:workerVersion,
       ...(id?claimIdentity():{})})).catch(()=>{}).finally(()=>{heartbeat=undefined;});
     return heartbeat;
+  }
+  function parkKey() {
+    const {operation_id,required_bytes}=record.storage_wait;
+    return {...claimIdentity(),storage_profile:storageScope,operation_id,required_bytes};
+  }
+  async function storageMutation(request) {
+    try {return await transport(request);} catch(error) {
+      const reason=verifierFailureClass(error);
+      if (error?.status===409) return {expired:true};
+      if (transientVerifierStatuses.has(error?.status)||reason.startsWith('transport_')||
+          reason==='gateway_envelope'||(reason==='unclassified'&&error instanceof TypeError)) return null;
+      throw error;
+    }
+  }
+  async function finishStorageWait() {
+    const claim_id=record.claim.id;
+    await save({phase:'complete',receipt:record.receipt,review_id:claim_id});
+    return {status:'storage_wait_ended',claim_id};
+  }
+  async function persistStorageWait() {
+    const result=await storageMutation({op:'storage_wait',...parkKey(),lease_until:record.claim.lease_until});
+    if (!result) return {status:'receipt_deferred',claim_id:record.claim.id};
+    if (result.expired) return finishStorageWait();
+    if (result.waiting!==true) throw Error('Verifier storage wait was not observed');
+    await save({...record,phase:'storage_wait'});
+    return {status:'workspace_storage_wait',claim_id:record.claim.id};
+  }
+  if (['storage_wait_pending','storage_wait'].includes(record?.phase)) {
+    if (record.storage_wait?.profile!==storageScope||!workerId||!checkStorage)
+      return {status:'reconciliation_required',claim_id:record.claim.id};
+    if (!Number.isSafeInteger(record.claim.policy?.expires_at)||record.claim.policy.expires_at<=Date.now())
+      return finishStorageWait();
+    if (record.phase==='storage_wait_pending') return persistStorageWait();
+    if (await checkStorage(record.storage_wait.required_bytes)!==true)
+      return {status:'workspace_storage_wait',claim_id:record.claim.id};
+    // The probe permits a lease, never a checkout: the exact normal custody
+    // path still measures, reserves, and verifies the complete tree again.
+    const result=await storageMutation({op:'storage_resume',...parkKey()});
+    if (!result||result.waiting) return {status:'workspace_storage_wait',claim_id:record.claim.id};
+    if (result.expired) return finishStorageWait();
+    const exact=['id','task_id','attempt_id','repository','revision','base_revision'];
+    if (!result.claim||exact.some(key=>result.claim[key]!==record.claim[key])||
+        result.claim.policy?.expires_at!==record.claim.policy.expires_at)
+      throw Error('Verifier storage wait resumed a different claim');
+    const {storage_wait:priorWait,storage_deferral:priorHint,...remaining}=record;
+    await save({...remaining,phase:'admitted',claim:result.claim});
   }
   if(record?.phase==='starting') {
     const lease=Date.parse(record.claim.lease_until);
@@ -398,7 +444,7 @@ export async function runVerifierCycle({store,transport,resolveWorkspace,execute
     preparationPump?.unref();
     try {
       if (!record.observations?.some(event=>event.kind==='workspace_preparing')) await onEvent({kind:'workspace_preparing'});
-      let storageDenied=false;
+      let storageDenied=false, deferredBytes;
       const storageIdentity=storageDeferralIdentity(record,storageScope);
       const stored=record.storage_deferral;
       const priorRequiredBytes=storageIdentity&&stored?.identity===storageIdentity&&
@@ -406,6 +452,7 @@ export async function runVerifierCycle({store,transport,resolveWorkspace,execute
       options=await resolveWorkspace(record.claim,async event=>{
         if(event?.kind!=='workspace_storage_denied'||!Number.isSafeInteger(event.required_bytes)||event.required_bytes<0) return;
         storageDenied=true;
+        deferredBytes=event.required_bytes;
         if(storageIdentity&&event.required_bytes>0&&
           (stored?.identity!==storageIdentity||stored.required_bytes!==event.required_bytes)) {
           await save({...record,storage_deferral:{identity:storageIdentity,required_bytes:event.required_bytes}});
@@ -417,6 +464,12 @@ export async function runVerifierCycle({store,transport,resolveWorkspace,execute
         if (!storageDenied&&!record.observations?.some(event=>event.kind==='workspace_unavailable'))
           await onEvent({kind:'workspace_unavailable'});
         await flush();
+        if(storageDenied&&deferredBytes>0&&workerId&&checkStorage&&/^[a-f0-9]{64}$/.test(storageScope??'')&&
+            record.claim.storage_wait_supported===true&&record.claim.policy?.expires_at>Date.now()) {
+          await save({...record,phase:'storage_wait_pending',storage_wait:{operation_id:crypto.randomUUID(),
+            profile:storageScope,required_bytes:deferredBytes}});
+          return persistStorageWait();
+        }
         return {status:storageDenied?'workspace_storage_denied':'workspace_unavailable',claim_id:record.claim.id};
       }
     } finally {

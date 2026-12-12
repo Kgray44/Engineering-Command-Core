@@ -6,7 +6,7 @@ import {fileURLToPath} from 'node:url';
 import {openCommandCoreStageConnector} from './command-core-stage-connector.mjs';
 import {atomicWriteFile} from './ecc-cloud-worker-fs.mjs';
 import {runVerifierCycle,retryVerifierPoll,verifierDiscoveryAdmission,verifierFailureClass} from './ecc-verifier-worker.mjs';
-import {prepareVerifierCustody,verifierCustodyBudget} from './ecc-verifier-custody.mjs';
+import {prepareVerifierCustody,verifierCustodyBudget,verifierStorageReady} from './ecc-verifier-custody.mjs';
 import {isolatedVerifierScratch} from './ecc-verifier-scratch.mjs';
 
 const repos={aetherwake:'Kgray44/Aetherwake',voyagewright:'Kgray44/treasurehuntSoT'};
@@ -76,6 +76,8 @@ export async function runOnce(env=process.env) {
       if(!admission.ready) return {status:'discovery_deferred',...admission};
     }
     const result=await runVerifierCycle({
+      ...(implementationRoot?{checkStorage:requiredBytes=>verifierStorageReady({targetRoot:workspaceRoot,
+        systemDrive:env.SystemDrive,requiredBytes:BigInt(requiredBytes)})}:{}),
       workerId,
       supportsCustody:Boolean(implementationRoot&&gitBin),
       storageScope:createHash('sha256').update(JSON.stringify([workspaceRoot,implementationRoot,registryPath,env.SystemDrive])).digest('hex'),

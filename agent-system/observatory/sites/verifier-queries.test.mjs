@@ -213,3 +213,32 @@ test('a stale Verifier claim stops showing Running before its lease expires; a l
   beat.run(at-180_000,id);
   assert.equal((await detail()).outcome,'passed','a real report does not regress to a no-verdict status');
 });
+
+test('storage wait is visible without counting as running, interrupted, or a completed verdict',async t=>{
+  const {stage,sqlite}=await fixture(t);
+  const id=crypto.randomUUID(),policyId=crypto.randomUUID(),now=Date.now(),expiry=now+60000;
+  const bytes=28361383536;
+  const policy=JSON.stringify({expires_at:expiry,mode:'independent'});
+  sqlite.prepare(`INSERT INTO verifier_policies
+    (owner_id,namespace,repository,task_id,id,configuration,expires_at)
+    VALUES ('synthetic-staging-owner','live',?,?,?,?,?)`).run(repository,taskId,policyId,policy,expiry);
+  sqlite.prepare(`INSERT INTO verifier_reviews
+    (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,state,snapshot,updated_at,
+      requested_at,assigned_at,lease_until,policy_id,storage_wait_bytes,storage_wait_profile,storage_wait_operation)
+    VALUES ('synthetic-staging-owner','live',?,?,?,?,?,?,'active',?,?,?,?,0,?,?,?,?)`).run(repository,id,taskId,2,attempt,head,
+      JSON.stringify({title:'Capacity fixture',policy:JSON.parse(policy),revision:head,base_revision:base,
+        criteria:[{id:'check-1',description:'Review schema persistence'}]}),now,now-180000,now-160000,policyId,bytes,'d'.repeat(64),crypto.randomUUID());
+  const route='/api/verifier/v1?';
+  const {body:{review}}=await stage.run(route+'run_id='+id);
+  assert.equal(review.state,'externally-blocked');
+  assert.equal(review.operational_status,'waiting-for-storage');
+  assert.equal(review.storage_wait.required_bytes,bytes);
+  assert.equal(review.checklist.report_state,'pending');
+  assert.equal(review.checklist.criteria[0].status,'pending');
+  assert.equal(review.worker_stale,false);
+  assert.equal(review.can_reverify,false);
+  assert.deepEqual((await stage.run(route+'view=history&state=blocked')).body.reviews.map(item=>item.id),[id]);
+  const metrics=(await stage.run(route+'view=dashboard')).body.metrics;
+  assert.equal(metrics.running,0);
+  assert.equal(metrics.interrupted,0);
+});

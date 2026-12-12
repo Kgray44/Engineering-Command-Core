@@ -65,7 +65,7 @@ function historyWhere(filters, options) {
       bindings.push(filters.q);
     }
     if (filters.state === 'failed') where.push("state IN ('repair-required','rejected')");
-    else if (filters.state === 'blocked') where.push("state='externally-blocked' AND display_state<>'interrupted'");
+    else if (filters.state === 'blocked') where.push("display_state='externally-blocked'");
     else if (filters.state === 'completed') where.push("(state NOT IN ('queued','active') OR display_state IN ('interrupted','cancelled'))");
     else if (knownStates.includes(filters.state)) {
       where.push(['queued','active','interrupted','superseded','cancelled'].includes(filters.state) ? 'display_state=?' : 'state=?');
@@ -115,6 +115,7 @@ const baseRows = `WITH RECURSIVE ${projectTree}, scoped AS (
   FROM scoped
 ), runs AS (
   SELECT freshness.*, CASE WHEN cancelled_at IS NOT NULL THEN 'cancelled' WHEN NOT current THEN 'superseded'
+    WHEN state='active' AND storage_wait_bytes IS NOT NULL THEN 'externally-blocked'
     WHEN state='active' AND (interrupted_at IS NOT NULL OR worker_stale OR typeof(lease_until)<>'integer' OR lease_until<=?) THEN 'interrupted'
     ELSE state END AS display_state
   FROM freshness
@@ -271,12 +272,12 @@ async function queryCandidates(q,filters,access,scope,offset) {
   const projectScope=[...scope.slice(0,2),...scope.slice(0,2)];
   const [count,rows]=await Promise.all([
     q(source+`SELECT COUNT(*) AS total FROM candidates ${condition}`,...projectScope,...scope,...bindings).first(),
-    q(source+`SELECT c.*, (SELECT json_object('id',v.id,'state',CASE WHEN v.cancelled_at IS NOT NULL THEN 'cancelled' WHEN v.state='active' AND v.lease_until<=unixepoch('now')*1000 THEN 'interrupted' ELSE v.state END)
+    q(source+`SELECT c.*, (SELECT json_object('id',v.id,'state',CASE WHEN v.cancelled_at IS NOT NULL THEN 'cancelled' WHEN v.storage_wait_bytes IS NOT NULL AND json_extract(v.snapshot,'$.policy.expires_at')>unixepoch('now')*1000 THEN 'storage-wait' WHEN v.state='active' AND v.lease_until<=unixepoch('now')*1000 THEN 'interrupted' ELSE v.state END)
       FROM verifier_reviews v WHERE v.owner_id=? AND v.namespace=? AND v.repository=? AND v.task_id=c.task_id AND
       v.task_version=c.version AND v.revision=json_extract(c.engine,'$.attempts[#-1].candidate_revision')
       AND (v.policy_id IS NULL OR EXISTS (SELECT 1 FROM verifier_policies k WHERE k.owner_id=v.owner_id AND
         k.namespace=v.namespace AND k.repository=v.repository AND k.task_id=v.task_id AND k.id=v.policy_id))
-      ORDER BY (v.cancelled_at IS NULL AND (v.state='queued' OR (v.state='active' AND v.lease_until>unixepoch('now')*1000))) DESC,v.updated_at DESC,v.id LIMIT 1) AS existing
+      ORDER BY (v.cancelled_at IS NULL AND (v.state='queued' OR (v.state='active' AND (v.lease_until>unixepoch('now')*1000 OR (v.storage_wait_bytes IS NOT NULL AND json_extract(v.snapshot,'$.policy.expires_at')>unixepoch('now')*1000))))) DESC,v.updated_at DESC,v.id LIMIT 1) AS existing
       FROM candidates c ${condition} ORDER BY (json_extract(c.engine,'$.state') IS 'verifying') DESC,c.created_at DESC,c.task_id
       LIMIT ? OFFSET ?`,...projectScope,...scope,...scope,...bindings,pageSize,offset).all(),
   ]);
@@ -290,7 +291,7 @@ async function queryCandidates(q,filters,access,scope,offset) {
       project_name:row.project_name,subproject_id:row.subproject_id,subproject_name:row.subproject_name,
       attempt_id:attempt?.id??null,revision:attempt?.candidate_revision??null,base_revision:attempt?.revision??null,
       tree:attempt?.candidate_tree??null,repository:scope[2],policy_mode:'manual',
-      review_id:existing?.id??null,review_state:existing?.state??null,eligible:!blocker,blocker,can_reverify:access.dispatch_enabled&&!blocker&&Boolean(existing&& !['queued','active'].includes(existing.state)),
+      review_id:existing?.id??null,review_state:existing?.state??null,eligible:!blocker,blocker,can_reverify:access.dispatch_enabled&&!blocker&&Boolean(existing&& !['queued','active','storage-wait'].includes(existing.state)),
     };
   });
   return ok({access,candidates,total:count.total,page:filters.page,page_size:pageSize});

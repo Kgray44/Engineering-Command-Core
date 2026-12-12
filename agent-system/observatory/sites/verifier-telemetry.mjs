@@ -95,7 +95,7 @@ export async function verifierTelemetryOperation({db,args,body,access,now,source
     if (!reasons.has(body.reason)) return failure(400,'Known verifier interruption reason required');
     if (row.interrupted_at!==null) return success({accepted:true});
     const saved=await q(`UPDATE verifier_reviews AS v SET interrupted_at=?,interruption_reason=?,lease_until=MIN(lease_until,?),updated_at=?
-      WHERE ${reviewScope} AND v.worker_id=? AND v.state='active' AND v.interrupted_at IS NULL RETURNING id`,
+      WHERE ${reviewScope} AND v.worker_id=? AND v.state='active' AND v.interrupted_at IS NULL AND v.storage_wait_bytes IS NULL RETURNING id`,
       now,body.reason,now,now,...runArgs,workerId).first();
     return saved ? success({accepted:true}) : failure(409,'Verifier claim is no longer active');
   }
