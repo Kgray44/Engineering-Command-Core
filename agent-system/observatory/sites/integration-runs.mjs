@@ -490,9 +490,9 @@ async function tickDelivery(context) {
 }
 
 export async function integrationOperation({db,owner,namespace,github,access,rerunJob,worker=false,body,
-  repository=REPO,now,clock=now===undefined?Date.now:()=>now,automation,deliveryWorker=false,taskValidate}) {
+  repository=REPO,now,clock=now===undefined?Date.now:()=>now,automation,deliveryWorker=false,taskValidate,observeReadiness=false,verifierConfigured=false}) {
   now ??= clock();
-  if (['delivery_policy','save_delivery_policy'].includes(body?.op)) return deliveryPolicy({db,owner,namespace,repository,access,worker,body});
+  if (['delivery_policy','save_delivery_policy'].includes(body?.op)) return deliveryPolicy({db,owner,namespace,repository,access,worker,body,observeReadiness,verifierConfigured,now});
   if (body?.op === 'delivery_tick') return worker && deliveryWorker ?
     tickDelivery({db,owner,namespace,repository,access,body,github,rerunJob,now,clock,taskValidate}) : errors(403,'Delivery executor authorization required');
   if(generationTransferOperations.has(body?.op)) {

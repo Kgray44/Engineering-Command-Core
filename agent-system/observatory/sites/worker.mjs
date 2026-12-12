@@ -145,14 +145,15 @@ export function createWorker({ assets, validate, sourceRevision, validateEvent, 
       let body;
       try {
         body = readOnly
-          ? url.searchParams.has('delivery_policy') ? {op:'delivery_policy'} :
+          ? url.searchParams.has('delivery_policy') ? {op:'delivery_policy',task_id:url.searchParams.get('task_id')??undefined} :
             url.searchParams.has('id') ? { op: 'get', id: url.searchParams.get('id') } :
             { op: 'list', task_id: url.searchParams.get('task_id') ?? undefined }
           : JSON.parse(await readBounded(request.body, 4096));
       } catch (cause) { return error('Invalid integration request', cause instanceof RangeError ? 413 : 400); }
       if (['delivery_policy','save_delivery_policy'].includes(body?.op)) {
         const result=await integrationOperation({db:env.DB,owner,namespace,body,repository,
-          access:{...access,...reviewDeliveryAccess(env,owner,namespace)}});
+          access:{...access,...reviewDeliveryAccess(env,owner,namespace)},observeReadiness:readOnly,
+          verifierConfigured:isTaskWorkerKey(env.OBSERVATORY_VERIFIER_WORKER_KEY)&&env.OBSERVATORY_VERIFIER_WORKER_KEY!==env.OBSERVATORY_TASK_WORKER_KEY});
         return json(result.body,result.status);
       }
       const github = githubIntegration(fetcher, env.GITHUB_READ_TOKEN, access.merge_enabled ? env.GITHUB_INTEGRATION_MERGE_TOKEN : null,
