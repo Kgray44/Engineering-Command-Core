@@ -13,6 +13,13 @@ const repos={aetherwake:'Kgray44/Aetherwake',voyagewright:'Kgray44/treasurehuntS
 const taskPattern=/^task_[0-9a-f-]{36}$/;
 
 
+export function resolveVerifierCleanupMode(configured,supported) {
+  const mode=configured??(supported?'apply':'off');
+  if(!['off','audit','apply'].includes(mode)) throw Error('Invalid verifier cleanup mode');
+  if(mode!=='off'&&!supported) throw Error('Verifier cleanup requires isolated D: custody and supervisor state');
+  return mode;
+}
+
 export async function runVerifierCleanupSlot({mode,status,checkoutInUse,now=Date.now(),readCheckpoint,saveCheckpoint,sweep}) {
   if(!['audit','apply'].includes(mode)||checkoutInUse||!['idle','workspace_storage_wait'].includes(status))
     return null;
@@ -56,12 +63,10 @@ export async function runOnce(env=process.env) {
   if(scratchRoot&&!isolatedVerifierScratch(await realpath(scratchRoot),[directory,workspaceRoot,...(implementationRoot?[await realpath(implementationRoot)]:[])]))
     throw Error('Verifier scratch cannot overlap review or implementation state');
   if (process.platform!=='win32'&&((await stat(directory)).mode&0o077)) throw Error('Verifier state directory must be private');
-  const cleanupMode=env.ECC_VERIFIER_CLEANUP_MODE??'off';
-  if(!['off','audit','apply'].includes(cleanupMode)||
-     (cleanupMode!=='off'&&(!implementationRoot||process.platform!=='win32'||
-       !/^D:[\\/]/i.test(workspaceRoot)||!/^D:[\\/]/i.test(directory)||
-       !isolatedVerifierScratch(workspaceRoot,[directory,await realpath(implementationRoot)]))))
-    throw Error('Verifier cleanup requires isolated D: custody and supervisor state');
+  const cleanupSupported=Boolean(implementationRoot&&process.platform==='win32'&&
+    /^D:[\\/]/i.test(workspaceRoot)&&/^D:[\\/]/i.test(directory)&&
+    isolatedVerifierScratch(workspaceRoot,[directory,await realpath(implementationRoot)]));
+  const cleanupMode=resolveVerifierCleanupMode(env.ECC_VERIFIER_CLEANUP_MODE,cleanupSupported);
   const lockPath=join(directory,'supervisor.lock');
   const lock=await open(lockPath,'wx',0o600);
   const dataPath=join(directory,app+'-review.json');
@@ -123,7 +128,7 @@ export async function runOnce(env=process.env) {
           if(budget<=0) return null;
           releaseCustody=await acquireVerifierCustodyUse({targetRoot:workspaceRoot,application:app,repository:repos[app],claim,waitMs:Math.min(8000,budget)});
           const snapshot=await prepareVerifierCustody({sourceRoot:implementationRoot,targetRoot:workspaceRoot,
-            trackRetirement:cleanupMode!=='off',
+            trackRetirement:cleanupSupported,
             gitBin,claim,application:app,repository:repos[app],registryPath,systemDrive:env.SystemDrive,
             signal:AbortSignal.timeout(budget),onDeferred,priorRequiredBytes});
           if(!snapshot) return null;

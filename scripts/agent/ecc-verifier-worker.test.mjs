@@ -474,3 +474,16 @@ test('the housekeeping slot continues during a durable capacity wait, never duri
   assert.deepEqual(calls,[['sweep',{apply:false,cursor:'a'.repeat(40)}],
     ['checkpoint',{status:'legacy_only',cursor:'b'.repeat(40),checked_at:now,trigger:'workspace_storage_wait'}]]);
 });
+
+test('cleanup defaults ON only for isolated Windows D: custody and supports an explicit dry run or opt-out', async () => {
+  const {resolveVerifierCleanupMode} = await import('./ecc-verifier-cli.mjs');
+  const choose = (mode, supported = true) => resolveVerifierCleanupMode(mode, supported);
+  assert.equal(choose(undefined), 'apply');
+  assert.equal(choose('audit'), 'audit');
+  assert.equal(choose('off'), 'off');
+  assert.equal(choose(undefined, false), 'off');
+  assert.equal(choose('off', false), 'off');
+  assert.throws(() => choose('apply', false), /isolated D:/);
+  assert.throws(() => choose('audit', false), /isolated D:/);
+  assert.throws(() => choose('on'), /Invalid verifier cleanup mode/);
+});

@@ -626,3 +626,25 @@ test('retirement refuses a withdrawn proof and an interrupted prior retirement',
   assert.equal(next.reason,'retirement_reconciliation_required');
   assert.equal(calls,2);
 });
+
+
+test('turning cleanup off pauses disposal without losing a newly sealed managed snapshot', async t=>{
+  const f=await fixture(t);
+  const {resolveVerifierCleanupMode,runVerifierCleanupSlot}=await import('./ecc-verifier-cli.mjs');
+  const {sweepVerifierCustody}=await import('./ecc-verifier-custody.mjs');
+  const snapshot=await prepareVerifierCustody({...f.options,trackRetirement:true});
+  const proof={repository,task_id:task,attempt_id:attempt,revision:f.revision,tree:f.tree,
+    review_id:crypto.randomUUID(),report_digest:'a'.repeat(64),landed_sha:'b'.repeat(40),
+    pr_number:23,ci_runs:[24],observed_at:new Date().toISOString()};
+  let reads=0;
+  const run=mode=>runVerifierCleanupSlot({mode:resolveVerifierCleanupMode(mode,true),status:'idle',
+    readCheckpoint:async()=>null,saveCheckpoint:async()=>{},
+    sweep:args=>sweepVerifierCustody({targetRoot:f.targetRoot,application:'aetherwake',repository,gitBin,
+      observe:async()=>{reads++;return {state:'eligible',proof};},...args})});
+  assert.equal(await run('off'),null);
+  assert.equal(reads,0);
+  assert.equal(await readFile(join(snapshot.cwd,'src','item.txt'),'utf8'),'exact candidate\n');
+  assert.equal((await run(undefined)).status,'retired');
+  await assert.rejects(readFile(join(snapshot.cwd,'src','item.txt')),{code:'ENOENT'});
+  assert.equal(await readFile(join(f.workspace,'src','item.txt'),'utf8'),'exact candidate\n');
+});
