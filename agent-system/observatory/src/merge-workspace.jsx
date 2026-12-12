@@ -203,7 +203,7 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
       {autoCI && <p>Automatic CI reruns <strong>{autoCI.status}</strong>
         {autoCI.reason && <small> {autoCI.reason.replaceAll('_',' ')}</small>}
         {autoCI.status==='armed' && !access.ci_enabled && <small> CI write authorization is unavailable.</small>}</p>}
-      {run.merge_attempt && <p>Merge request <strong>{run.merge_attempt.status}</strong> · {run.merge_attempt.method.replaceAll('_', ' ')}</p>}
+      {run.merge_attempt && <p>Merge request <strong>{run.merge_attempt.status}</strong>{typeof run.merge_attempt.method==='string' && ' · ' + run.merge_attempt.method.replaceAll('_', ' ')}</p>}
       {!!run.evidence?.checks?.length && <section><h3>Required checks</h3><ul className="integration-evidence">
         {run.evidence.checks.map(check => <li key={JSON.stringify([check.context, check.app, check.source])}>
           <span>{check.context}</span><strong>{check.state}</strong>

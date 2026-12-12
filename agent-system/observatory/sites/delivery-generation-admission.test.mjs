@@ -497,6 +497,7 @@ for(const repeat of [false,true])test('current native CI generation: '+(repeat?'
   assert.equal(outcomes.filter(Boolean).length,1);
   const landed=outcomes.find(Boolean);
   assert.equal(landed.state,'merged');
+  assert.equal(landed.merge_attempt.method,'squash');
   assert.equal(landed.landed_ci.head,landedCommit);
   assert.deepEqual(landed.same_pull_advance,observed);
   assert.deepEqual(landed.delivery_generation_advance,observedNew.delivery_generation_advance);
