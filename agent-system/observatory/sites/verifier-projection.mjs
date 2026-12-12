@@ -1,12 +1,11 @@
 import { redactVerifierText } from './verifier-telemetry.mjs';
+export { verifierHeartbeatFreshMs as workerFreshMs } from './verifier-telemetry.mjs';
 
 const decode = (value) => value ? JSON.parse(value) : null;
 const list = value => Array.isArray(value) ? value : [];
 const verifiedStatuses = new Set(['passed', 'failed', 'blocked', 'skipped', 'not-applicable', 'unverified', 'inconclusive']);
 export const elapsed = (from, to) => Number.isSafeInteger(from) && Number.isSafeInteger(to) && to >= from ? to - from : null;
-export const workerFreshMs = 120_000;
-
-export function projectVerifierReview(row, now, events = [], detail = false) {
+export function projectVerifierReview(row, events = [], detail = false) {
   const snapshot = decode(row.snapshot);
   const report = decode(row.report);
   const counts = {declared:list(snapshot.criteria).length,completed:0,passed:0,failed:0,blocked:0,pending:0,running:0};
@@ -65,6 +64,35 @@ export function projectVerifierReview(row, now, events = [], detail = false) {
   const latest=events.at(-1)??event;
   const currentObjective=latest?.payload?.criterion_id;
   const completed = row.completed_at ?? row.cancelled_at ?? row.interrupted_at ?? null;
+  const prepared = events.some(item=>item.kind==='report_prepared') || event?.kind==='report_prepared';
+  const stale = Boolean(row.worker_stale);
+  const operationalStatus = !report && row.display_state==='interrupted' && stale ? 'worker-stopped-reporting' :
+    !report && row.display_state==='active' && prepared ? 'report-pending' : null;
+  const active = row.display_state==='active' && !stale && !prepared && !report;
+  const waiting = row.display_state==='queued' || (row.display_state==='active' && !stale && !prepared);
+  // Only the latest declared check with an observed start and no disposition
+  // is in progress. Starting a check is not itself verification evidence.
+  const focused = active ? events.findLast(item=>item.kind==='objective_started' &&
+    progress.get(item.payload?.criterion_id)?.status==='running' &&
+    criteria.some(criterion=>criterion.id===item.payload?.criterion_id))?.payload.criterion_id ?? null : null;
+  const checklist = {
+    run_id:row.id, task_id:row.task_id, attempt_id:row.attempt_id, revision:row.revision,
+    state:row.display_state, purpose:snapshot.purpose??'full', current:Boolean(row.current),
+    report_state:report ? 'recorded' :
+      waiting ? 'pending' : row.display_state==='active'&&!stale&&prepared ? 'prepared' : 'not-recorded',
+    report_prepared:prepared, worker_stale:stale, operational_status:operationalStatus, criterion_in_progress:focused,
+    criteria:criteria.map(criterion=>{
+      const result = results.has(criterion.id);
+      const status = result ? criterion.status : focused===criterion.id ? 'running' :
+        waiting && progress.get(criterion.id)?.status==='running' ? 'awaiting-result' :
+        waiting ? 'pending' : 'unverified';
+      return {id:criterion.id,description:criterion.description??criterion.title??criterion.id,status,
+        ...(result ? {finding:criterion.finding,repair:criterion.repair,evidence:criterion.evidence} : {}),
+        ...(report ? {advisories:advisories.filter(item=>item.criterion_id===criterion.id)
+          .map(({id,summary,repair})=>({id,summary,repair}))} : {}),
+      };
+    }),
+  };
   return {
     id:row.id,task_id:row.task_id,attempt_id:row.attempt_id,revision:row.revision,repository:row.repository,
     title:snapshot.title ?? row.task_title ?? row.task_id,objective:detail ? snapshot.objective ?? null : undefined,
@@ -75,7 +103,7 @@ export function projectVerifierReview(row, now, events = [], detail = false) {
     state:row.display_state,current:Boolean(row.current),outcome:report?.outcome ?? null,trigger:row.trigger,
     purpose:snapshot.purpose??'full',
     diagnostic:Boolean(row.diagnostic_request_id),can_cancel:row.display_state==='queued'&&Boolean(row.current),
-    can_reverify:Boolean(row.can_reverify),
+    can_reverify:Boolean(row.can_reverify) && operationalStatus!=='worker-stopped-reporting',
     policy_mode:row.policy_id ? 'independent' : 'manual',
     repair_count:snapshot.repair_count??null,
     repair_limit:snapshot.policy?.max_repairs ?? null,
@@ -83,7 +111,7 @@ export function projectVerifierReview(row, now, events = [], detail = false) {
       snapshot.repair_count>=snapshot.policy?.max_repairs?'Automatic continuation budget exhausted':
       snapshot.continuation_scope==='not_configured'?'Protected PR continuation lacks an authorized file scope':null:null,
     worker_id:row.worker_id ?? null,heartbeat_at:row.heartbeat_at ?? null,
-    worker_stale:row.heartbeat_at == null ? null : now - row.heartbeat_at > workerFreshMs,
+    worker_stale:stale,operational_status:operationalStatus,
     requested_at:row.requested_at ?? null,assigned_at:row.assigned_at ?? null,started_at:row.started_at ?? null,candidate_ready_at:snapshot.candidate_ready_at??null,
     completed_at:completed,updated_at:row.updated_at,
     execution_ms:elapsed(row.started_at,completed),queue_ms:elapsed(row.requested_at,row.assigned_at),
@@ -95,6 +123,6 @@ export function projectVerifierReview(row, now, events = [], detail = false) {
     eligible:row.display_state === 'queued' ? Boolean(row.queue_eligible) : undefined,
     queue_reason:row.display_state === 'queued' ? row.queue_eligible ? 'Waiting for a verifier worker' : 'Waiting for active verification authorization' : null,
     interruption_reason:row.interruption_reason ?? null,
-    ...(detail ? {criteria,findings,tests:[...tests.values()],evidence,prior_review_id:snapshot.previous_review_id??null,telemetry:report?.telemetry ?? null} : {}),
+    ...(detail ? {criteria,findings,checklist,tests:[...tests.values()],evidence,prior_review_id:snapshot.previous_review_id??null,telemetry:report?.telemetry ?? null} : {}),
   };
 }

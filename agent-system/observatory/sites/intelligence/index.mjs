@@ -114,8 +114,9 @@ export async function invokeCapability({ definition, prepared, model, provider, 
   }
   const refs = [...new Set([...output.refs, ...(definition.referenceIds?.(value, prepared) ?? [])])];
   if (refs.some(id => !manifest.has(id))) return intelligenceState('INVALID_OUTPUT', accounting);
+  const sources = refs.map(id => manifest.get(id));
   return intelligenceState('READY', {
-    value, sources: refs.map(id => manifest.get(id)), coverage: prepared.coverage,
+    value, sources: definition.presentSources?.(sources, prepared) ?? sources, coverage: prepared.coverage,
     model: model.id, tier: model.tier, ...accounting,
     ...(definition.present ? { presentation: sanitizeOutput(definition.present(value, prepared)) } : {}),
   });

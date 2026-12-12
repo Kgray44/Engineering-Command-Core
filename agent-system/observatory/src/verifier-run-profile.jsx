@@ -10,6 +10,8 @@ import {
   activeRun, deriveRunEvidence, elapsedBetween, list, mergeRunEvents, runElapsed, stateKey, timestamp,
 } from './verifier-run-data.mjs';
 import {VerifierIntelligence} from './verifier-intelligence.jsx';
+import {VerifierChecklist} from './verifier-checklist.jsx';
+import {statusLabel} from './verifier-dashboard-data.mjs';
 import './verifier-run-profile.css';
 
 const sections = ['Overview', 'Objectives', 'Timeline', 'Findings', 'Tests', 'Logs', 'Evidence', 'Related runs'];
@@ -26,6 +28,7 @@ const statuses = {
   'externally-blocked':[CircleAlert, 'blocked'], queued:[Clock3, 'proposed'], pending:[Clock3, 'proposed'],
   active:[CircleDot, 'running'], running:[CircleDot, 'running'], verifying:[CircleDot, 'running'],
   'awaiting-verification':[Clock3, 'proposed'],
+  'report-pending':[Clock3, 'proposed'], 'worker-stopped-reporting':[CircleAlert, 'blocked'],
 };
 const eventLabels = {
   queued:'Verification queued', assigned:'Worker assigned', worker_started:'Worker started',
@@ -69,7 +72,8 @@ function when(value, short = false) {
 function Status({value}) {
   const key = stateKey(value);
   const [Icon, tone] = statuses[key] ?? [Circle, 'unavailable'];
-  return <span className={'status vr-status status-' + tone}><Icon size={15} aria-hidden="true"/>{runLabels[key] ?? label(key)}</span>;
+  return <span className={'status vr-status status-' + tone}><Icon size={15} aria-hidden="true"/>{runLabels[key] ??
+    (key==='report-pending'||key==='worker-stopped-reporting' ? statusLabel(key) : label(key))}</span>;
 }
 
 function emptyProfile(runId) {
@@ -648,13 +652,20 @@ export function VerifierRunProfile({
   const eventProps = {events, live, more:snapshot.more, busy, loadMore};
   const testReferences = evidenceItems.filter(item => ['test', 'native'].includes(item.type)).length;
   const objectiveProps = {criteria, tests, findings, onInspect:openSection};
+  const checklist=run.checklist??{
+    revision:run.revision,current:run.current,state:run.state,worker_stale:run.worker_stale,
+    report_state:run.outcome?'recorded':terminal?'not-recorded':'pending',
+    report_prepared:events.some(event=>event.kind==='report_prepared'),
+    criterion_in_progress:criteria.findLast(item=>item.status==='running')?.id,
+    criteria,
+  };
   const Heading = primaryHeading ? 'h1' : 'h2';
   return <article className="verifier-run-profile" aria-label="Verification run">
     <header className="vr-header">
       <div className="vr-header-meta">{back}<span className="vr-freshness">
         {snapshot.status === 'error' ? 'Refresh failed · last recorded state' :
           'Refreshed ' + when(snapshot.refreshedAt, true)}
-      </span><Status value={run.outcome ?? run.state}/></div>
+      </span><Status value={run.outcome ?? run.operational_status ?? run.state}/></div>
       <Heading ref={title} tabIndex={primaryHeading ? -1 : undefined}>{run.title ?? run.task_id}</Heading>
       <div className="vr-run-subtitle">
         <span>{run.purpose==='custody'?'Git custody only':run.purpose==='completion'?'Pre-PR completion check':
@@ -666,9 +677,8 @@ export function VerifierRunProfile({
       <div className="vr-header-meta"><span className="vr-muted">Run <CopyValue value={run.id}/></span>
         {run.worker_id && <span className="vr-muted">Worker <code>{run.worker_id}</code></span>}
         {run.current === false && stateKey(run.outcome ?? run.state) !== 'superseded' && <Status value="superseded"/>}
-        {live && run.worker_stale && <span className="vr-status vr-status-blocked">Worker heartbeat is stale</span>}
       </div>
-      {live && (run.stage || currentStage) && <p className="vr-current-stage"><CircleDot size={15} aria-hidden="true"/>
+      {live && run.operational_status!=='report-pending' && (run.stage || currentStage) && <p className="vr-current-stage"><CircleDot size={15} aria-hidden="true"/>
         {run.activity ?? eventLabels[run.stage ?? currentStage.kind] ?? label(run.stage ?? currentStage.kind)}</p>}
       {(run.continuation_blocker ?? run.blocker ?? run.queue_reason ?? run.interruption_reason) && <p className="notice">
         <CircleAlert size={16} aria-hidden="true"/>{run.continuation_blocker ?? run.blocker ?? run.queue_reason ?? label(run.interruption_reason)}</p>}
@@ -686,11 +696,11 @@ export function VerifierRunProfile({
       <button className="text-button" type="button" onClick={() => openSection(section)}>Clear objective filter</button>
     </div>}
     {section === 'Overview' && <>
+      <VerifierChecklist checklist={checklist} stale={snapshot.status==='error'}/>
       <AssessmentSummary run={run} criteria={criteria} findings={findings} terminal={terminal}
         lineage={lineage} onFindings={() => openSection('Findings')}/>
       <VerifierIntelligence key={run.id} run={run} related={related} headers={headers} section={section} runHref={runHref}
         onInspect={() => openSection('Evidence')}/>
-      <Objectives {...objectiveProps} preview onShowAll={() => openSection('Objectives')}/>
       <Events {...eventProps} preview onShowAll={() => openSection('Timeline')}/>
       <RelatedRuns {...relatedProps}/>
       <RunIdentity run={run} events={events} lineage={lineage}/>

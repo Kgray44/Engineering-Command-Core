@@ -18,6 +18,7 @@ import { combinedTelemetry, ingestTaskTelemetry, sha256, telemetryBaseline } fro
 import { createOpenAIModelPricing } from './openai-pricing.mjs';
 import { telemetryTaskId } from '../telemetry-delta.mjs';
 import { engineeringMemoryPath, searchEngineeringLessons } from './engineering-memory.mjs';
+import { scheduleEngineeringKnowledge } from './engineering-knowledge.mjs';
 import { executionIntelligencePath, executionIntelligenceRoute, executionMemoryRoute, executionScope } from './execution-routes.mjs';
 
 const MAX_PROPOSALS = 500;
@@ -39,7 +40,7 @@ export function createWorker({ assets, validate, sourceRevision, validateEvent, 
     const { main } = await cachedGitHub(env.DB, fetcher, validate, env.GITHUB_READ_TOKEN || env.GITHUB_PROPOSAL_TOKEN, Date.now(), repository);
     return isRevision(main.revision) && (main.status === 'available' || (main.status === 'stale' && main.observed_at)) ? main : null;
   }
-  async function api(request, env, url, infer) {
+  async function api(request, env, url, infer, context) {
     // Sites dispatch sets this header after authenticating the visitor and applying
     // the owner-only access policy. Service credentials lack visitor identity.
     const owner = request.headers.get('oai-authenticated-user-id');
@@ -153,6 +154,8 @@ export function createWorker({ assets, validate, sourceRevision, validateEvent, 
         access.publish_enabled ? env.GITHUB_INTEGRATION_PUBLISH_TOKEN : null, repository);
       const rerunJob = integrationCIRerunner({env,owner,verification,fetcher,repository});
       const result = await integrationOperation({ db: env.DB, owner, namespace, github, access, body, rerunJob, repository });
+      if (application && !readOnly && result.status<400)
+        await scheduleEngineeringKnowledge(context,env.DB,executionScope(application,owner,namespace),'integration');
       return json(result.body, result.status);
     }
 
@@ -164,6 +167,8 @@ export function createWorker({ assets, validate, sourceRevision, validateEvent, 
       const result=await taskOperation({
         db:env.DB,owner,namespace,body,validate,revision:()=>taskRevision(env),access,repository,projectAware:Boolean(application),cloudEnabled:env.OBSERVATORY_CODEX_CLOUD==='enabled', selectorsEnabled:env.OBSERVATORY_CODEX_SELECTORS==='enabled',
       });
+      if (application && access==='owner' && body.op==='command' && result.status<400)
+        await scheduleEngineeringKnowledge(context,env.DB,executionScope(application,owner,namespace),'tasks');
       if (body.op==='list'&&result.status===200&&access==='owner') {
         const codex=isTaskWorkerKey(env.OBSERVATORY_TASK_WORKER_KEY)?'configured':'not_configured';
         return json({...result.body,executor_access:{codex}});
@@ -206,6 +211,8 @@ export function createWorker({ assets, validate, sourceRevision, validateEvent, 
       try { body = JSON.parse(await readBounded(request.body, MAX_SYNC_BYTES)); }
       catch (cause) { return error('Invalid telemetry update payload', cause instanceof RangeError ? 413 : 400); }
       const result = await ingestTaskTelemetry({ db: env.DB, owner, namespace, id, body, validate, validateEvent, repository });
+      if (application && owner===env.OBSERVATORY_TASK_ENGINE_OWNER_ID && result.status<400)
+        await scheduleEngineeringKnowledge(context,env.DB,executionScope(application,owner,namespace),'notes');
       return json(result.body, result.status);
     }
 
@@ -357,7 +364,7 @@ export function createWorker({ assets, validate, sourceRevision, validateEvent, 
       const url = new URL(request.url);
       if(url.pathname === '/mcp') return mcp(request, env, {validate, validateEvent, fetcher, application, taskRevision: () => taskRevision(env),executionEnabled,executionInference,context});
       if (url.pathname === '/api' || url.pathname.startsWith('/api/')) {
-        try { return await api(request, env, url, infer); }
+        try { return await api(request, env, url, infer, context); }
         catch { return error('Observatory data temporarily unavailable', 503); }
       }
       if (!['GET', 'HEAD'].includes(request.method)) return error('Method not allowed', 405);

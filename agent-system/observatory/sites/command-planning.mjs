@@ -162,16 +162,51 @@ async function selectDocuments(reader,question,priorPlanningQuestion,labels,comm
   // Keep the best plan and one exact-phase record of what was actually accepted.
   const selected=[...new Set([governing,markdown[0],outcome,...markdown])].filter(Boolean).slice(0,governing?4:3);
   const outcomes=await Promise.allSettled(selected.map(entry=>readDocument(reader,entry,query,phase,commit,signal)));
-  return outcomes.flatMap(outcome=>outcome.status==='fulfilled'&&outcome.value?[outcome.value]:[]).slice(0,3);
+  const documents=outcomes.flatMap(outcome=>outcome.status==='fulfilled'&&outcome.value?[outcome.value]:[]).slice(0,3);
+  return {documents,folders,phase,query};
 }
 
-export async function readPlanningDocuments({reader,scope,token,question,priorPlanningQuestion,labels=[],memo,signal,phase,planned}) {
+function remember(memo,key,read) {
+  if(!memo) return read();
+  if(!memo.has(key)) memo.set(key,read());
+  return memo.get(key);
+}
+
+async function readPullPlan(reader,repository,link,found,signal,memo) {
+  const {number,revision}=link;
+  const {data:pull}=await reader.get('/pulls/'+number,192*1024);
+  if(pull?.number!==number||pull.state!=='open'||pull.merged===true||pull.head?.sha!==revision||
+      pull.head?.repo?.full_name?.toLowerCase()!==repository||pull.base?.repo?.full_name?.toLowerCase()!==repository) return [];
+  const pullRequest={number,draft:pull.draft===true};
+  const {folders,phase,query}=found;
+  const key=JSON.stringify([number,revision,pullRequest.draft,folders.map(folder=>folder.path),phase,query]);
+  return remember(memo,key,async()=>{
+    const directories=await Promise.all(folders.map(async folder=>{
+      const {data}=await reader.get('/contents/'+route(folder.path)+'?ref='+revision,160*1024).catch(()=>({data:null}));
+      return Array.isArray(data)?data.filter(entry=>entry.type==='file'&&documentSegment(entry.name)&&
+        entry.path===folder.path+'/'+entry.name&&phaseNumber(entry.path)===phase):[];
+    }));
+    const matches=candidates(directories.flat(),query,phase).slice(0,2);
+    const excerpts=await Promise.allSettled(matches.map(entry=>readDocument(reader,entry,query,phase,revision,signal)));
+    return excerpts.flatMap(result=>result.status==='fulfilled'&&result.value?[{...result.value,pullRequest}]:[]);
+  });
+}
+
+export async function readPlanningDocuments({reader,scope,token,question,priorPlanningQuestion,labels=[],memo,signal,phase,planned,linkedPulls=[]}) {
   if(scope.namespace!=='live'||scope.repository.toLowerCase()!==planningRepository.toLowerCase()||!token) return null;
   const {data:main}=await reader.get('/git/ref/heads/main',64*1024);
   const commit=main?.object?.sha;
   if(main?.ref!=='refs/heads/main'||main.object?.type!=='commit'||!isRevision(commit)) return null;
   const key=JSON.stringify([commit,question,priorPlanningQuestion,labels,phase,planned]);
-  if(!memo) return selectDocuments(reader,question,priorPlanningQuestion,labels,commit,signal,phase,planned);
-  if(!memo.has(key)) memo.set(key,selectDocuments(reader,question,priorPlanningQuestion,labels,commit,signal,phase,planned));
-  return memo.get(key);
+  const found=await remember(memo,key,()=>selectDocuments(reader,question,priorPlanningQuestion,labels,commit,signal,phase,planned));
+  const landedDesign=found.documents.some(doc=>phaseNumber(doc.path)===found.phase&&
+    /\b(?:design|implementation plan|governing|requirements)\b/i.test(doc.path.split('/').at(-1).replaceAll('_',' ')));
+  if(!found.phase||!found.folders.length||landedDesign) return found.documents;
+  // Recheck the pull identity on every preparation, before reusing its pinned excerpts.
+  for(const link of linkedPulls) {
+    const proposed=(await readPullPlan(reader,scope.repository.toLowerCase(),link,found,signal,memo).catch(()=>[]))
+      .filter(doc=>!found.documents.some(landed=>landed.path===doc.path));
+    if(proposed.length) return [...proposed,...found.documents].slice(0,3);
+  }
+  return found.documents;
 }

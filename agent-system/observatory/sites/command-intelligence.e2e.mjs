@@ -25,6 +25,7 @@ test('Command Center navigation and owner Memory controls work through a real de
   t.after(()=>browser.close());
   let generated=0;
   let planned=0;
+  const blockedReview=crypto.randomUUID();
   const handoffGate=Promise.withResolvers();
   const provider=createMockProvider(async ({sources,input,schemaName})=>{
     if(schemaName==='INT_08_plan') {
@@ -32,13 +33,33 @@ test('Command Center navigation and owner Memory controls work through a real de
       assert.equal(input.evidence,undefined);
       const clarification=input.question==='Is that breakdown something we have seen before?'?'failure':'none';
       const depth=input.question==='Walk me through this initiative and the work it covers.'?'detailed':'brief';
-      const view=input.question==='Find memory about the replacement runner receipt'?'memory':input.context.project?'project':'projects';
+      const view=input.context.verifierRun?'verifier-run'
+        :input.context.page==='verifier'?['workers','verifier-overview','running-work'][input.history.length]
+          :input.question==='Find memory about the replacement runner receipt'?'memory':input.context.project?'project':'projects';
       const reads=clarification==='none'?[{view,scope:'context',project:'',target:'',phase:0,query:''}]:[];
       return {output:{data:{depth,cards:false,clarification,clarificationOptions:[],reads},refs:[]}};
     }
     generated++;
     if(input.clarification) return {output:{data:{title:'',answer:input.clarification,
       keyPoints:[],sections:[],metricIds:[],nextStep:'',limitation:''},refs:[]}};
+    const exactRun=input.evidence?.[0]?.record.id===blockedReview?input.evidence[0]:null;
+    if(exactRun) {
+      assert.deepEqual(sources,[exactRun.id]);
+      assert.equal(exactRun.record.outcome,'externally-blocked');
+      assert.equal(exactRun.record.findings[0].summary,'The runner could not mount the qualification fixture.');
+      assert.deepEqual(input.history,[]);
+      return {output:{data:{title:'Blocked assessment',answer:'The runner could not mount the qualification fixture.',
+        keyPoints:[],sections:[],metricIds:[],nextStep:'',limitation:''},refs:[exactRun.id]}};
+    }
+    const activity=input.evidence?.find(item=>['verifier-overview','running-work'].includes(item.type));
+    if(activity) {
+      assert.ok(input.history.length>0);
+      const title=activity.type==='verifier-overview'?'Verifier activity':'Work underway';
+      return {output:{data:{title,answer:'The current scoped activity is recorded.',
+        keyPoints:[],sections:[],metricIds:[],nextStep:'',limitation:''},refs:[activity.id]}};
+    }
+    if(input.question==='Give me an executor heartbeat readout.') return {output:{data:{title:'Task workers',
+      answer:'The current task worker evidence is available.',keyPoints:[],sections:[],metricIds:[],nextStep:'',limitation:''},refs:sources.slice(0,1)}};
     if(!input.question) {
       const authorization=input.evidence.find(({record})=>record.kind==='authorization');
       assert.ok(authorization);
@@ -369,7 +390,7 @@ test('Command Center navigation and owner Memory controls work through a real de
   await page.getByRole('heading',{name:'Original symptoms'}).waitFor();
   await page.getByRole('heading',{name:'Synthetic runner lost its lease',exact:true}).scrollIntoViewIfNeeded();
   await capture('memory-lesson-mobile');
-  await page.getByRole('link',{name:'Open Verifier receipt'}).waitFor();
+  await page.getByRole('link',{name:'Open failed Verifier receipt'}).waitFor();
   await page.getByText('Review applicability and retention',{exact:true}).click();
   await page.getByLabel('Runtime',{exact:true}).fill('Node 22');
   await page.getByRole('button',{name:'Save lesson review',exact:true}).click();
@@ -487,4 +508,39 @@ test('Command Center navigation and owner Memory controls work through a real de
   assert.equal(await dialog.getByRole('article',{name:'Synthetic answer'}).last().locator('.ecc-chat-sections').count(),0);
   assert.equal(await dialog.getByRole('article',{name:'Synthetic answer'}).last().getByText('Open the scoped Project record.',{exact:true}).count(),0);
   await capture('ask-brief-desktop');
+
+  const blockedHead='c'.repeat(40);
+  insertReview.run(owner,'live',repository,blockedReview,taskId,1,crypto.randomUUID(),blockedHead,'externally-blocked',
+    JSON.stringify({title:'Fixture qualification run',spec_version:1,criteria:[{id:'mount',description:'Mount the fixture'}]}),
+    JSON.stringify({tree:blockedHead,outcome:'externally-blocked',criteria:[{id:'mount',status:'blocked',
+      finding:'The runner could not mount the qualification fixture.'}]}),'digest-'+blockedReview,Date.now(),Date.now());
+  await dialog.getByRole('button',{name:'Close Ask ECC',exact:true}).click();
+  await dialog.waitFor({state:'hidden'});
+  await page.goto(stage.origin+'/#verifier/run/'+blockedReview);
+  await page.getByRole('heading',{name:'Fixture qualification run',exact:true}).waitFor();
+  await askTrigger.click();
+  await input.fill('What stopped the assessment I have open?');
+  await input.press('Enter');
+  const blockedReply=dialog.getByRole('article',{name:'Synthetic answer'}).last();
+  await blockedReply.getByText('The runner could not mount the qualification fixture.',{exact:true}).waitFor();
+  await blockedReply.getByText('Sources (1)',{exact:true}).click();
+  assert.equal(await blockedReply.getByRole('link',{name:'Fixture qualification run',exact:true}).getAttribute('href'),
+    '#verifier/run/'+blockedReview);
+  await capture('ask-open-verifier-run');
+  await dialog.getByRole('button',{name:'Close Ask ECC',exact:true}).click();
+  await dialog.waitFor({state:'hidden'});
+  await page.goto(stage.origin+'/#verifier');
+  await askTrigger.click();
+  await input.fill('Give me an executor heartbeat readout.');
+  await input.press('Enter');
+  await dialog.getByRole('heading',{name:'Task workers',exact:true}).waitFor();
+  await input.fill('And the independent reviews? Any in flight?');
+  await input.press('Enter');
+  const overview=dialog.getByRole('article',{name:'Synthetic answer'}).last();
+  await overview.getByRole('heading',{name:'Verifier activity',exact:true}).waitFor();
+  await overview.getByText('Sources (1)',{exact:true}).click();
+  assert.equal(await overview.getByRole('link',{name:'Verifier dashboard',exact:true}).getAttribute('href'),'#verifier');
+  await input.fill('Zoom out across engineering. What has work going through it?');
+  await input.press('Enter');
+  await dialog.getByRole('heading',{name:'Work underway',exact:true}).waitFor();
 });

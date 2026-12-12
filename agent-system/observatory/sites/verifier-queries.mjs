@@ -89,11 +89,16 @@ function historyWhere(filters, options) {
   return {clause:where.length ? 'WHERE '+where.join(' AND ') : '',bindings};
 }
 
+const latestEvent = `(SELECT json_object('kind',e.kind,'recorded_at',e.recorded_at,'payload',json(e.payload))
+  FROM verifier_run_events e WHERE e.owner_id=v.owner_id AND e.namespace=v.namespace AND e.repository=v.repository
+  AND e.review_id=v.id AND e.kind IN ('assigned','worker_started','workspace_unavailable','candidate_validated','investigation_started','report_prepared','execution_interrupted')
+  ORDER BY e.sequence DESC LIMIT 1)`;
+
 const baseRows = `WITH RECURSIVE ${projectTree}, scoped AS (
   SELECT v.*, json_extract(p.record,'$.title') AS task_title, ${projectFields},
   p.version=v.task_version AND (v.policy_id IS NULL OR k.id IS NOT NULL) AS current,
   (v.policy_id IS NULL OR k.expires_at>?) AS queue_eligible,
-  COALESCE(v.requested_at,v.updated_at) AS observed_at,
+  COALESCE(v.requested_at,v.updated_at) AS observed_at, ${latestEvent} AS latest_event,
   COALESCE(json_extract(v.snapshot,'$.trigger'),
     CASE WHEN v.policy_id IS NULL THEN 'manual' ELSE 'automatic' END) AS trigger
   FROM verifier_reviews v
@@ -102,16 +107,18 @@ const baseRows = `WITH RECURSIVE ${projectTree}, scoped AS (
     AND k.task_id=v.task_id AND k.id=v.policy_id
   ${projectJoin("CASE WHEN json_type(v.snapshot,'$.project_id') IS NOT NULL THEN json_extract(v.snapshot,'$.project_id') ELSE p.project_id END")}
   WHERE v.owner_id=? AND v.namespace=? AND v.repository=?
-), runs AS (
-  SELECT scoped.*, CASE WHEN cancelled_at IS NOT NULL THEN 'cancelled' WHEN NOT current THEN 'superseded'
-    WHEN state='active' AND (typeof(lease_until)<>'integer' OR lease_until<=?) THEN 'interrupted'
-    ELSE state END AS display_state
+), freshness AS (
+  /* Claim leases grant operational authority; they are not evidence of worker liveness.
+     Project stale claims without mutating the lease or authorizing another attempt. */
+  SELECT scoped.*, state='active' AND report IS NULL AND NULLIF(MAX(COALESCE(heartbeat_at,0),COALESCE(assigned_at,0),
+    COALESCE(started_at,0),COALESCE(json_extract(latest_event,'$.recorded_at'),0)),0) < ? AS worker_stale
   FROM scoped
+), runs AS (
+  SELECT freshness.*, CASE WHEN cancelled_at IS NOT NULL THEN 'cancelled' WHEN NOT current THEN 'superseded'
+    WHEN state='active' AND (interrupted_at IS NOT NULL OR worker_stale OR typeof(lease_until)<>'integer' OR lease_until<=?) THEN 'interrupted'
+    ELSE state END AS display_state
+  FROM freshness
 )`;
-
-const latestEvent = `(SELECT json_object('kind',e.kind,'recorded_at',e.recorded_at,'payload',json(e.payload))
-  FROM verifier_run_events e WHERE e.owner_id=r.owner_id AND e.namespace=r.namespace AND e.repository=r.repository
-  AND e.review_id=r.id AND e.kind IN ('assigned','worker_started','workspace_unavailable','candidate_validated','investigation_started','report_prepared','execution_interrupted') ORDER BY e.sequence DESC LIMIT 1) AS latest_event`;
 
 const sortOrders = {
   oldest:'observed_at ASC,id ASC', newest:'observed_at DESC,id DESC',
@@ -126,11 +133,11 @@ export async function verifierQuery({db,owner,namespace,repository,params,dispat
   if (!filters) return problem(400,'Invalid verification query');
   const access = accessEnabled(dispatch);
   const q = (sql,...args) => db.prepare(sql).bind(...args);
-  const run = (sql,...args) => q(baseRows + ' ' + sql,owner,namespace,owner,namespace,now,owner,namespace,repository,now,...args);
+  const run = (sql,...args) => q(baseRows + ' ' + sql,owner,namespace,owner,namespace,now,owner,namespace,repository,now-workerFreshMs,now,...args);
   const scope = [owner,namespace,repository];
   const offset = Math.min(Number.MAX_SAFE_INTEGER,(filters.page-1)*pageSize);
   const take = rows => rows.results;
-  const present = rows => rows.map(row => projectVerifierReview(row,now));
+  const present = rows => rows.map(row => projectVerifierReview(row));
 
   if (filters.view === 'dashboard') {
     const {clause,bindings} = historyWhere(filters);
@@ -159,14 +166,14 @@ export async function verifierQuery({db,owner,namespace,repository,params,dispat
     const condition = where.join(' AND ');
     const [counts,active,queue,workers,policies] = await Promise.all([
       run(`SELECT display_state,COUNT(*) AS n FROM runs WHERE ${condition} GROUP BY display_state`,...bindings).all().then(take),
-      run(`SELECT r.*, ${latestEvent} FROM runs r WHERE ${condition} AND display_state='active' ORDER BY assigned_at,id LIMIT 10`,...bindings).all().then(take),
+      run(`SELECT * FROM runs WHERE ${condition} AND display_state='active' ORDER BY assigned_at,id LIMIT 10`,...bindings).all().then(take),
       run(`SELECT * FROM runs WHERE ${condition} AND display_state='queued' ORDER BY updated_at,id LIMIT ? OFFSET ?`,
         ...bindings,pageSize,offset).all().then(take),
-      q(`SELECT w.*, (SELECT id FROM verifier_reviews r WHERE r.owner_id=w.owner_id AND r.namespace=w.namespace
-        AND r.repository=w.repository AND r.worker_id=w.worker_id AND r.state='active' AND r.cancelled_at IS NULL AND r.lease_until>? ORDER BY r.updated_at DESC LIMIT 1) AS active_review_id,
+      run(`SELECT w.*, (SELECT id FROM runs r WHERE r.worker_id=w.worker_id
+        AND r.display_state='active' ORDER BY r.updated_at DESC LIMIT 1) AS active_review_id,
         (SELECT COUNT(*) FROM verifier_reviews r WHERE r.owner_id=w.owner_id AND r.namespace=w.namespace
         AND r.repository=w.repository AND r.worker_id=w.worker_id AND r.report_digest IS NOT NULL) AS completed
-        FROM verifier_workers w WHERE w.owner_id=? AND w.namespace=? AND w.repository=? ORDER BY last_seen_at DESC LIMIT 128`,now,...scope).all().then(take),
+        FROM verifier_workers w WHERE w.owner_id=? AND w.namespace=? AND w.repository=? ORDER BY last_seen_at DESC LIMIT 128`,...scope).all().then(take),
       q(`WITH RECURSIVE ${projectTree}
         SELECT COUNT(*) AS n FROM verifier_policies k
         JOIN proposals p ON p.owner_id=k.owner_id AND p.namespace=k.namespace AND p.task_id=k.task_id
@@ -182,7 +189,7 @@ export async function verifierQuery({db,owner,namespace,repository,params,dispat
       AND review_id IN (${activeIds.map(()=>'?').join(',')}) ORDER BY sequence`,...scope,...activeIds).all().then(take) : [];
     return ok({access,automatic:policies.n>0,active_count:counts.find(row=>row.display_state==='active')?.n??0,
       queue_count:counts.find(row=>row.display_state==='queued')?.n??0,page:filters.page,page_size:pageSize,
-      active:active.map(row=>projectVerifierReview(row,now,activeEvents.filter(event=>event.review_id===row.id).map(publicEvent))),
+      active:active.map(row=>projectVerifierReview(row,activeEvents.filter(event=>event.review_id===row.id).map(publicEvent))),
       queue:present(queue).map(item=>({...item,queue_reason:item.eligible&&(!dispatch||!workers.some(row=>now-row.last_seen_at<=workerFreshMs))
         ? 'Verifier worker unavailable' : item.queue_reason})),
       workers:workers.map(row=>({worker_id:row.worker_id,last_seen_at:row.last_seen_at,version:row.version,
@@ -193,14 +200,26 @@ export async function verifierQuery({db,owner,namespace,repository,params,dispat
   if (filters.view === 'candidates') return queryCandidates(q,filters,access,scope,offset);
   if (filters.view === 'task') {
     if (!filters.task) return problem(400,'Task identity required');
-    const [reviews,candidates] = await Promise.all([
+    const [reviews,candidates,current] = await Promise.all([
       run("SELECT * FROM runs WHERE task_id=? ORDER BY current DESC, observed_at DESC,id DESC LIMIT 8",filters.task).all().then(take),
       queryCandidates(q,filters,access,scope,0),
+      run(`SELECT r.* FROM runs r WHERE task_id=? AND current=1
+        AND COALESCE(json_extract(snapshot,'$.purpose'),'full')<>'custody'
+        AND EXISTS (SELECT 1 FROM proposals p WHERE p.owner_id=r.owner_id AND p.namespace=r.namespace
+          AND p.task_id=r.task_id AND json_extract(p.record,'$.repository')=r.repository
+          AND json_extract(p.engine,'$.attempts[#-1].id')=r.attempt_id
+          AND json_extract(p.engine,'$.attempts[#-1].candidate_revision')=r.revision)
+        ORDER BY (display_state IN ('active','queued')) DESC, (display_state='cancelled') ASC, observed_at DESC,id DESC LIMIT 1`,
+        filters.task).first(),
     ]);
-    return ok({access,reviews:present(reviews),candidate:candidates.body.candidates[0]??null});
+    const summaryEvents=current ? await q(`SELECT sequence,kind,category,recorded_at,payload FROM verifier_run_events
+      WHERE owner_id=? AND namespace=? AND repository=? AND review_id=? AND category IN ('lifecycle','objective')
+      ORDER BY sequence`,...scope,current.id).all().then(take) : [];
+    const checklist=current ? projectVerifierReview(current,summaryEvents.map(publicEvent),true).checklist : null;
+    return ok({access,reviews:present(reviews),candidate:candidates.body.candidates[0]??null,checklist});
   }
 
-  const row = await run(`SELECT r.*, ${latestEvent} FROM runs r WHERE id=?`,filters.run).first();
+  const row = await run('SELECT * FROM runs WHERE id=?',filters.run).first();
   if (!row) return problem(404,'Verification run unavailable');
   const [eventRows,summaryEvents,related,task,deliveries] = await Promise.all([
     q(`SELECT sequence,kind,category,recorded_at,payload FROM verifier_run_events
@@ -217,7 +236,7 @@ export async function verifierQuery({db,owner,namespace,repository,params,dispat
   const events=eventRows.slice(0,eventPageSize).map(publicEvent);
   const candidate=await queryCandidates(q,{...filters,task:row.task_id},access,scope,0);
   const choice=candidate.body.candidates[0];
-  const review=projectVerifierReview({...row,can_reverify:choice?.can_reverify&&choice.review_id===row.id},now,summaryEvents.map(publicEvent),true);
+  const review=projectVerifierReview({...row,can_reverify:choice?.can_reverify&&choice.review_id===row.id},summaryEvents.map(publicEvent),true);
   const related_runs=present(related);
   const confirmed=related.filter(item=>item.state==='passed'&&item.diagnostic_request_id==null&&
     decode(item.snapshot)?.previous_review_id===row.id);
