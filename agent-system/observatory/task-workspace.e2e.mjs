@@ -72,6 +72,47 @@ test('Merge Workspace sends exact owner rerun controls and renders sanitized ste
   assert.deepEqual(operations.map(({op})=>op),['arm_ci_reruns','disarm_ci_reruns','refresh','inspect_logs']);
 });
 
+test('Merge Workspace renders generation outcomes without offering another write', {timeout:120_000}, async t=>{
+  const {origin}=await start(t);
+  const browser=await chromium.launch({headless:true,
+    ...(process.env.OBSERVATORY_BROWSER_EXECUTABLE?{executablePath:process.env.OBSERVATORY_BROWSER_EXECUTABLE}:{})});
+  t.after(()=>browser.close());
+  const page=await browser.newPage({reducedMotion:'reduce',viewport:{width:1080,height:780}});
+  const errors=[], writes=[];
+  page.on('pageerror',error=>errors.push(error.message));
+  const head='a'.repeat(40), landed='c'.repeat(40);
+  const outcomes=[
+    {pr_number:51,state:'merged',merge_attempt:{status:'merged',method:'squash'},evidence:{merged_sha:landed}},
+    {pr_number:52,state:'blocked',delivery_generation_merge:{state:'merge_rejected',http_status:403}},
+    {pr_number:53,state:'blocked',delivery_generation_merge:{state:'merge_not_sent'}},
+    {pr_number:54,state:'blocked',delivery_generation_disposition:{state:'repair_budget_exhausted'}},
+    {pr_number:55,state:'merged',merge_attempt:{status:'merged'},evidence:{merged_sha:'d'.repeat(40)}},
+  ].map(run=>({id:'00000000-0000-4000-8000-0000000000'+run.pr_number,version:1,head_sha:head,policy:{repair_limit:3},
+    delivery_generation_advance:{head},...run}));
+  await page.route('**/api/integrations/v1**',async route=>{
+    const request=route.request();
+    if(request.method()!=='GET')writes.push(request.method());
+    const id=new URL(request.url()).searchParams.get('id');
+    return route.fulfill({json:id?{run:outcomes.find(run=>run.id===id),access:{},events:[]}:{runs:outcomes,access:{}}});
+  });
+  await page.goto(origin+'/#merge');
+  const select=pr=>page.getByRole('button',{name:new RegExp('PR #'+pr)}).click();
+  await select(51);
+  await page.getByText('Merge request merged · squash',{exact:true}).waitFor({timeout:5000});
+  await page.getByText(landed,{exact:true}).waitFor({timeout:5000});
+  await select(52);
+  await page.getByText(/GitHub rejected the exact merge request/).waitFor({timeout:5000});
+  assert.equal(await page.getByRole('button',{name:'Refresh GitHub evidence'}).count(),0);
+  await select(53);
+  await page.getByText(/ECC stopped before sending the merge request/).waitFor({timeout:5000});
+  await select(54);
+  await page.getByText(/No further automatic write will occur/).waitFor({timeout:5000});
+  await select(55);
+  await page.getByText('d'.repeat(40),{exact:true}).waitFor({timeout:5000});
+  assert.deepEqual(errors,[]);
+  assert.deepEqual(writes,[]);
+});
+
 async function start(t, { canonical = false, verifier = false, revision = 'a'.repeat(40) } = {}) {
   const sql = new DatabaseSync(':memory:');
   t.after(() => sql.close());

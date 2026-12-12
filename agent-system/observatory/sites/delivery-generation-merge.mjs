@@ -108,7 +108,7 @@ export async function reconcileGenerationLanding({db,owner,namespace,run,github,
     !Array.isArray(landed.runs)||!landed.runs.length||!landed.runs.every(run=>Number.isSafeInteger(run)&&run>0))
     return {state:'awaiting_exact_landed_ci',provider_state:landed?.state??'unknown'};
   const next={...run,version:run.version+1,state:'merged',evidence,landed_ci:landed,
-    merge_attempt:{id:row.reservation_id,head_sha:observed.head,base_sha:observed.base_stop,checks:reservation.checks,status:'merged'},
+    merge_attempt:{id:row.reservation_id,head_sha:observed.head,base_sha:observed.base_stop,checks:reservation.checks,status:'merged',method:'squash'},
     delivery_generation_landed:{generation_id:observed.generation_id,reservation_id:row.reservation_id,send_event:row.send_event,event_id:operation_id}};
   const at=new Date(now).toISOString();
   try{
