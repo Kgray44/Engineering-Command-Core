@@ -41,6 +41,11 @@ const process=async (db,start=now,count=16)=>{
 test('historical backfill pages beyond twenty, survives retries and quarantines contradictions',async t=>{
   const {DB,sqlite}=fixture(t);
   for(let i=0;i<26;i++) insertReview(sqlite,'historical_'+i,{key:'ordering_'+i,attempt:'attempt_'+i});
+  insertReview(sqlite,'malformed',{attempt:'malformed_attempt'});
+  sqlite.prepare("UPDATE verifier_reviews SET report='null' WHERE id='malformed'").run();
+  insertReview(sqlite,'incomplete_receipt',{state:'passed',attempt:'incomplete_attempt',revision:'c'.repeat(40),
+    previous:'historical_1',key:'ordering_1'});
+  sqlite.prepare("UPDATE verifier_reviews SET snapshot=json_remove(snapshot,'$.spec_version') WHERE id IN ('historical_1','incomplete_receipt')").run();
   insertReview(sqlite,'success',{state:'passed',attempt:'repair_attempt',revision:'b'.repeat(40),
     previous:'historical_0',timestamp:now,key:'ordering_0'});
   await advanceEngineeringKnowledge({db:DB,scope,now});

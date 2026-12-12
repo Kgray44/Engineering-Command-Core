@@ -133,17 +133,22 @@ function sourceReview(db, scope, id) {
 
 function lessonSource(review) {
   if (!review || !['repair-required','passed'].includes(review.state) || !isRevision(review.revision)) return null;
-  const report = parse(review.report);
-  if (!isRevision(report.tree) || !Array.isArray(report.criteria)) return null;
-  return {...review,report,snapshot:parse(review.snapshot)};
+  try {
+    const report = parse(review.report);
+    const snapshot = parse(review.snapshot);
+    if (!isRevision(report?.tree) || !Array.isArray(report.criteria) ||
+        !report.criteria.every(item=>typeof item?.id==='string') || !snapshot || typeof snapshot!=='object') return null;
+    return {...review,report,snapshot};
+  } catch { return null; }
 }
 
 function validRepairPair(failed, passed) {
   return passed?.state==='passed' && failed.state==='repair-required' &&
     !failed.diagnostic_request_id && !passed.diagnostic_request_id &&
     passed.snapshot.previous_review_id===failed.id && passed.task_id===failed.task_id &&
+    Number.isSafeInteger(failed.snapshot.spec_version) && failed.snapshot.spec_version>0 &&
     passed.snapshot.spec_version===failed.snapshot.spec_version &&
-    passed.attempt_id!==failed.attempt_id && passed.revision!==failed.revision &&
+    Boolean(passed.attempt_id && failed.attempt_id) && passed.attempt_id!==failed.attempt_id && passed.revision!==failed.revision &&
     passed.report.tree!==failed.report.tree && passed.updated_at>=failed.updated_at &&
     failed.report.criteria.some(item=>item.status==='failed') && failed.report.criteria.filter(item=>item.status==='failed').every(item=>
       passed.report.criteria.some(verified=>verified.id===item.id && verified.status==='passed'));
