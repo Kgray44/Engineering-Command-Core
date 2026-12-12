@@ -37,6 +37,7 @@ const eventLabels = {
   command_started:'Command started', command_completed:'Command completed',
   report_prepared:'Independent report prepared', finalized:'Verification finalized',
   execution_interrupted:'Execution interrupted', repair_requested:'Repair requested',
+  workspace_preparing:'Preparing isolated verification checkout',
   workspace_unavailable:'Verification workspace unavailable',
 };
 const suites = {node_test:'Node.js test runner', npm_test:'npm test', vitest:'Vitest',

@@ -7,7 +7,7 @@ const failure = (status, error) => ({ status, body: {error} });
 const verifierEventLimit = 400;
 export const verifierHeartbeatFreshMs = 120_000;
 const suites = new Set(['node_test','npm_test','vitest','playwright','pytest','cargo_test','go_test','dotnet_test']);
-const simpleStages = new Set(['worker_started','workspace_unavailable','investigation_started','report_prepared']);
+const simpleStages = new Set(['worker_started','workspace_preparing','workspace_unavailable','investigation_started','report_prepared']);
 const reasons = new Set(['execution_stopped','candidate_unavailable','lease_expired']);
 const scope = 'owner_id=? AND namespace=? AND repository=?';
 const testCountFields = ['total','suites','passed','failed','cancelled','skipped','todo'];

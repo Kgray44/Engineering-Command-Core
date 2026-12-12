@@ -309,3 +309,31 @@ test('custody-only checkpoint uses no model and durably replays only the sealed 
   assert.equal((await runVerifierCycle(cycle)).review.outcome,'custody-sealed');
   assert.equal(inspections,1);
 });
+
+test('a slow custody checkout continues heartbeating and reports its phase before a model runs', async()=>{
+  const {runVerifierCycle}=await import('./ecc-verifier-worker.mjs');
+  let record={phase:'admitted',receipt:'receipt',claim:{id:'review',lease_until:new Date(Date.now()+60_000).toISOString()}};
+  let resolving=false,pingsDuringPreparation=0,modelStarts=0;
+  const seen=[];
+  const result=await runVerifierCycle({
+    store:{load:async()=>record,save:async value=>{record=structuredClone(value);}},
+    workerId:'worker',heartbeatIntervalMs:5,
+    transport:async req=>{
+      if(req.op==='heartbeat'&&resolving&&req.id==='review'&&req.receipt==='receipt')pingsDuringPreparation++;
+      if(req.op==='events')seen.push(...req.events.map(e=>e.kind));
+      return {accepted:true};
+    },
+    resolveWorkspace:async()=>{
+      resolving=true;
+      await new Promise(resolve=>setTimeout(resolve,45));
+      resolving=false;
+      return null;
+    },
+    execute:async()=>{modelStarts++;},
+  });
+  assert.equal(result.status,'workspace_unavailable');
+  assert.equal(modelStarts,0);
+  assert.ok(pingsDuringPreparation>=1,'the active lease must receive a heartbeat while the checkout is in progress');
+  assert.deepEqual(seen,['workspace_preparing','workspace_unavailable']);
+  assert.equal(record.phase,'admitted');
+});
