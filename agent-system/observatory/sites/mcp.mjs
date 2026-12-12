@@ -6,7 +6,7 @@ import { isTaskWorkerKey, taskOperation } from './task-engine.mjs';
 import { ingestTaskTelemetry, telemetryBaseline, sha256 } from './task-telemetry.mjs';
 import { telemetryTaskId } from '../telemetry-delta.mjs';
 import { mcpOwnerCommands,taskEngineToolSchema } from './task-engine-tool-schema.mjs';
-import { integrationAccess, integrationOperation, integrationWorkerOps } from './integration-runs.mjs';
+import { integrationAccess, integrationOperation, integrationWorkerOps, reviewDeliveryAccess } from './integration-runs.mjs';
 import { githubIntegration } from './github-integration.mjs';
 import { integrationCIRerunner } from './ci-controls.mjs';
 import { verifierOperation } from './verifier.mjs';
@@ -99,6 +99,10 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
          generationTransferOperations.has(args.request?.op))) return result({status:403,error:'Separate live delivery authorization required'},true);
    const rerunJob=integrationCIRerunner({env,owner,verification:null,fetcher,repository});
    const access={...integrationAccess(env,owner,'live'),ci_enabled:Boolean(rerunJob)};
+   if(generationTransferOperations.has(args.request.op)&&!access.generations_enabled)
+     return result({status:403,error:'Scoped generation delivery is disabled'},true);
+   if(!access.automatic_delivery_enabled)
+     return result({status:403,error:'Autonomous delivery worker unavailable'},true);
    let readerStatus=null;
    const reader=githubAppRepositoryReader({issuer:env.ECC_GITHUB_CHECKS_APP_ID,installation:env.ECC_GITHUB_CHECKS_INSTALLATION_ID,
      secret:env.ECC_GITHUB_CHECKS_APP_PEM,repository,fetcher,diagnostic:status=>{readerStatus=status;}});
@@ -120,7 +124,7 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
       await sha256(args.verifier_key)!==await sha256(env.OBSERVATORY_VERIFIER_WORKER_KEY)))
      return result({status:403,error:'Verifier credential required'},true);
    const response=await verifierOperation({db:env.DB,owner,namespace,repository,body:args.request,access:worker?'worker':'owner',taskValidate:validate,
-     reviewDeliveryAccess:integrationAccess(env,owner,namespace)});
+     reviewDeliveryAccess:reviewDeliveryAccess(env,owner,namespace)});
    if (worker && ['claim','report'].includes(args.request.op) && response.status<400)
      await scheduleEngineeringKnowledge(context,env.DB,executionScope(application,owner,namespace), args.request.op==='report'?'verifier':undefined);
    if (worker && args.request.op==='claim' && response.status===200 && response.body.claim &&

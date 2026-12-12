@@ -90,6 +90,15 @@ function activeVerifierGrant(access,repository,now) {
     grant.expires_at<=now+24*3600_000 ? grant : null;
 }
 
+function initialPathsFor(access,repository,task,now) {
+  const grant=exactPRFirstGrant(access,repository,now);
+  return grant?.task_id===task?.id&&initialPublicationPaths(grant.initial_publication_paths)
+    ? grant.initial_publication_paths : null;
+}
+
+const samePaths=(a,b)=>JSON.stringify([...a].sort())===JSON.stringify([...b].sort());
+const exactTransferProof=(a,b)=>!!a && !!b && JSON.stringify(a)===JSON.stringify(b);
+
 export function integrationAccess(env, owner, namespace) {
   const token = env.GITHUB_INTEGRATION_MERGE_TOKEN;
   const publishToken = env.GITHUB_INTEGRATION_PUBLISH_TOKEN;
@@ -111,6 +120,13 @@ export function integrationAccess(env, owner, namespace) {
         automatic_delivery_tasks:configuredDeliveryTasks(env.OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE),
         automatic_delivery_verifier_grant:configuredVerifierGrant(env.OBSERVATORY_AUTOMATIC_DELIVERY_VERIFIER_GRANT) } : {}),
     ...(namespace === 'live' && env.OBSERVATORY_INTEGRATION_SOURCE_REPAIR_OWNER_ID === owner ? { repair_enabled: true } : {}) };
+}
+
+// Command Core strips GitHub write credentials for UI and Verifier calls.
+// This internal metadata is only used for preferences and Verifier policy.
+export function reviewDeliveryAccess(env,owner,namespace) {
+  return namespace==='live' && owner===env.OBSERVATORY_TASK_ENGINE_OWNER_ID && env.deliveryPolicyMetadata
+    ? env.deliveryPolicyMetadata : integrationAccess(env,owner,namespace);
 }
 
 function acceptedCandidate(row, repository) {
@@ -227,7 +243,8 @@ function actionFor(body) {
   }
   if (op === 'attach' && positive(body.pr_number)) return { ...action, pr_number: body.pr_number };
   if (op === 'publish' && isRevision(body.head_sha)) return { ...action, head_sha: body.head_sha };
-  if (['refresh','stop','inspect_logs','disarm_ci_reruns','verify_landed','queue_repair_proof','queue_repair_advance','reconcile_repair_proof'].includes(op)) return action;
+  if (['refresh','stop','inspect_logs','disarm_ci_reruns','verify_landed','queue_repair_proof','queue_repair_advance',
+    'reconcile_repair_proof','reconcile_transfer'].includes(op)) return action;
   if (op === 'arm_ci_reruns' && isRevision(body.head_sha) && isRevision(body.base_sha)) {
     return { ...action, head_sha:body.head_sha, base_sha:body.base_sha };
   }
@@ -376,6 +393,7 @@ async function tickDelivery(context) {
       if(stage!=='refresh'&&!await pendingRepairProof({query,scope:args,run,row,grant,now}))continue;
       const response=await integrationOperation({...context,worker:false,automation:{repairPhase:true},
         body:{op:stage,id:run.id,expected_version:run.version,operation_id:body.operation_id}});
+      if(response.status===409) continue;
       return response.status<300?success({step:stage,run:response.body.run}):response;
     }
     const stagedPolicy=(!run||isStaged(run.policy?.sequence))?await taskDeliverySequence(query,args,task):null;
@@ -386,11 +404,11 @@ async function tickDelivery(context) {
       observedRepairReview({query,scope:args,run,row:current,grant:activeGrant,now:clock()}) :
       deliveryReview(query,args,current,task,{purpose,policyId:stagedPolicy?.id??null});
     const full=(!stagedPolicy||run?.pr_number)?await review(row,grant):null;
-    // Collect post-PR CI observations without treating a completion pass as
-    // the independent review required for a merge or a new source repair.
+    // A published head can collect and act on its exact native CI without
+    // treating its pre-publication receipt as independent merge approval.
     const reviewed=full??(stagedPolicy?await review(row,grant,prePublicationPurpose(stagedPolicy.sequence)):null);
     if (!reviewed) continue;
-    let action=run?nextDeliveryAction({run,settings,capabilities,review:reviewed,
+    let action=run?nextDeliveryAction({run,settings,capabilities,review:reviewed,now,
       ...(stagedPolicy?{publication:{revision:run.head_sha,tree:run.task.tree_sha}}:{})}):
       settings.auto_pr&&capabilities.pr?{op:'start',task_id:task.id,head_sha:task.head_sha}:null;
     if (run && !action && settings.auto_ci && access.ci_enabled && run.evidence?.reason==='ci_infrastructure' &&
@@ -403,7 +421,7 @@ async function tickDelivery(context) {
         if (job) action={op:'rerun_job',id:run.id,expected_version:run.version,job_id:job.job_id};
       }
     }
-    const canQueueCIRepair=!action && !!full && settings.auto_ci && context.taskValidate && github.repairSource &&
+    const canQueueCIRepair=!action && settings.auto_ci && context.taskValidate && github.repairSource &&
       task.authorization==='scoped_independent_verifier' && run?.state==='blocked' &&
       run.evidence?.reason==='ci_failure' && !run.same_pull_advance && !run.merge_attempt &&
       run.same_pull_lane?.ruleset_id===grant?.lane_ruleset_id && positive(grant?.lane_ruleset_id) &&
@@ -443,11 +461,18 @@ async function tickDelivery(context) {
           jobs:diagnostics.jobs.map(({run_id,workflow_id,run_attempt,job_id})=>({run_id,workflow_id,run_attempt,job_id})),
           recheck:guard},
       });
+      if(response.status===409) continue;
       return response.status<300?success({step:'queue_ci_source_repair',run}):response;
+    }
+    if(['publish','reconcile_transfer'].includes(action.op)&&run.policy.sequence==='pr_first') {
+      const allowed=initialPathsFor(access,repository,task,now);
+      if(!allowed || (run.transfer?.reason==='initial_inventory_not_verified' &&
+          samePaths(run.transfer.initial_scope??[],allowed))) continue;
     }
     const response=await integrationOperation({...context,worker:false,
       automation:{guard,tree:reviewed.tree,task_version:row.version,authorization:task.authorization,
         purpose:reviewed.purpose??'full', ...(stagedPolicy?{stagedPolicy}:{})},body:{...action,operation_id:body.operation_id}});
+    if(response.status===409) continue;
     return response.status<300?success({step:action.op,run:response.body.run}):response;
   }
   return success({step:null});
@@ -540,14 +565,33 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
         : success({ job: null });
     }
     const tickPolicy = ciTick ? '$.policy.auto_ci_reruns' : '$.policy.auto_source_repair';
+    const transferClaim=body.op==='integration_claim';
     const pending = await query(`SELECT record FROM integration_runs WHERE owner_id = ? AND namespace = ?
       AND state NOT IN ('merged','deployed')
-      AND json_extract(record, ?) = ? AND (? = 0 OR json_extract(record, ?) <= ?)
+      AND (json_extract(record, ?) = ? OR (?=1 AND json_extract(record,'$.transfer.status')='claimed'
+        AND json_extract(record,'$.transfer.expires_at')<=?))
+      AND (?=0 OR json_extract(record, ?) <= ?)
+      AND (?=0 OR (?=1 OR pr_number IS NOT NULL OR COALESCE(json_extract(record,'$.policy.sequence'),'')<>'pr_first'))
+      AND (?=0 OR (?=1 OR COALESCE(json_extract(record,'$.transfer.advance.exact_cas'),0)=0))
       ORDER BY updated_at LIMIT 100`, ...scope,
     tick ? tickPolicy+'.status' : repairing ? '$.source_repairs[#-1].status' : '$.transfer.status',
-    tick ? 'armed' : 'queued', Number(tick), tickPolicy+'.next_poll_at', now).all();
-    const run = pending.results.map(decode).find(item => (deliveryWorker ? item.policy?.approval==='verified_delivery_defaults' :
-      item.policy?.approval!=='verified_delivery_defaults') && deliveryTransferInScope(item,body.task_ids) && (!body.task_ids || body.task_ids.includes(item.task?.id)));
+    tick ? 'armed' : 'queued',Number(transferClaim),new Date(now).toISOString(),Number(tick),tickPolicy+'.next_poll_at',now,
+    Number(transferClaim),Number(body.supports_initial_scope===true),Number(transferClaim),Number(body.supports_exact_cas===true)).all();
+    let run;
+    for(const row of pending.results) {
+      const item=decode(row);
+      if(deliveryWorker!==(item.policy?.approval==='verified_delivery_defaults')||
+        !deliveryTransferInScope(item,body.task_ids)||(body.task_ids&&!body.task_ids.includes(item.task?.id))) continue;
+      if(deliveryWorker && item.policy?.sequence==='pr_first'&&!item.pr_number&&
+        !initialPathsFor(access,repository,item.task,clock())) continue;
+      if(deliveryWorker&&['repair_proof','repair_advance'].includes(item.transfer?.kind)){
+        const proof=await pendingRepairProof({query,scope:[owner,namespace,repository],run:item,
+          row:await candidateRow(item.task?.id),grant:activeVerifierGrant(access,repository,clock()),now:clock()});
+        if(!exactTransferProof(proof,item.transfer.proof)) continue;
+      }
+      run=item;
+      break;
+    }
     if (!run) return success({ job: null });
     body = { ...body, id: run.id, expected_version: run.version };
   }
@@ -666,15 +710,11 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
   }
   if (merged(current)) return errors(409, 'The integration already has verified merge evidence');
   const scopedInitial=current.policy?.sequence==='pr_first'&&!current.pr_number;
-  const initialAllowed=()=>{
-    const grant=exactPRFirstGrant(access,repository,clock());
-    return grant?.task_id===current.task?.id&&initialPublicationPaths(grant.initial_publication_paths)
-      ?grant.initial_publication_paths:null;
-  };
+  const initialAllowed=()=>initialPathsFor(access,repository,current.task,clock());
   const initialReceiptFor=async(paths,tree=current.task?.tree_sha)=>{
     const allowed=initialAllowed();
     return allowed&&tree===current.task?.tree_sha&&
-      JSON.stringify([...allowed].sort())===JSON.stringify([...(current.transfer?.initial_scope??[])].sort())?
+      samePaths(allowed,current.transfer?.initial_scope??[])?
       initialPublicationReceipt({repository,task:current.task,tree,paths,allowed}):null;
   };
   const validatedInitial=async()=>{
@@ -688,7 +728,8 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
     row:await candidateRow(current.task?.id),grant:activeVerifierGrant(access,repository,clock()),now:clock()});
   const sourceView=proof=>({id:proof.task_id,head_sha:proof.candidate_sha,parent_sha:proof.chain?.at(-2)??proof.head_sha,
     branch:proof.retained_branch,tree_sha:proof.tree_sha});
-  const exactProof=(a,b)=>!!a && !!b && JSON.stringify(a)===JSON.stringify(b);
+  // A claim is only a lease. Once a write is armed it must be reconciled.
+  const claimable=transfer=>transfer.status==='queued' || (transfer.status==='claimed' && Date.parse(transfer.expires_at)<=now);
   const writeRepair=(next,kind)=>update({...next,version:current.version+1},current.version,action.operation_id,kind)
     .then(record=>record?success({access,run:decode(record)}):conflict());
   async function repairDeliveryAllowed() {
@@ -706,14 +747,14 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
       repair_paths:proof.paths,proof};
     if(action.op==='reconcile_repair_proof') {
       const transfer=current.transfer;
-      if(transfer?.kind!=='repair_proof'||!exactProof(proof,transfer.proof)||
+      if(transfer?.kind!=='repair_proof'||!exactTransferProof(proof,transfer.proof)||
           !(transfer.status==='unknown'||(transfer.status==='sending'&&Date.parse(transfer.expires_at)<=now)))return conflict();
       const frozen=await github.publicationSource(transfer.repair_task,transfer.branch);
       if(!frozen.available||!frozen.branch_exists||frozen.pr_number||frozen.tree_sha!==proof.tree_sha)return errors(409,'Exact repair proof not visible yet');
       return writeRepair({...current,transfer:{...transfer,status:'verified'}},'transfer_repair_proof_reconciled');
     }
     if(action.op==='queue_repair_proof')return writeRepair({...current,transfer},'transfer_repair_proof_queued');
-    if(current.transfer?.kind!=='repair_proof'||current.transfer.status!=='verified'||!exactProof(proof,current.transfer.proof))
+    if(current.transfer?.kind!=='repair_proof'||current.transfer.status!=='verified'||!exactTransferProof(proof,current.transfer.proof))
       return errors(409,'Exact frozen repair proof is not available');
     return writeRepair({...current,transfer:{...transfer,kind:'repair_advance',
       advance:{branch:current.published_branch,previous_head:current.head_sha,tree_sha:proof.tree_sha,pr_number:current.pr_number,
@@ -725,7 +766,7 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
     if(!deliveryWorker)return errors(403,'Repair delivery requires the dedicated worker');
     const transfer=current.transfer;
     if(action.op==='integration_claim') {
-      if(transfer.status!=='queued'||(transfer.advance?.exact_cas&&!action.supports_exact_cas)|| !exactProof(await currentProof(),transfer.proof))return success({job:null});
+      if(!claimable(transfer)||(transfer.advance?.exact_cas&&!action.supports_exact_cas)|| !exactTransferProof(await currentProof(),transfer.proof))return success({job:null});
       const claimed={...transfer,status:'claimed',worker_id:action.worker_id,claim_id:action.operation_id,
         expires_at:new Date(now+transferLeaseMs).toISOString()};
       const result=await writeRepair({...current,transfer:claimed},'transfer_repair_claimed');
@@ -735,7 +776,7 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
       return errors(409,'Repair transfer claim is invalid or expired');
     const proof=transfer.proof, source=transfer.repair_task;
     if(action.op==='integration_begin') {
-      if(transfer.status!=='claimed'||proof.tree_sha!==action.tree_sha||!exactProof(await currentProof(),proof))
+      if(transfer.status!=='claimed'||proof.tree_sha!==action.tree_sha||!exactTransferProof(await currentProof(),proof))
         return errors(409,'Reviewed repair evidence changed');
       if(transfer.kind==='repair_advance') {
         const grant=activeVerifierGrant(access,repository,clock());
@@ -744,7 +785,7 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
           proof_branch:proof.proof_branch,repair_id:proof.id,lane_ruleset_id:grant?.lane_ruleset_id,...(proof.chain?{chain:proof.chain}:{})};
         const observation=await github.samePullSource?.(input);
         const scoped=await github.repairDiffAllowed?.(input.prior,input.candidate,proof.paths,proof.chain);
-        if(!scoped||!exactProof(await currentProof(),proof))return errors(409,'Repair does not match recorded allowed changes');
+        if(!scoped||!exactTransferProof(await currentProof(),proof))return errors(409,'Repair does not match recorded allowed changes');
         const reserved=reserveSamePullAdvance({run:current,source:proof,
           grant:{...grant,repository,integration_id:current.id,pr_number:current.pr_number,head_sha:input.prior,base_sha:input.base},
           observation,now:clock(),operation_id:action.operation_id});
@@ -755,7 +796,7 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
       const verified=frozen.available&&frozen.branch_exists&&frozen.tree_sha===proof.tree_sha&&!frozen.pr_number;
       if(!verified&&!(frozen.transfer_required||(frozen.available&&!frozen.branch_exists&&frozen.tree_sha===proof.tree_sha))||
           (!verified&&action.shallow_base&&!await github.transferAnchor(action.shallow_base))||
-          !exactProof(await currentProof(),proof)||!await repairDeliveryAllowed())return errors(409,'Protected repair proof ref not confirmed');
+          !exactTransferProof(await currentProof(),proof)||!await repairDeliveryAllowed())return errors(409,'Protected repair proof ref not confirmed');
       return writeRepair({...current,transfer:{...transfer,status:verified?'verified':'sending'}},'transfer_repair_proof_begun');
     }
     if(action.op!=='integration_report'||!['claimed','sending'].includes(transfer.status))return conflict();
@@ -787,7 +828,9 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
       if(!staged||policy?.id!==staged||policy.sequence!==current.policy.sequence||
         !activeSequence(policy,access,candidate,repository,clock())) return false;
     }
-    const purpose=staged && !current.pr_number?prePublicationPurpose(current.policy.sequence):'full';
+    const prePublication=prePublicationPurpose(current.policy.sequence);
+    const purpose=staged && (!current.pr_number ||
+      (action.op==='rerun_job'&&automation?.purpose===prePublication))?prePublication:'full';
     return candidate?.attempt_id===current.task.attempt_id && candidate.authorization===current.task.authorization &&
       latest.version===current.task.delivery_task_version &&
       await deliveryReview(query,[owner,namespace,repository],latest,candidate,{purpose,policyId:staged}).then(proof=>proof?.tree===current.task.tree_sha) &&
@@ -807,7 +850,13 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
       proof_branch:advancing.proof_branch,repair_id:advancing.repair_id,lane_ruleset_id:advancing.lane_ruleset_id,
       ...(advancing.chain?{chain:advancing.chain}:{})});
     const reconciled=settleSamePullAdvance({run:current,operation_id:advancing.operation_id,observation});
-    if(!reconciled)return errors(409,'GitHub has not confirmed the exact repaired head on this PR');
+    if(!reconciled) {
+      const blocker=observation?.head_sha===advancing.prior?'prior_head_still_observed':'exact_readback_unavailable';
+      if(!(Date.parse(current.transfer?.expires_at)<=now)||advancing.blocker===blocker)
+        return errors(409,'GitHub has not confirmed the exact repaired head on this PR');
+      return writeRepair({...current,same_pull_advance:{...advancing,blocker}},'same_pull_advance_blocked');
+    }
+    delete reconciled.same_pull_advance.blocker;
     const advanced={...reconciled,version:current.version+1};
     return await update(advanced,current.version,action.operation_id,'same_pull_advance_observed','github-readback')
       ? success({access,run:advanced}) : conflict();
@@ -1079,7 +1128,7 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
       if (!sourceFor(current) || current.pr_number || current.stopped || !current.transfer) return errors(409, 'Transfer is no longer available');
       const transfer = current.transfer;
       if (action.op === 'integration_claim') {
-        if (transfer.status !== 'queued') return conflict();
+        if (!claimable(transfer)) return conflict();
         if(scopedInitial&&(!deliveryWorker||!action.supports_initial_scope||!initialAllowed()))return success({job:null});
         if (!await sameCandidate()) {
           next.transfer = {...transfer,status:'failed',reason:'acceptance_changed'};
@@ -1126,6 +1175,25 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
       return await update(next, current.version, action.operation_id, 'transfer_report')
         ? success({ run: next }) : conflict();
     }
+    if (action.op==='reconcile_transfer') {
+      const transfer=current.transfer;
+      if (!automation || current.pr_number || current.stopped ||
+        !(transfer?.status==='unknown'||(transfer?.status==='sending'&&Date.parse(transfer.expires_at)<=now)))
+        return errors(409,'No uncertain candidate transfer is ready for readback');
+      if (scopedInitial&&!await validatedInitial()) return errors(409,'The authorized initial file inventory changed');
+      const source=await github.publicationSource(sourceFor(current),transfer.branch);
+      const verified=source?.available&&source.branch_exists&&source.tree_sha===transfer.tree_sha&&
+        (!sourceFor(current).tree_sha||sourceFor(current).tree_sha===source.tree_sha);
+      if (!await sameCandidate() || (scopedInitial&&!await validatedInitial()) ||
+        (!verified&&transfer.reason==='exact_readback_unavailable'))
+        return errors(409,'The exact candidate destination still requires confirmation');
+      const {reason,...original}=transfer;
+      next.transfer=verified ? {...original,status:'verified',verified_at:at} :
+        {...original,status:'unknown',reason:'exact_readback_unavailable'};
+      return await update(next,current.version,action.operation_id,
+        verified?'transfer_reconciled':'transfer_readback_unavailable','github-readback')
+        ? success({access,run:next}) : conflict();
+    }
     if (action.op === 'publish') {
       if (!sourceFor(current) || current.pr_number || current.stopped || current.head_sha !== action.head_sha) {
         return errors(409, 'Confirm the current reviewed Task candidate without an attached pull request');
@@ -1142,7 +1210,7 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
       if ((!initialApproved||frozen.transfer_required||(lane&&frozen.available&&!frozen.branch_exists)) && access.transfer_enabled) {
         const transfer = current.transfer;
         if(scopedInitial&&transfer?.reason==='initial_inventory_not_verified'&&
-            JSON.stringify([...(transfer.initial_scope??[])].sort())===JSON.stringify([...initialAllowed()].sort()))
+            samePaths(transfer.initial_scope??[],initialAllowed()))
           return errors(409,'Initial Git inventory could not be verified. Check the authorized paths and checkout.');
         const recheckVerifiedScope=scopedInitial&&transfer?.status==='verified'&&frozen.available&&frozen.branch_exists&&
           frozen.tree_sha===current.task.tree_sha;
@@ -1213,7 +1281,8 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
         return errors(409, 'Wait for the current retry backoff window');
       }
       const evidence = await github.inspect({ ...current, expected_base: current.evidence.base_sha });
-      const job = evidence.reason === 'ci_infrastructure' && eligibleCIJobs(evidence).find(item=>item.job_id === action.job_id);
+      const job = evidence.reason === 'ci_infrastructure' && evidence.base_sha===current.evidence.base_sha &&
+        eligibleCIJobs(evidence).find(item=>item.job_id === action.job_id && (!automation || item.required_check));
       if (!job || !await sameCandidate()) return errors(409, 'The exact failed job or reviewed source changed');
       return submitIntegrationRerun(job,evidence,null);
     }

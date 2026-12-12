@@ -1,5 +1,5 @@
 import { projectOperation } from './projects.mjs';
-import { readTaskRows, storedTaskDispatch } from './task-engine.mjs';
+import { activeWorkerAssignments, readTaskRows, storedTaskDispatch } from './task-engine.mjs';
 import { readObservedTurnUsage } from '../src/engineering-token-accounting.mjs';
 import { peekGitHub } from './github-cache.mjs';
 import { activityHref } from '../src/github-activity.mjs';
@@ -304,6 +304,11 @@ export function commandReads({db,scope,changes,fetcher,readToken,signal,memorySe
     ]);
     const events=[];
     const titles=new Map(tasks.map(task=>[task.id,task.title]));
+    const taskVersions=new Map(tasks.map(task=>[task.id,task.version]));
+    const assignments=activeWorkerAssignments(await taskRows(),now);
+    const executingTasks=[...assignments].flatMap(([workerId,taskIds])=>taskIds.map(id=>({
+      id,title:titles.get(id),version:taskVersions.get(id),workerId,
+    }))).sort((a,b)=>a.id.localeCompare(b.id));
     function add(id,kind,subject,at,href,title) {
       if (kind&&at) events.push({id,kind,subject,at,href,title});
     }
@@ -354,6 +359,8 @@ export function commandReads({db,scope,changes,fetcher,readToken,signal,memorySe
       blocked:current.filter(item=>item.state==='blocked'||item.blockers.length).length,
       workers:workers.slice(0,readLimit).map(worker=>({id:worker.worker_id,state:worker.state,
         heartbeat:new Date(worker.seen_at).toISOString(),fresh:now-worker.seen_at<=60_000})),
+      workerAssignments:{assignedWorkers:assignments.size-Number(assignments.has(null)),
+        unidentifiedTasks:assignments.get(null)?.length??0,tasks:executingTasks.slice(0,6)},
       coverage:{application:applicationId, repository,taskRegistry:tasks.length,
         github:github?.pulls?.status??'unavailable',githubAt:github?.pulls?.observed_at??null,
         truncated:[taskEvents,verifierEvents,integrationEvents,currentIntegrations].some(items=>items.length>eventLimit),

@@ -147,9 +147,11 @@ for(const repeat of [false,true])test('current native CI generation: '+(repeat?'
   }
   const acquire=async()=>{
     const receipt=uuid(), worker_id=uuid();
-    const {claim}= (await verifier({op:'claim',receipt,worker_id,supports_delivery_generations:true})).body;
+    const {claim}= (await verifier({op:'claim',receipt,worker_id,supports_delivery_generations:true,supports_staged_reviews:true})).body;
     return {receipt,worker_id,claim};
   };
+  assert.equal((await verifier({op:'claim',receipt:uuid(),worker_id:uuid(),supports_delivery_generations:true})).body.claim,null);
+  assert.equal((await verifier({op:'claim',receipt:uuid(),worker_id:uuid(),supports_staged_reviews:true})).body.claim,null);
   const attest=(key,tree)=>verifier({op:'events',id:key.claim.id,receipt:key.receipt,worker_id:key.worker_id,
     events:[{id:uuid(),kind:'candidate_validated',tree}]},now+4);
   const submit=(key,report)=>verifier({op:'report',id:key.claim.id,receipt:key.receipt,worker_id:key.worker_id,report},now+5);

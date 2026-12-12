@@ -8,7 +8,7 @@ const fixtureRevision = 'a'.repeat(40);
 const appId = 'aetherwake';
 const repository = 'synthetic/observatory';
 export async function startStage(part, { assets = {}, revision = fixtureRevision, applicationId = appId,
-  applicationRepository = repository, applicationName = 'Synthetic staging application', fetcher, githubToken,
+  applicationRepository = repository, applicationName = 'Synthetic staging application', fetcher, githubToken, publishToken,
   trustedWorkerOwnsCI, cloudEnabled, selectorsEnabled, verifierKey, intelligenceProvider, intelligenceRegistrars } = {}) {
   let core;
   let origin;
@@ -18,6 +18,7 @@ export async function startStage(part, { assets = {}, revision = fixtureRevision
     void promise.then(()=>background.delete(promise),()=>background.delete(promise));
   }};
   const env = { FIRST: { DB: part.DB, OBSERVATORY_TASK_ENGINE_OWNER_ID: owner, OBSERVATORY_TASK_WORKER_KEY: workerKey, OBSERVATORY_VERIFIER_WORKER_KEY:verifierKey, GITHUB_READ_TOKEN: githubToken,
+    GITHUB_INTEGRATION_PUBLISH_TOKEN:publishToken, OBSERVATORY_INTEGRATION_PUBLISH_OWNER_ID:publishToken?owner:undefined,
     OBSERVATORY_CODEX_CLOUD:cloudEnabled?'enabled':undefined, OBSERVATORY_CODEX_SELECTORS:selectorsEnabled?'enabled':undefined } };
   const server = createServer(async (incoming, outgoing) => {
     try {

@@ -171,10 +171,15 @@ export function createIntelligenceService({ registry, clock = Date.now, priceCar
       const { usage, attempts: _attempts, ...result } = called;
       const reviewed = result.state === 'READY' && !signal?.aborted ? await prepare(context) : null;
       const current = await store.settings();
-      const fresh = reviewed?.fingerprint === fingerprint && current.revision === policy.revision;
-      const outcome = result.state === 'READY' && !fresh ? 'STALE' : result.state;
+      const samePolicy = current.revision === policy.revision;
+      const unchanged = reviewed?.fingerprint === fingerprint;
+      const updatedPresentation = samePolicy && reviewed?.prepared && !unchanged
+        ? definition.presentChangedAnswer?.(result.presentation, prepared, reviewed.prepared) : null;
+      const accepted = samePolicy && (unchanged || updatedPresentation);
+      const outcome = result.state === 'READY' && !accepted ? 'STALE' : result.state;
       const details = outcome === 'READY'
-        ? { ...result, id, capability, state: outcome, cached: false, createdAt: new Date(completed).toISOString(),
+        ? { ...result, ...(updatedPresentation && { presentation: updatedPresentation }),
+          id, capability, state: outcome, cached: false, createdAt: new Date(completed).toISOString(),
           schemaVersion: definition.schemaVersion, promptVersion: definition.promptVersion } : null;
       const accounting = estimateAccounting(called, rates, ceiling, provider.synthetic === true);
       const storedResult = details && (retrievalPlanResultId === undefined ? details : { ...details, retrievalPlanResultId });

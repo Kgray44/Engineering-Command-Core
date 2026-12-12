@@ -14,6 +14,9 @@ import { registerVerifierIntelligence } from './verifier-intelligence-capabiliti
 import { applicationId, repositoryName, uuid } from './application-config.mjs';
 import { readBounded } from './github.mjs';
 import { projectOperation } from './projects.mjs';
+import { ciAccess } from './ci-controls.mjs';
+import { integrationAccess } from './integration-runs.mjs';
+import { generationTransferOperations } from './delivery-generation-worker.mjs';
 import { MAX_SYNC_BYTES } from './sync.mjs';
 import { isTaskWorkerKey } from './task-engine.mjs';
 import { sha256 } from './task-telemetry.mjs';
@@ -24,7 +27,7 @@ const stagingWorkerOps = new Set(['claim', 'report', 'worker_pulse', 'recover_wo
 const environmentKeys = [
   'OBSERVATORY_VERIFIER_WORKER_KEY', 'OBSERVATORY_DELIVERY_WORKER_KEY',
   'OBSERVATORY_AUTOMATIC_DELIVERY_OWNER_ID', 'OBSERVATORY_AUTOMATIC_DELIVERY_SINCE', 'OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE',
-  'OBSERVATORY_AUTOMATIC_DELIVERY_VERIFIER_GRANT',
+  'OBSERVATORY_AUTOMATIC_DELIVERY_VERIFIER_GRANT', 'OBSERVATORY_DELIVERY_GENERATIONS_ENABLED',
   'DB', 'OBSERVATORY_TASK_ENGINE_OWNER_ID', 'OBSERVATORY_TASK_WORKER_KEY', 'OBSERVATORY_CI_OWNER_ID', 'OBSERVATORY_CODEX_CLOUD','OBSERVATORY_CODEX_SELECTORS',
   'OBSERVATORY_INTEGRATION_MERGE_OWNER_ID', 'OBSERVATORY_INTEGRATION_PUBLISH_OWNER_ID',
   'OBSERVATORY_INTEGRATION_SOURCE_REPAIR_OWNER_ID', 'OBSERVATORY_INTEGRATION_TRANSFER_ENABLED', 'GITHUB_READ_TOKEN', 'GITHUB_PROPOSAL_TOKEN',
@@ -105,6 +108,10 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
     const scoped = scopedEnvironment(env, runtime.binding);
     if (scoped.OBSERVATORY_TASK_ENGINE_OWNER_ID !== owner) return null;
     if (trustedWorkerIngress) {
+      const deliveryKey=scoped.OBSERVATORY_DELIVERY_WORKER_KEY;
+      if (isTaskWorkerKey(deliveryKey) && ![scoped.OBSERVATORY_TASK_WORKER_KEY,scoped.OBSERVATORY_VERIFIER_WORKER_KEY].includes(deliveryKey)) {
+        scoped.deliveryPolicyMetadata={...integrationAccess(scoped,owner,'live'),ci_enabled:ciAccess(scoped,owner,null).enabled};
+      }
       delete scoped.GITHUB_INTEGRATION_MERGE_TOKEN;
       delete scoped.GITHUB_ACTIONS_TOKEN;
       delete scoped.OBSERVATORY_INTEGRATION_TRANSFER_ENABLED;
@@ -116,10 +123,11 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
 
   async function checkPartition(env, runtime, scoped) {
     if (!scoped.DB) return false;
+    const local=scopedEnvironment(env,runtime.binding);
     for (const other of byId.values()) {
       if (other === runtime) continue;
       const peer = scopedEnvironment(env, other.binding);
-      if (scoped.DB === peer.DB || secrets.some(key => scoped[key] && secrets.some(otherKey => scoped[key] === peer[otherKey]))) {
+      if (scoped.DB === peer.DB || secrets.some(key => local[key] && secrets.some(otherKey => local[key] === peer[otherKey]))) {
         return false;
       }
     }
@@ -173,15 +181,22 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
       return error('Worker application scope required', 403);
     }
     const { application_id: _applicationId, ...params } = args;
-    if (isDelivery && name==='delivery_v1' && ['delivery_tick','integration_claim','integration_begin','integration_report'].includes(params.request?.op) && !params.verification) {
+    const deliveryOp=params.request?.op;
+    if (isDelivery && name==='delivery_v1' && params.verification===undefined &&
+      !request.headers.has('x-observatory-verification') &&
+      (['delivery_tick','integration_claim','integration_begin','integration_report'].includes(deliveryOp) ||
+        generationTransferOperations.has(deliveryOp))) {
       params.delivery_key=workerKey;
       // Mutation credentials are passed only into the separately authenticated delivery call.
       const full=scopedEnvironment(env,runtime.binding);
       scoped.ECC_GITHUB_CHECKS_APP_PEM=env.ECC_GITHUB_CHECKS_APP_PEM;
       scoped.ECC_GITHUB_CHECKS_APP_ID=env.ECC_GITHUB_CHECKS_APP_ID;
       scoped.ECC_GITHUB_CHECKS_INSTALLATION_ID=env.ECC_GITHUB_CHECKS_INSTALLATION_ID;
-      for (const key of ['GITHUB_INTEGRATION_MERGE_TOKEN','GITHUB_INTEGRATION_PUBLISH_TOKEN',
-        'GITHUB_ACTIONS_TOKEN','OBSERVATORY_INTEGRATION_TRANSFER_ENABLED']) scoped[key]=full[key];
+      const policy=scoped.deliveryPolicyMetadata;
+      if (policy?.merge_enabled) scoped.GITHUB_INTEGRATION_MERGE_TOKEN=full.GITHUB_INTEGRATION_MERGE_TOKEN;
+      if (policy?.publish_enabled) scoped.GITHUB_INTEGRATION_PUBLISH_TOKEN=full.GITHUB_INTEGRATION_PUBLISH_TOKEN;
+      if (policy?.ci_enabled) scoped.GITHUB_ACTIONS_TOKEN=full.GITHUB_ACTIONS_TOKEN;
+      if (policy?.transfer_enabled) scoped.OBSERVATORY_INTEGRATION_TRANSFER_ENABLED='true';
     } else if (isVerifier && name === 'verifier_v1' && ['claim','report','events','heartbeat','interrupt'].includes(params.request?.op)) {
       params.verifier_key=workerKey;
     } else if (isExecutor && name === 'task_engine_v1' && stagingWorkerOps.has(params.request?.op)) {
@@ -230,6 +245,7 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
           const reject = (code, messageText) => response({ jsonrpc: '2.0', id: message.id, error: { code, message: messageText } });
           const named = message.params?.name;
           const args = message.params?.arguments ?? {};
+          if (trustedWorkerIngress && named==='delivery_v1') return error('Worker ingress authorization required',403);
           const forward = (runtime, scoped, payload) => runtime.worker.fetch(new Request(url, {
             method: 'POST', headers: request.headers, body: JSON.stringify(payload),
           }), scoped, context);

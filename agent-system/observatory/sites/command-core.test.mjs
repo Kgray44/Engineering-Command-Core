@@ -76,9 +76,9 @@ function setup(t,{deliveryIngress=false}={}) {
   const rpc = (app, name, args) => call(app, '/mcp', {
     jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name, arguments: args },
   });
-  const workerRPC = async (app, name, args, key) => {
+  const workerRPC = async (app, name, args, key, extraHeaders={}) => {
     const response=await engine.fetch(new Request(fixture[app].origin+'/worker/mcp',{method:'POST',
-      headers:{'content-type':'application/json','x-test-site-ingress':'trusted',authorization:'Bearer '+key},
+      headers:{'content-type':'application/json','x-test-site-ingress':'trusted',authorization:'Bearer '+key,...extraHeaders},
       body:JSON.stringify({jsonrpc:'2.0',id:2,method:'tools/call',params:{name,arguments:args}})}),env);
     return {status:response.status,body:await response.json()};
   };
@@ -137,6 +137,74 @@ test('scoped worker ingress delivers a preauthorized independently reviewed Task
   const observed=(await tick(0,'7')).body.result.structuredContent;
   assert.equal(observed.step,'start');
   assert.equal(observed.run.task.tree_sha,tree);
+});
+
+test('the shared Site forwards each application’s staged policy and only its dedicated generation operations',async t=>{
+  const {workerRPC,task,call,rpc,env,one,two,requests}=setup(t,{deliveryIngress:true});
+  const now=Date.now(), operation_id=crypto.randomUUID(), attempt_id='attempt_'+crypto.randomUUID(), revision='e'.repeat(40);
+  for(const [index,part,scope,deliveryKey,verifierKey,actionsKey] of [
+    [0,one,env.ONE,'7','c','i'],[1,two,env.TWO,'8','d','j'],
+  ]) {
+    const {repository,id:application_id}=actualRepos[index];
+    const owner=scope.OBSERVATORY_TASK_ENGINE_OWNER_ID;
+    const registered=await task(index,{op:'register',fields:taskFields,operation_id});
+    assert.equal(registered.status,201);
+    const {id:task_id}=registered.body.task;
+    const engine={state:'verifying',executor:'codex',event:{operation_id:crypto.randomUUID()},attempts:[{
+      id:attempt_id,state:'verifying',executor:'codex',revision:'a'.repeat(40),candidate_revision:revision,
+      session_id:crypto.randomUUID(),branch:'codex/aads-task-'+task_id.slice(5),finished_at:new Date(now).toISOString(),
+    }]};
+    part.sqlite.prepare('UPDATE proposals SET engine=?,version=2 WHERE task_id=?').run(JSON.stringify(engine),task_id);
+    Object.assign(scope,{
+      OBSERVATORY_DELIVERY_WORKER_KEY:deliveryKey.repeat(64),OBSERVATORY_VERIFIER_WORKER_KEY:verifierKey.repeat(64),
+      OBSERVATORY_INTEGRATION_PUBLISH_OWNER_ID:owner,GITHUB_INTEGRATION_PUBLISH_TOKEN:'github_pat_'+deliveryKey.repeat(40),
+      OBSERVATORY_CI_OWNER_ID:owner,GITHUB_ACTIONS_TOKEN:'github_pat_'+actionsKey.repeat(40),
+      OBSERVATORY_INTEGRATION_TRANSFER_ENABLED:'true',OBSERVATORY_AUTOMATIC_DELIVERY_OWNER_ID:owner,
+      OBSERVATORY_AUTOMATIC_DELIVERY_SINCE:new Date(now-60_000).toISOString(),
+      OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE:JSON.stringify([task_id]),
+      OBSERVATORY_AUTOMATIC_DELIVERY_VERIFIER_GRANT:JSON.stringify({
+        task_id,repository,spec_version:1,lane_ruleset_id:77,expires_at:now+60_000,initial_publication_paths:['src/fixture.mjs'],
+      }),
+    });
+    const complete=index===0;
+    if(complete) scope.OBSERVATORY_DELIVERY_GENERATIONS_ENABLED='true';
+    const policyRoute='/api/integrations/v1';
+    const policy=await call(index,policyRoute+'?delivery_policy=1');
+    assert.deepEqual(policy.body.capabilities,{ci:true,pr:true,merge:false});
+    assert.equal((await call(index,policyRoute)).body.access.publish_enabled,false,'policy metadata grants no owner write');
+    assert.equal((await call(index,policyRoute,{op:'publish',id:crypto.randomUUID(),expected_version:1,
+      operation_id:crypto.randomUUID(),head_sha:revision})).status,403);
+    if(complete) assert.equal((await call(index,policyRoute,{op:'save_delivery_policy',expected_version:0,
+      settings:{...policy.body.settings,pre_pr_completion_check:true}})).status,200);
+    const verifier=await call(index,'/api/verifier/v1',{op:'policy',task_id,mode:'independent',expires_at:now+60_000});
+    assert.equal(verifier.body.policy.delivery_sequence,complete?'completion_first':'pr_first');
+    const claim=await workerRPC(index,'verifier_v1',{application_id,request:{op:'claim',receipt:crypto.randomUUID(),
+      worker_id:crypto.randomUUID(),supports_custody:true,supports_completion_review:true}},verifierKey.repeat(64));
+    assert.equal(claim.body.result.structuredContent.claim.purpose,complete?'completion':'custody');
+    const request={op:'generation_pending_readback',task_ids:[task_id],operation_id:crypto.randomUUID(),
+      worker_id:crypto.randomUUID(),supports_delivery_generations:true};
+    assert.equal((await workerRPC(index,'delivery_v1',{application_id,request},verifierKey.repeat(64))).status,403);
+    assert.equal((await rpc(index,'delivery_v1',{application_id,request})).status,403);
+    const before=requests.length;
+    const namespace=crypto.randomUUID();
+    assert.equal((await workerRPC(index,'delivery_v1',{application_id,request,verification:namespace},deliveryKey.repeat(64))).status,403);
+    assert.equal((await workerRPC(index,'delivery_v1',{application_id,request},deliveryKey.repeat(64),
+      {'x-observatory-verification':namespace})).status,403);
+    assert.equal(requests.length,before,'verification requests never reach the live GitHub reader');
+    const generation=await workerRPC(index,'delivery_v1',{application_id,request},deliveryKey.repeat(64));
+    assert.equal(generation.body.result.structuredContent.status,complete?200:403);
+    if(!complete) assert.equal(requests.length,before,'disabled application makes no GitHub request');
+  }
+  env.ONE.GITHUB_PROPOSAL_TOKEN=env.ONE.GITHUB_INTEGRATION_PUBLISH_TOKEN;
+  const before=requests.length;
+  const denied=await workerRPC(0,'delivery_v1',{application_id:actualRepos[0].id,
+    request:{op:'delivery_tick',operation_id:crypto.randomUUID()}},env.ONE.OBSERVATORY_DELIVERY_WORKER_KEY);
+  assert.equal(denied.body.result.structuredContent.status,403,'a proposal token cannot act as the dedicated publisher');
+  assert.equal(requests.length,before,'a rejected credential never reaches GitHub');
+  delete env.ONE.GITHUB_PROPOSAL_TOKEN;
+  env.TWO.GITHUB_INTEGRATION_PUBLISH_TOKEN=env.ONE.GITHUB_INTEGRATION_PUBLISH_TOKEN;
+  assert.equal((await call(0,'/api/integrations/v1?delivery_policy=1')).status,503,
+    'a shared mutation credential fails the partition check even when the browser receives no credential');
 });
 
 test('one engine keeps equal task IDs, credentials, and queues independent across applications', async t => {

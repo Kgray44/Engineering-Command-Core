@@ -30,6 +30,19 @@ function renderRepair(repair, advice) {
   ].join('\n');
 }
 
+function renderCompletionRepair(review) {
+  const lines=review.report.criteria.filter(item=>item.status==='failed').slice(0,6).map(item=>JSON.stringify({
+    criterion:item.id,
+    category:item.category??'implementation',
+    finding:executionText(item.finding,220),
+    evidence:(item.evidence??[]).slice(0,2).map(proof=>({type:proof.type,path:executionText(proof.path,200),
+      detail:executionText(proof.detail,150)})),
+  }));
+  return ['Pre-PR completion findings. Read the quoted evidence within the original Task scope and return a new exact candidate.',
+    'Independent Verifier review '+review.id+' · candidate '+review.revision,
+    ...lines].join('\n');
+}
+
 function claimNotes(claim, notes, separateNotes) {
   if (!notes.length) return claim;
   return separateNotes ? {...claim,execution_notes:[...(claim.execution_notes ?? []),...notes]} :
@@ -69,18 +82,23 @@ export async function augmentExecutionClaim({db,scope,claim,separateNotes,execut
   let advice;
   if (lifecycle.feedback_origin==='verifier') {
     const receipt=lifecycle.verifier_repairs?.at(-1);
+    const purpose=receipt?.purpose==='completion'?'completion':'full';
     const review=receipt && await q([
       'SELECT id,task_id,attempt_id,revision,state,report,report_digest FROM verifier_reviews',
-      "WHERE owner_id=? AND namespace=? AND repository=? AND task_id=? AND id=? AND cancelled_at IS NULL AND COALESCE(json_extract(snapshot,'$.purpose'),'full')='full'",
-    ].join(' '),scope.owner,scope.namespace,scope.repository,claim.task.id,receipt.review_id).first();
+      "WHERE owner_id=? AND namespace=? AND repository=? AND task_id=? AND id=? AND cancelled_at IS NULL AND COALESCE(json_extract(snapshot,'$.purpose'),'full')=?",
+    ].join(' '),scope.owner,scope.namespace,scope.repository,claim.task.id,receipt.review_id,purpose).first();
     const previous=exactAuthorizedRepair({claim,lifecycle,row:review});
-    if (previous && review.report) repair=buildRepair({review:{...review,report:JSON.parse(review.report)},task:authoritativeTask,attempt:previous});
+    if (previous && review.report) {
+      const source={...review,report:JSON.parse(review.report)};
+      repair=buildRepair({review:source,task:authoritativeTask,attempt:previous});
+      if(purpose==='completion'&&repair) notes.push(renderCompletionRepair(source));
+    }
     // Claim never calls a provider. Scope, immutable evidence and the eligible continuation are checked even for deterministic guidance.
-    if (repair && enabled?.repair && typeof infer?.cachedRepair==='function') {
+    if (repair && purpose==='full' && enabled?.repair && typeof infer?.cachedRepair==='function') {
       advice=await infer.cachedRepair({db,scope,repair})
         .then(value=>value?.state==='READY'?validateAdvice(value.value,repair.evidence,repair.findings,repair.affected_paths):null).catch(()=>null);
     }
-    if (repair) notes.push(renderRepair(repair,advice));
+    if (repair && purpose==='full') notes.push(renderRepair(repair,advice));
   }
   const goal=[authoritativeTask.title,authoritativeTask.objective].join(' ');
   const lessonQuery=repair?.findings.filter(item=>item.status==='failed').map(item=>item.finding).join(' ') ||

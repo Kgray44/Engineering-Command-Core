@@ -113,6 +113,18 @@ export function storedTaskDispatch(row, rows, now) {
   return waitState(record(row), details(row), rows, now);
 }
 
+export function activeWorkerAssignments(rows, now) {
+  const assignments = new Map();
+  for (const row of rows) {
+    const attempt = details(row).attempts?.at(-1);
+    if (attempt?.state !== 'running' || attempt.lease_until <= now) continue;
+    const workerId = attempt.worker_id ?? null;
+    if (!assignments.has(workerId)) assignments.set(workerId, []);
+    assignments.get(workerId).push(row.task_id);
+  }
+  return assignments;
+}
+
 function hasCycle(id, task, rows) {
   const visited = new Set();
   const queue = [...task.prerequisites.task_ids];
@@ -774,14 +786,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
     const matching = row ? eligible.filter(worker => (!worker.task_scope || JSON.parse(worker.task_scope).includes(row.task_id)) &&
       (!needsContinuation(details(row)) || worker.conversation_continuation === 1)) : eligible;
     const slots = slotsInUse();
-    const assignments = new Map();
-    if (!row) for (const taskRow of rows.values()) {
-      const attempt = details(taskRow).attempts.at(-1);
-      if (attempt?.state !== 'running') continue;
-      const key = attempt.worker_id ?? null;
-      if (!assignments.has(key)) assignments.set(key, []);
-      assignments.get(key).push(taskRow.task_id);
-    }
+    const assignments = row ? new Map() : activeWorkerAssignments(rows.values(), now);
     const workers = row ? [] : results.map(worker => ({
       id: worker.worker_id, seen_at: timestamp(worker.seen_at), state: pulseState(worker.state),
       fresh: now - worker.seen_at < workerFreshnessMs, task_ids: assignments.get(worker.worker_id) ?? [],
@@ -1081,6 +1086,8 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
       return failure(409,'Repair budget or eligibility unavailable');
     const fingerprint=await sha256(JSON.stringify(failed.map(c=>c.id).sort()));
     const snapshot=JSON.parse(review.snapshot);
+    if(snapshot.purpose==='completion'&&failed.some(c=>['infrastructure','insufficient-evidence'].includes(c.category)))
+      return failure(409,'Completion evidence or infrastructure requires investigation before implementation can continue');
     const published=snapshot.purpose==='full'&&snapshot.published_binding&&publishedVerifierRepair&&
       JSON.stringify(snapshot.published_binding)===JSON.stringify(publishedVerifierRepair.binding);
     if(snapshot.published_binding&&!published)return failure(409,'Current published continuation authorization required');

@@ -40,6 +40,7 @@ export const chatPrompt='Use conversation only to resolve what the current quest
   'If a user refers to a failure or problem, name the recorded problem and keep different failures separate. If the records do not identify a unique problem, say so and ask which one. '+
   'For a Verifier run, explain its exact recorded outcome, blocked objective, and stated reason. Externally blocked is an incomplete assessment; report any independently passed or failed objectives separately and do not infer Task acceptance or release authority. If the record does not identify a cause, say so. '+
   'When running-work evidence is supplied, account for task execution, Verifier runs, delivery operations and GitHub CI separately. Name concrete active work when records identify it. Queued or waiting work is separate. Treat stale or unavailable CI as uncertain and do not add counts across categories as if all records were unrelated. '+
+  'For worker activity, report recorded Task assignments separately from heartbeats. An available heartbeat does not establish that a worker is idle. Use the recorded Task and worker identifiers to name assignments. If an executing Task has no recorded worker identity, say so without inferring which worker owns it. '+
   'If a user asks whether it occurred before, say whether there is a named historical match. Missing history does not prove it never happened. '+
   'Use blockerScope to identify whether blockers refer to a selected project and its subprojects or the workspace. Distinguish blocked tasks from an unmet acceptance decision. Name the relevant verifying or blocked task and its subproject when those rows are present. Say if no project is selected and never guess which one the user means. '+
   'If a user asks to act, describe what they can do in ECC. When clarification is supplied and evidence is empty, use the clarification and leave refs and supporting fields empty.';
@@ -102,6 +103,7 @@ export function chatMetrics(evidence) {
       add(id,'active','Active Tasks',record.active);
       add(id,'blocked','Blocked Tasks',record.blocked);
       if(Array.isArray(record.workers)) add(id,'workers','Workers with a recent heartbeat',record.freshWorkers??record.workers.filter(worker=>worker.fresh).length);
+      add(id,'assignedWorkers','Workers with running Tasks',record.assignedWorkers);
       for(const [key,label] of Object.entries(countLabels)) add(id,key,label,record.counts?.[key]);
     }
     if(type==='ci-run') add(id,'minutes','Reported run time',Number.isFinite(record.elapsedMs)?Math.round(record.elapsedMs/60000):null,'minutes');
@@ -210,6 +212,23 @@ export function uniqueChatSources(sources,prepared,projection=false) {
     seen.add(key);
     return true;
   });
+}
+
+export function presentChangedAnswer(presentation, before, after) {
+  if (!presentation?.reply || !after.sources.length ||
+      after.input.missing.some(kind=>!before.input.missing.includes(kind))) return null;
+  const exactVerifierIds=new Set(before.exactVerifierIds??[]);
+  const lostExactSource=before.sources.some(source=>{
+    if (source.type==='planning-document') return !after.sources.some(current=>current.type===source.type&&
+      current.canonicalId===source.canonicalId&&current.revision===source.revision);
+    return source.type==='verifier'&&exactVerifierIds.has(source.canonicalId)&&
+      !after.sources.some(current=>current.type===source.type&&current.canonicalId===source.canonicalId);
+  });
+  if (lostExactSource) return null;
+  const hadCi=before.input.evidence.some(({type,record})=>type==='ci-run'||type==='running-work'&&record.github_ci!==null);
+  if (hadCi&&after.input.evidence.some(({type,record})=>type==='running-work'&&record.github_ci_source==='GitHub Actions access unavailable')) return null;
+  const limitation=[presentation.reply.limitation,'Records updated while this answer was being generated.'].filter(Boolean).join(' ');
+  return {...presentation,reply:{...presentation.reply,limitation}};
 }
 
 export function presentChat(value,prepared) {
