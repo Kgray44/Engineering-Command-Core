@@ -47,7 +47,8 @@ function distinguishRows(rows) {
       item.title = item.fullTitle;
       const sameTitle = matching.some(other => other.item !== item &&
         other.item.fullTitle.toLowerCase() === item.fullTitle.toLowerCase());
-      item.description = sameTitle ? 'Record ' + id.replace(/^task_/, '') : undefined;
+      if (sameTitle) item.description = 'Record ' + id.replace(/^task_/, '');
+      else delete item.description;
     }
   }
   return [...rows.values()];
