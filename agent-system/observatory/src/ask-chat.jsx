@@ -120,9 +120,16 @@ export function AskChatPanel({id,dialog,input,phase,onClose,close,onTravelEnd,de
     const timer=window.setTimeout(()=>setScene(true),100);
     return ()=>window.clearTimeout(timer);
   },[phase,reduced]);
+  const finishTravel=useRef(onTravelEnd);
+  useEffect(()=>{finishTravel.current=onTravelEnd;},[onTravelEnd]);
   useEffect(()=>{
-    if(reduced&&(phase==='opening'||phase==='closing')) onTravelEnd(phase);
-  },[phase,reduced,onTravelEnd]);
+    if(phase!=='opening'&&phase!=='closing') return;
+    if(reduced) { finishTravel.current(phase); return; }
+    // The animation callback normally settles travel. An interrupted or
+    // suspended animation must not leave an inert dialog blocking the page.
+    const timeout=window.setTimeout(()=>finishTravel.current(phase),900);
+    return ()=>window.clearTimeout(timeout);
+  },[phase,reduced]);
   useEffect(()=>{
     if(!reduced) Promise.allSettled([loadPortal(),loadClouds(),loadSynaptic()]);
   },[reduced]);
