@@ -85,6 +85,12 @@ test('progress orders and deduplicates events and reports verification separatel
   assert.equal(summarizeExecution(running).stall.state, 'missing_telemetry');
   assert.equal(summarizeExecution({...running, pulse: {state: 'busy', seen_at: stamp, fresh: false}}).stall.state, 'worker_offline');
   assert.equal(summarizeExecution({...input, landedCI: {}}).stall.state, 'awaiting_ci');
+  const attempt={id:'attempt_current',candidate_revision:'a'.repeat(40)};
+  const review={id:'review',attempt_id:attempt.id,revision:attempt.candidate_revision,state:'passed',updated_at:Date.parse(stamp)};
+  for(const purpose of ['custody','completion'])assert.equal(summarizeExecution({...input,attempts:[attempt],
+    reviews:[{...review,snapshot:{purpose}}]}).independent_verification,null);
+  assert.equal(summarizeExecution({...input,attempts:[attempt],
+    reviews:[{...review,snapshot:{purpose:'full'}}]}).independent_verification.revision,attempt.candidate_revision);
 });
 
 test('conflicts ground confirmed path overlap and suspected shared project or dependency', () => {

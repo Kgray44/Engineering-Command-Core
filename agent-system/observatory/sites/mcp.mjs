@@ -117,10 +117,12 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
    if(worker && (!isTaskWorkerKey(args.verifier_key) ||
       await sha256(args.verifier_key)!==await sha256(env.OBSERVATORY_VERIFIER_WORKER_KEY)))
      return result({status:403,error:'Verifier credential required'},true);
-   const response=await verifierOperation({db:env.DB,owner,namespace,repository,body:args.request,access:worker?'worker':'owner',taskValidate:validate});
+   const response=await verifierOperation({db:env.DB,owner,namespace,repository,body:args.request,access:worker?'worker':'owner',taskValidate:validate,
+     reviewDeliveryAccess:integrationAccess(env,owner,namespace)});
    if (worker && ['claim','report'].includes(args.request.op) && response.status<400)
      await scheduleEngineeringKnowledge(context,env.DB,executionScope(application,owner,namespace), args.request.op==='report'?'verifier':undefined);
-   if (worker && args.request.op==='claim' && response.status===200 && response.body.claim) {
+   if (worker && args.request.op==='claim' && response.status===200 && response.body.claim &&
+       (response.body.claim.purpose??'full')==='full') {
      const claim=response.body.claim;
      const scope=executionScope(application,owner,namespace);
      const augmented=await withinContextBudget((async()=>{

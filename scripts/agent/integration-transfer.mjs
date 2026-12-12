@@ -1,9 +1,11 @@
+import {initialPublicationInventory} from '../../agent-system/observatory/sites/initial-publication-scope.mjs';
 import { repairablePath, repairDiffPaths } from '../../agent-system/observatory/sites/source-repair.mjs';
 import { execFile } from 'node:child_process';
 import { lstat, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { delimiter, dirname, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { advanceReviewedPullHead } from './same-pull-advance.mjs';
+import { githubExactRefPublisher } from './github-exact-ref.mjs';
 
 import { readVerifierDeliveryObjects } from './ecc-verifier-custody.mjs';
 
@@ -37,7 +39,7 @@ async function optionalFile(path, max, filesystem) {
 }
 
 export async function transferReviewedCandidate({ job, workspace, scratchRoot, token, gitBin, authorize, authorizeAdvance, signal, repository = aetherwakeRepository,
-  verifierCustodyRoot, application, run = runFile, filesystem = { lstat, mkdtemp, readFile, realpath, rm, writeFile } }) {
+  verifierCustodyRoot, application, graphqlRead=fetch, run = runFile, filesystem = { lstat, mkdtemp, readFile, realpath, rm, writeFile } }) {
   if (typeof repository !== 'string' || !repositoryName.test(repository) || /\/(?:\.|\.\.)$/.test(repository)) return { status: 'failed' };
   const remote = 'https://github.com/' + repository + '.git';
   const { task, integration_id: id } = job;
@@ -47,9 +49,14 @@ export async function transferReviewedCandidate({ job, workspace, scratchRoot, t
       typeof gitBin !== 'string' || !isAbsolute(gitBin)) return { status: 'failed' };
 
 
-  const advance = job.advance;
+  const advance = job.advance, chain=job.proof?.chain;
+  if(chain!==undefined&&(!Array.isArray(chain)||chain.length<2||chain.length>3||
+    !chain.every(value=>sha.test(value??''))||chain.at(-1)!==task.head_sha||chain.at(-2)!==task.parent_sha||
+    !sha.test(job.proof?.head_sha??'')||new Set([job.proof.head_sha,...chain]).size!==chain.length+1))return {status:'failed'};
   if (advance !== undefined && (!advance || typeof authorizeAdvance !== 'function' ||
-      advance.branch !== 'aads/repair-pr/' + id || advance.previous_head !== task.parent_sha ||
+      advance.branch !== 'aads/repair-pr/' + id ||
+      advance.previous_head !== (chain?job.proof.head_sha:task.parent_sha)||
+      JSON.stringify(advance.chain??null)!==JSON.stringify(chain??null)||
       typeof advance.tree_sha !== 'string' || !sha.test(advance.tree_sha) ||
       !Number.isSafeInteger(advance.pr_number) || advance.pr_number < 1)) return {status:'failed'};
 
@@ -69,7 +76,7 @@ export async function transferReviewedCandidate({ job, workspace, scratchRoot, t
     if(useSeal) {
       const proof=job.proof;
       if(repairJob&&(!proof||proof.task_id!==task.id||
-          proof.candidate_sha!==task.head_sha||proof.head_sha!==task.parent_sha||
+          proof.candidate_sha!==task.head_sha||(proof.chain?.at(-2)??proof.head_sha)!==task.parent_sha||
           proof.tree_sha!==task.tree_sha||proof.retained_branch!==task.branch)) return {status:'failed'};
       ({objectDir,shallowBase}=await readVerifierDeliveryObjects({targetRoot:verifierCustodyRoot,application,repository,
         claim:{repository,task_id:task.id,attempt_id:repairJob?proof.attempt_id:task.attempt_id,
@@ -109,7 +116,17 @@ export async function transferReviewedCandidate({ job, workspace, scratchRoot, t
     if (job.repair_paths!==undefined || advance) {
       if (!Array.isArray(job.repair_paths)||!job.repair_paths.length||job.repair_paths.length>12||
           !job.repair_paths.every(repairablePath)) return {status:'failed'};
-      const raw=await git(scratch,['diff-tree','-r','--raw','--no-commit-id','--no-renames','-z',parent,head],{env:objectEnv});
+      const prior=chain?job.proof.head_sha:parent;
+      if(chain) {
+        for(const [i,commit] of chain.entries()) {
+          const previous=i?chain[i-1]:prior;
+          if(await git(scratch,['show','--no-patch','--format=%H %P',commit],{env:objectEnv})!==
+             [commit,previous].join(' '))return {status:'failed'};
+          const edge=await git(scratch,['diff-tree','-r','--raw','--no-commit-id','--no-renames','-z',previous,commit],{env:objectEnv});
+          if(!repairDiffPaths(edge,job.repair_paths))return {status:'failed'};
+        }
+      }
+      const raw=await git(scratch,['diff-tree','-r','--raw','--no-commit-id','--no-renames','-z',prior,head],{env:objectEnv});
       if(!repairDiffPaths(raw,job.repair_paths))return {status:'failed'};
     }
     if (advance) {
@@ -118,14 +135,23 @@ export async function transferReviewedCandidate({ job, workspace, scratchRoot, t
       const proofRef = 'refs/heads/' + job.branch;
       const proof = await git(scratch, ['ls-remote','--refs','--exit-code','--',remote,proofRef], {env});
       if (proof !== head + '\t' + proofRef) return {status:'failed'};
+      const requireExact=Boolean(chain||advance.exact_cas||job.proof?.authority?.kind==='verifier_continuation');
+      const publishExact=requireExact?await githubExactRefPublisher({repository,token,signal,read:graphqlRead}):undefined;
       return await advanceReviewedPullHead({
-        branch:advance.branch, prior:advance.previous_head, candidate:head, expectedTree:tree, remote,
+        requireExact,publishExact,
+        branch:advance.branch, prior:advance.previous_head, candidate:head, expectedTree:tree, remote,chain,
         read:args=>git(scratch,args,{env:args[0]==='show'?objectEnv:env}),
         authorize:async ()=>!signal?.aborted && await authorizeAdvance(tree,shallowBase,advance) === true && !signal?.aborted,
         publish:args=>git(scratch,['push','--porcelain','--no-verify',...args.slice(1)],{env:networkEnv,timeout:60_000}),
       });
     }
-    if (!await authorize(tree, shallowBase) || signal?.aborted) return { status: 'failed' };
+    let initialPaths;
+    if(job.initial_scope!==undefined) {
+      const raw=await git(scratch,['diff-tree','-r','--raw','--abbrev=40','--no-commit-id','--no-renames','-z',parent,head],{env:objectEnv});
+      initialPaths=initialPublicationInventory(raw,job.initial_scope);
+      if(!initialPaths)return {status:'failed'};
+    }
+    if (!await authorize(tree, shallowBase,initialPaths) || signal?.aborted) return { status: 'failed' };
 
     const ref = 'refs/heads/' + job.branch;
     const pushEnv = { ...env, GIT_ALTERNATE_OBJECT_DIRECTORIES: objectDir };

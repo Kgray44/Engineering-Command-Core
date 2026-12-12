@@ -196,7 +196,8 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
         {run.evidence.required_approvals > 0 && ' · ' + run.evidence.required_approvals + ' required approvals'}</p>}
       {run.evidence?.detail && <p className="notice">{run.evidence.detail}</p>}
       {run.publication && <p>PR publication <strong>{run.publication.status}</strong></p>}
-      {run.transfer && <p>Candidate transfer <strong>{run.transfer.status}</strong></p>}
+      {run.transfer && <p>Candidate transfer <strong>{run.transfer.status}</strong>
+        {run.transfer.reason==='initial_inventory_not_verified'&& <>: the initial Git inventory could not be verified against the authorized files.</>}</p>}
       {run.policy.auto_source_repair && <p>Automatic source repair <strong>{run.policy.auto_source_repair.status}</strong>
         {run.policy.auto_source_repair.reason && <small> {run.policy.auto_source_repair.reason}</small>}</p>}
       {autoCI && <p>Automatic CI reruns <strong>{autoCI.status}</strong>
@@ -262,7 +263,7 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
             I approve publication of this exact candidate to GitHub.</label>
           <button className="primary-button" disabled={busy || !confirm}>
             {run.publication && run.publication.status !== 'rejected' ? 'Reconcile publication' :
-              run.transfer && !['verified','failed'].includes(run.transfer.status) ? 'Reconcile transfer' : 'Publish reviewed PR'}
+              run.transfer && !['verified','failed'].includes(run.transfer.status) ? 'Reconcile transfer' : run.policy?.sequence==='pr_first' ? 'Publish candidate PR' : 'Publish reviewed PR'}
           </button>
           <small>{access.transfer_enabled
             ? 'If the candidate exists only on the worker, this queues transfer. Confirm publication again after the branch is verified.'

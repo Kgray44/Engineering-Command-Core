@@ -1,3 +1,4 @@
+import { boundNativeContinuation, matchesNativeSnapshot } from './same-pull-verifier.mjs';
 import { repairablePath } from './source-repair.mjs';
 import { readLandedCIReceipts } from './landed-ci-receipts.mjs';
 import { executionOptions, validateExecutionSettings, allowedThinking } from '../execution-options.mjs';
@@ -697,7 +698,7 @@ const workerStates = new Set(['available', 'busy', 'claim_rejected', 'task_conne
 const workerFreshnessMs = 60_000;
 export const workerLivenessMaxAgeMs = 86_400_000;
 
-export async function taskOperation({ db, owner, namespace, body, access, validate, revision, repository, projectId, projectAware = false, cloudEnabled = false, selectorsEnabled = false, now = Date.now(), deliveryRepair }) {
+export async function taskOperation({ db, owner, namespace, body, access, validate, revision, repository, projectId, projectAware = false, cloudEnabled = false, selectorsEnabled = false, now = Date.now(), deliveryRepair, publishedVerifierRepair }) {
   const ciFollowup=access==='delivery_ci' && namespace==='live' && projectAware && body?.op==='command' &&
     body.action?.type==='continue_candidate' && typeof deliveryRepair?.recheck==='function';
   if(access==='delivery_ci'&&!ciFollowup)return failure(403,'Internal CI continuation authority required');
@@ -1028,7 +1029,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
   if(body.op==='recover_worker_candidate' && lifecycle.executor==='codex_cloud') return failure(409,'Cloud reviews cannot be recovered as native candidates');
   let verifierReceipt, ciReceipt;
   if(ciFollowup) {
-    const {integration_id,integration_version,pr_number,base_sha,paths,jobs}=deliveryRepair;
+    const {integration_id,integration_version,pr_number,base_sha,paths,jobs,published_source}=deliveryRepair;
     const positive=n=>Number.isSafeInteger(n)&&n>0;
     if(!repository || task.repository!==repository || task.owner_acceptance!=='not_reviewed' ||
         lifecycle.executor!=='codex'||lifecycle.pending_spec||blockedTasks.has(body.task_id)||lifecycle.ci_source_repair||
@@ -1036,7 +1037,8 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
         !Array.isArray(paths)||paths.length<1||paths.length>12||!paths.every(repairablePath)||
         !Array.isArray(jobs)||!jobs.length||jobs.length>5||!jobs.every(j=>[j.run_id,j.workflow_id,j.run_attempt,j.job_id].every(positive)))
       return failure(409,'Exact current native CI repair authority required');
-    ciReceipt={integration_id,pr_number,base_sha,revision:body.action.revision,paths,jobs};
+    ciReceipt={integration_id,pr_number,base_sha,revision:body.action.revision,paths,jobs,
+      ...(published_source?{published_source}:{})};
     body={...body,action:{...body.action,feedback:[
       'Repair the required CI failure on this exact PR. Retain the task objective and do not alter or weaken CI or protection.',
       'Change only these previously reviewed paths: '+paths.join(', '),
@@ -1047,10 +1049,11 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
   if (verifierFollowup) {
     if (!repository || task.repository!==repository || lifecycle.executor!=='codex' || lifecycle.pending_spec || blockedTasks.has(body.task_id))
       return failure(409,'Verifier repair is unavailable for the current Task state');
-    const review=await query(`SELECT v.report,v.report_digest,k.configuration FROM verifier_reviews v JOIN verifier_policies k
+    const review=await query(`SELECT v.report,v.report_digest,v.snapshot,v.policy_id,k.configuration FROM verifier_reviews v JOIN verifier_policies k
         ON k.owner_id=v.owner_id AND k.namespace=v.namespace AND k.repository=v.repository AND k.task_id=v.task_id AND k.id=v.policy_id
       WHERE v.owner_id=? AND v.namespace=? AND v.repository=? AND v.task_id=? AND v.task_version=?
-        AND v.id=? AND v.attempt_id=? AND v.revision=? AND v.state='repair-required' AND k.expires_at>?`,
+        AND v.id=? AND v.attempt_id=? AND v.revision=? AND v.state='repair-required'
+        AND v.cancelled_at IS NULL AND v.diagnostic_request_id IS NULL AND k.expires_at>?`,
       owner,namespace,repository,body.task_id,currentRow.version,body.operation_id,body.action.attempt_id,body.action.revision,now).first();
     if(!review) return failure(409,'Exact current Verifier repair authority required');
     const {max_repairs=0}=JSON.parse(review.configuration), report=JSON.parse(review.report);
@@ -1060,9 +1063,59 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
         report.criteria.some(c=>c.status==='blocked')||!failed.length||failed.some(c=>!c.repair))
       return failure(409,'Repair budget or eligibility unavailable');
     const fingerprint=await sha256(JSON.stringify(failed.map(c=>c.id).sort()));
-    if(history.some(r=>r.fingerprint===fingerprint)) return failure(409,'Repeated Verifier finding requires review');
-    body={...body,action:{...body.action,feedback:failed.map(c=>c.id+': '+c.repair).join('\n').slice(0,2000)}};
-    verifierReceipt={review_id:body.operation_id,report_digest:review.report_digest,fingerprint,revision:body.action.revision};
+    const snapshot=JSON.parse(review.snapshot);
+    const published=snapshot.purpose==='full'&&snapshot.published_binding&&publishedVerifierRepair&&
+      JSON.stringify(snapshot.published_binding)===JSON.stringify(publishedVerifierRepair.binding);
+    if(snapshot.published_binding&&!published)return failure(409,'Current published continuation authorization required');
+    let continuationPaths=publishedVerifierRepair?.paths;
+    if(published&&lifecycle.ci_source_repair) {
+      const ci=lifecycle.ci_source_repair, binding=snapshot.published_binding;
+      const origin=lifecycle.attempts.find(a=>a.id===ci.published_source?.attempt_id&&a.candidate_revision===binding.head_sha);
+      if(!origin||!boundNativeContinuation(ci,{id:binding.integration_id,pr_number:binding.pr_number,head_sha:binding.head_sha,
+          task:{attempt_id:origin.id,delivery_task_version:ci.published_source.task_version},
+          same_pull_lane:{ruleset_id:binding.lane_ruleset_id},policy:{verifier_policy_id:review.policy_id}},binding.base_sha)||
+          !matchesNativeSnapshot(snapshot.ci_source_repair,ci,origin.id))return failure(409,'Current native CI repair evidence is required');
+      if(history.length+1>=max_repairs)return failure(409,'Repair budget exhausted after native CI continuation');
+      continuationPaths=continuationPaths.filter(path=>ci.paths.includes(path));
+      if(!continuationPaths.length)return failure(409,'Native CI repair and Verifier do not share an authorized file scope');
+    }
+    let boundedCompletion=false;
+    if(!published&&snapshot.purpose==='completion'&&snapshot.trigger!=='manual'&&
+        snapshot.policy?.delivery_sequence==='completion_first'&&JSON.parse(review.configuration).delivery_sequence==='completion_first') {
+      const attempts=lifecycle.attempts??[], current=attempts.at(-1);
+      boundedCompletion=current?.id===body.action.attempt_id&&current.candidate_revision===body.action.revision&&
+        current.session_id===snapshot.implementation_session&&current.revision===snapshot.base_revision&&
+        typeof current.branch==='string'&&current.branch===snapshot.branch&&
+        (current.spec_version??lifecycle.spec_version??1)===snapshot.spec_version&&snapshot.revision===body.action.revision;
+      if(history.length) {
+        const chain=attempts.slice(-(history.length+1));
+        boundedCompletion=boundedCompletion&&chain.length===history.length+1&&lifecycle.feedback_origin==='verifier';
+        for(const [i,prior] of history.entries()) {
+          const previous=chain[i], next=chain[i+1];
+          if(!boundedCompletion||previous.state!=='checkpointed'||next.revision!==previous.candidate_revision||
+              next.session_id!==current.session_id||previous.session_id!==current.session_id||
+              next.branch!==current.branch||previous.branch!==current.branch||
+              (previous.spec_version??lifecycle.spec_version??1)!==snapshot.spec_version||
+              prior.revision!==previous.candidate_revision||prior.policy_id!==review.policy_id||prior.purpose!=='completion'||
+              !Number.isSafeInteger(prior.task_version)||prior.task_version<1||prior.task_version>=currentRow.version||
+              (i>0&&prior.task_version<=history[i-1].task_version)) {boundedCompletion=false;break;}
+          if(!await query(`SELECT 1 FROM verifier_reviews WHERE owner_id=? AND namespace=? AND repository=? AND task_id=?
+            AND id=? AND policy_id=? AND task_version=? AND attempt_id=? AND revision=? AND report_digest=?
+            AND state='repair-required' AND cancelled_at IS NULL AND diagnostic_request_id IS NULL
+            AND json_extract(snapshot,'$.purpose')='completion'`,owner,namespace,repository,body.task_id,
+            prior.review_id,review.policy_id,prior.task_version,previous.id,prior.revision,prior.report_digest).first())
+            {boundedCompletion=false;break;}
+        }
+      }
+    }
+    if(history.some(r=>r.revision===body.action.revision||(!published&&!boundedCompletion&&r.fingerprint===fingerprint)))
+      return failure(409,'Repeated Verifier finding requires review');
+    const notes=failed.map(c=>c.id+': '+c.repair);
+    if(published)notes.unshift('Continue the original Task without opening another PR. Only change these authorized paths: '+continuationPaths.join(', '));
+    body={...body,action:{...body.action,feedback:notes.join('\n').slice(0,2000)}};
+    verifierReceipt={review_id:body.operation_id,report_digest:review.report_digest,fingerprint,revision:body.action.revision,
+      ...(published||boundedCompletion?{task_version:currentRow.version}:{}),
+      ...(boundedCompletion?{purpose:'completion',policy_id:review.policy_id}:{})};
   }
   const change = body.op === 'command'
     ? commandChange(task, lifecycle, { action: body.action, now, rows, access, nextVersion: currentRow.version + 1,

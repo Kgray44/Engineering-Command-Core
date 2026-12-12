@@ -71,7 +71,7 @@ export async function augmentExecutionClaim({db,scope,claim,separateNotes,execut
     const receipt=lifecycle.verifier_repairs?.at(-1);
     const review=receipt && await q([
       'SELECT id,task_id,attempt_id,revision,state,report,report_digest FROM verifier_reviews',
-      'WHERE owner_id=? AND namespace=? AND repository=? AND task_id=? AND id=? AND cancelled_at IS NULL',
+      "WHERE owner_id=? AND namespace=? AND repository=? AND task_id=? AND id=? AND cancelled_at IS NULL AND COALESCE(json_extract(snapshot,'$.purpose'),'full')='full'",
     ].join(' '),scope.owner,scope.namespace,scope.repository,claim.task.id,receipt.review_id).first();
     const previous=exactAuthorizedRepair({claim,lifecycle,row:review});
     if (previous && review.report) repair=buildRepair({review:{...review,report:JSON.parse(review.report)},task:authoritativeTask,attempt:previous});

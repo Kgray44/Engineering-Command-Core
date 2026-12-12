@@ -61,7 +61,7 @@ export function createChangeReader({ db,scope,fetcher,token,planningMemo,signal=
         current.head?.sha!==detail.head.sha||current.base?.sha!==detail.base.sha) return null;
     const {results:linked}=await db.prepare('SELECT id,task_id,state,version FROM integration_runs WHERE owner_id = ? AND namespace = ? AND pr_number = ? AND head_sha = ? ORDER BY updated_at DESC LIMIT 12')
       .bind(scope.owner,scope.namespace,n,detail.head.sha).all();
-    const {results:verification}=await db.prepare('SELECT id,task_id,state,revision FROM verifier_reviews WHERE owner_id = ? AND namespace = ? AND repository = ? AND revision = ? ORDER BY updated_at DESC LIMIT 12')
+    const {results:verification}=await db.prepare("SELECT id,task_id,state,revision FROM verifier_reviews WHERE owner_id = ? AND namespace = ? AND repository = ? AND revision = ? AND COALESCE(json_extract(snapshot,'$.purpose'),'full')='full' ORDER BY updated_at DESC LIMIT 12")
       .bind(scope.owner,scope.namespace,repository,detail.head.sha).all();
     const {data:runs,hasNext}=await reader.get('/actions/runs?head_sha='+detail.head.sha+'&per_page=10',readLimit).catch(()=>({data:null}));
     const ci=Array.isArray(runs?.workflow_runs)?runs.workflow_runs.filter(run=>run?.head_sha===detail.head.sha&&run.repository?.full_name===repository&&

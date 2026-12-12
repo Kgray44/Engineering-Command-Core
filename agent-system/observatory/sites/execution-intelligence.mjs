@@ -47,7 +47,7 @@ export function summarizeExecution({task, lifecycle, attempts = [], events = [],
   });
   const attempt = [...attempts].sort((a, b) => (a.attempt_number ?? 0) - (b.attempt_number ?? 0)).at(-1) ?? null;
   const matching = reviews.filter(item => item.attempt_id === attempt?.id && item.revision === attempt?.candidate_revision &&
-    item.state === 'passed').sort((a, b) => b.updated_at - a.updated_at)[0];
+    item.state === 'passed' && (item.snapshot?.purpose??'full')==='full').sort((a, b) => b.updated_at - a.updated_at)[0];
   const verified = matching ? {revision:matching.revision, at:new Date(matching.updated_at).toISOString(), ref:'review-' + matching.id} : null;
   if (matching) evidence.push(reviewRef(matching.id));
   const blockers = prerequisites.filter(item => item.blocked).map(item => executionText(item.label, 220));

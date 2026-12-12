@@ -76,11 +76,13 @@ export async function runOnce(env=process.env) {
     }
     const result=await runVerifierCycle({
       workerId,
+      supportsCustody:Boolean(implementationRoot&&gitBin),
       store,
       transport:request=>connector.call({request},'verifier_v1'),
       resolveWorkspace:async claim=>{
         if(claim.repository!==repos[app]||!taskPattern.test(claim.task_id??'')) throw Error('Verifier claim scope mismatch');
-        let cwd;
+        if(claim.purpose==='custody'&&(!implementationRoot||!gitBin)) throw Error('Custody-only claim requires a trusted checkout origin');
+        let cwd, custodyTree;
         if(implementationRoot) {
           const now=Date.now();
           const budget=Math.max(verifierCustodyBudget(claim.lease_until,now),
@@ -91,13 +93,14 @@ export async function runOnce(env=process.env) {
             signal:AbortSignal.timeout(budget)});
           if(!snapshot) return null;
           cwd=snapshot.cwd;
+          custodyTree=snapshot.tree;
         } else {
           const path=join(workspaceRoot,claim.task_id);
           try {cwd=await realpath(path);} catch(e){if(e.code==='ENOENT')return null;throw e;}
           const within=relative(workspaceRoot,cwd);
           if(!within||within==='..'||within.startsWith('..'+sep)||isAbsolute(within)) throw Error('Verifier workspace escaped its admitted root');
         }
-        return {cwd,...(gitBin?{git:gitBin}:{}),...(codexBin?{codex:codexBin}:{}),...(process.platform==='win32'?
+        return {cwd,...(custodyTree?{custodyTree}:{}),...(gitBin?{git:gitBin}:{}),...(codexBin?{codex:codexBin}:{}),...(process.platform==='win32'?
           {windowsIsolation:{gitRoot:dirname(dirname(gitBin)),nodeRoot:dirname(process.execPath),...(scratchRoot?{scratchRoot,storageGuard}:{})}}:{}),schema:fileURLToPath(new URL('./verifier-answer.schema.json',import.meta.url)),
           timeoutMs:Math.min(20*60_000,Math.max(1000,Date.parse(claim.lease_until)-Date.now()-2000))};
       },

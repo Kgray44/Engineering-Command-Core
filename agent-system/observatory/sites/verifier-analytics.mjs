@@ -11,7 +11,7 @@ export async function verifierAnalytics(query, filter, values, range, now) {
     CASE WHEN requested_at IS NOT NULL AND assigned_at>=requested_at THEN assigned_at-requested_at END AS queue_duration,
     CASE WHEN state='passed' AND completed_at>=json_extract(snapshot,'$.candidate_ready_at')
       THEN completed_at-json_extract(snapshot,'$.candidate_ready_at') END AS readiness_duration
-    FROM runs ${filter})`;
+    FROM (SELECT * FROM runs WHERE COALESCE(json_extract(snapshot,'$.purpose'),'full')='full') ${filter})`;
   const read = sql => query(source+' '+sql,...values);
   const summary=await read(`SELECT COUNT(*) AS total,
     COUNT(CASE WHEN display_state='active' THEN 1 END) AS running,
@@ -80,7 +80,7 @@ export async function verifierAnalytics(query, filter, values, range, now) {
       ), eligible AS (
         SELECT r.task_id,r.state,r.id,r.observed_at,root.root_attempt_id AS lineage_id
         FROM runs r JOIN lineage_roots root ON root.id=r.id AND root.n=1
-        WHERE r.state IN ('passed','repair-required','rejected')
+        WHERE r.state IN ('passed','repair-required','rejected') AND COALESCE(json_extract(r.snapshot,'$.purpose'),'full')='full'
       ),
       firsts AS (SELECT *, ROW_NUMBER() OVER (PARTITION BY task_id,lineage_id ORDER BY observed_at,id) AS n FROM eligible),
       cohort AS (SELECT DISTINCT f.task_id,f.lineage_id FROM firsts f JOIN population p ON p.id=f.id WHERE f.n=1),
@@ -94,7 +94,8 @@ export async function verifierAnalytics(query, filter, values, range, now) {
         JOIN json_each(p.engine,'$.verifier_repairs') receipt ON json_extract(receipt.value,'$.review_id')=r.id
         WHERE r.state='repair-required'),
       repair_outcomes AS (SELECT r.id,MAX(CASE WHEN v.state='passed' THEN 1 ELSE 0 END) AS confirmed
-        FROM requested_repairs r LEFT JOIN runs v ON v.task_id=r.task_id AND EXISTS (
+        FROM requested_repairs r LEFT JOIN runs v ON v.task_id=r.task_id
+          AND COALESCE(json_extract(v.snapshot,'$.purpose'),'full')='full' AND EXISTS (
           SELECT 1 WHERE json_extract(v.snapshot,'$.previous_review_id')=r.id AND v.trigger='reverification' AND v.diagnostic_request_id IS NULL
         ) GROUP BY r.id)
       SELECT COUNT(*) AS sample,SUM(confirmed) AS confirmed FROM repair_outcomes`).first(),
@@ -115,7 +116,7 @@ export async function verifierAnalytics(query, filter, values, range, now) {
   return {metrics,charts:{activity,projects,subprojects,workers,severity,categories,
     repair:repair.sample?[{label:'Independently confirmed',count:confirmed},{label:'Confirmation pending or unavailable',count:repair.sample-confirmed}]:[]},
     definitions:{
-      population:'Run request time, with last recorded activity used for historical runs without a request timestamp.',
+      population:'Full semantic reviews only; excludes custody checks and pre-publication completion checks. Uses request time or last recorded activity for historical runs.',
       pass_rate:'Passed divided by passed, repair-required and rejected outcomes. The original outcome is retained after supersession.',
       duration:'Measured worker execution interval or historical Codex execution duration. Median averages the middle samples and P95 uses nearest rank.',
       lineage:'Cohort by first decided run in the selected scope. Explicit repair receipts link subsequent candidate decisions to the original run.',
