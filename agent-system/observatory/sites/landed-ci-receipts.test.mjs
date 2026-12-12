@@ -283,7 +283,8 @@ test('browser shows saved native receipts in the real Task and Project, not as h
   await projectSections.getByRole('link',{name:'Delivery',exact:true}).click();
   const panel = page.locator('#project-verification');
   await panel.getByText('Native post-merge CI: Passed',{exact:true}).waitFor();
-  assert.equal(await panel.getByRole('link',{name:taskRecord.title,exact:true}).getAttribute('href'),'#tasks/'+task);
+  const receipt = panel.getByRole('listitem').filter({has:page.getByText('Native post-merge CI: Passed',{exact:true})});
+  assert.equal(await receipt.getByRole('link',{name:taskRecord.title,exact:true}).getAttribute('href'),'#tasks/'+task);
   await page.goto(stage.origin + '/#projects/' + otherProject);
   await projectSections.getByRole('link',{name:'Delivery',exact:true}).click();
   await panel.getByText('No native post-merge CI receipt recorded.',{exact:true}).waitFor();
