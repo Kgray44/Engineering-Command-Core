@@ -88,3 +88,17 @@ BEGIN
       AND n.repository=h.repository AND n.integration_id=h.integration_id AND n.ordinal>h.ordinal);
   SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'Delivery generation readback fence changed') END;
 END;
+--> statement-breakpoint
+CREATE TABLE delivery_generation_transfer_leases(
+  owner_id TEXT NOT NULL,
+  namespace TEXT NOT NULL,
+  repository TEXT NOT NULL,
+  integration_id TEXT NOT NULL,
+  generation_id TEXT NOT NULL,
+  reservation_event TEXT NOT NULL,
+  worker_id TEXT NOT NULL,
+  send_event TEXT NOT NULL,
+  started_at INTEGER NOT NULL,
+  PRIMARY KEY(owner_id,namespace,repository,integration_id,generation_id,reservation_event),
+  UNIQUE(owner_id,namespace,repository,send_event)
+);

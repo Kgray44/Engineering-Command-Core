@@ -78,7 +78,7 @@ export async function appendGenerationEvent({db,owner,namespace,repository,integ
 // an unrelated replacement reservation. No production worker consumes this
 // until it can create and install the generation-scoped review snapshot.
 export async function reserveCurrentGeneration({db,owner,namespace,run,history,policy,grant,now,review,expected_generation,event_id,
-  github,active}) {
+  github,active,worker_lease}) {
   const event=reserveGenerationAdvance({run,history,policy,grant,now,review,expected_generation,event_id});
   if(!event||!github?.samePullSource||!github?.repairDiffAllowed||typeof active!=='function')return null;
   const observation=await github.samePullSource({integration_id:run.id,pr_number:run.pr_number,branch:run.published_branch,
@@ -90,7 +90,7 @@ export async function reserveCurrentGeneration({db,owner,namespace,run,history,p
     !await github.repairDiffAllowed(event.previous_head,event.head,event.paths)||!await active())return null;
   return await appendGenerationEvent({db,owner,namespace,repository:run.repository,integration_id:run.id,
     expected_version:run.version,expected_head:run.head_sha,previous_event_id:event.opening_event_id,
-    strict_reservation:true,event:{...event,reserved_at:now}});
+    strict_reservation:true,event:{...event,reserved_at:now,...(worker_lease?{worker_lease}:{})}});
 }
 
 const operationId=value=>typeof value==='string'&&/^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u.test(value);
@@ -99,7 +99,7 @@ const same=(a,b,keys)=>!!a&&!!b&&keys.every(key=>a[key]===b[key]);
 
 // Import the prior protected advance once. This cannot reopen a merged Task,
 // bootstrap an already superseded ref, or turn a custody pass into history.
-export async function bootstrapObservedGeneration({db,owner,namespace,run,grant,now,github,active}) {
+export async function bootstrapObservedGeneration({db,owner,namespace,run,grant,now,github,active,worker_lease}) {
   const old=run?.same_pull_advance, source=run?.reviewed_source, taskId=run?.task?.id;
   if(namespace!=='live'||!old||old.status!=='observed'||run.stopped||run.merge_attempt||
     !['checking','blocked','merge_ready'].includes(run.state)||!taskId||run.target!=='main'||
@@ -183,19 +183,4 @@ export async function reconcileCurrentGeneration({db,owner,namespace,run,expecte
     if(String(error).includes('Delivery generation readback fence changed'))return null;
     throw error;
   }
-}
-
-// Internal generation transfer coordination. The single successful SQL
-// reservation is the only write permit; losing, replaying, or timing out
-// after reservation never invokes the provider again. In the real worker
-// publishExact must be the existing non-force GitHub beforeOid adapter.
-export async function deliverCurrentGeneration({publishExact,...input}) {
-  if(typeof publishExact!=='function'||typeof input.active!=='function')return null;
-  const permit=await reserveCurrentGeneration(input);
-  if(!permit)return null;
-  const {run,review}=input;
-  try {
-    if(await input.active())await publishExact({branch:run.published_branch,prior:run.head_sha,candidate:review.head});
-  }catch { /* A timeout can be after GitHub accepted the mutation. Reconcile only. */ }
-  return {generation_id:input.expected_generation,reservation_id:permit.event_id,state:'awaiting_readback'};
 }

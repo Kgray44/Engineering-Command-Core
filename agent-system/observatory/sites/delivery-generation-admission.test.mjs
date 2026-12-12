@@ -1,8 +1,11 @@
+import {integrationOperation} from './integration-runs.mjs';
+import {transferGenerationAdvance} from '../../../scripts/agent/ecc-generation-delivery.mjs';
+import {githubExactRefPublisher} from '../../../scripts/agent/github-exact-ref.mjs';
 import {verifierOperation} from './verifier.mjs';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {applyMigrations,openPartition} from './sqlite-runtime.mjs';
-import {bootstrapObservedGeneration,deliverCurrentGeneration,reconcileCurrentGeneration,reserveCurrentGeneration} from './delivery-generation-store.mjs';
+import {bootstrapObservedGeneration,reserveCurrentGeneration} from './delivery-generation-store.mjs';
 import {taskOperation} from './task-engine.mjs';
 
 test('current native CI generation enqueues the original Task and appends once in its SQLite CAS',async t=>{
@@ -143,52 +146,79 @@ test('current native CI generation enqueues the original Task and appends once i
   sqlite.prepare('UPDATE verifier_reviews SET cancelled_at=1000 WHERE id=?').run(successor_review_id);
   assert.equal(await reserve(),null);
   sqlite.prepare('UPDATE verifier_reviews SET cancelled_at=NULL WHERE id=?').run(successor_review_id);
-  let providerHead=head, writes=0;
+  let providerHead=head,writes=0,graphqlRequests=0;
+  const opts={...delivery,transfer_enabled:true,automatic_delivery_since:new Date(0).toISOString()};
   const compare={
     samePullSource:async input=>observation(input,providerHead,providerHead===head?tree:successor_tree),
     repairDiffAllowed:github.repairDiffAllowed,
   };
-  const publishExact=async ({branch,prior,candidate})=>{
-    assert.equal(branch,run.published_branch);
-    assert.equal(prior,head);
-    assert.equal(candidate,successor);
-    assert.equal(providerHead,prior);
-    writes++;
-    providerHead=candidate;
-    throw Error('response lost after exact update');
-  };
-  const publish=(override={})=>deliverCurrentGeneration({db,owner,namespace,run,history:[seed,active],policy,grant,now,review,
-    expected_generation:active.generation_id,event_id:uuid(),github:compare,active:async()=>true,publishExact,...override});
-  assert.equal(await publish({github:{...compare,samePullSource:async input=>observation(input,parent,tree)}}),null);
-  assert.equal(await publish({github:{...compare,samePullSource:async input=>({...observation(input,head,tree),proof_head:parent})}}),null);
-  assert.equal(await publish({github:{...compare,samePullSource:async input=>({...observation(input,head,tree),base_sha:parent})}}),null);
-  assert.equal(writes,0);
+  const request=(body,overrides={})=>integrationOperation({db,owner,namespace,repository,access:opts,worker:true,deliveryWorker:true,
+    body:{operation_id:uuid(),...body},github:compare,now,...overrides});
+  const scope={id:integration_id,generation_id:active.generation_id,worker_id:uuid(),supports_delivery_generations:true};
+  const baseClaim={op:'generation_advance_claim',...scope};
+  assert.equal((await request(baseClaim,{worker:false})).status,403);
+  assert.equal((await request(baseClaim,{deliveryWorker:false})).status,403);
+  assert.equal((await request({...baseClaim,supports_delivery_generations:false})).status,400);
+  assert.equal((await request(baseClaim,{access:{...opts,automatic_delivery_tasks:[]}})).status,403);
+  assert.equal((await request(baseClaim,{github:{...compare,samePullSource:async input=>observation(input,parent,tree)}})).status,409);
+  assert.equal((await request(baseClaim,{github:{...compare,samePullSource:async input=>({...observation(input,head,tree),proof_head:parent})}})).status,409);
+  assert.equal((await request(baseClaim,{github:{...compare,samePullSource:async input=>({...observation(input,head,tree),base_sha:parent})}})).status,409);
   assert.equal(ledger().length,2);
-  const permits=await Promise.all([publish(),publish()]);
-  assert.equal(permits.filter(Boolean).length,1);
+  const token='ghs_'+'x'.repeat(30);
+  const publisher=args=>githubExactRefPublisher({...args,read:async(url,init)=>{
+    graphqlRequests++;
+    assert.equal(url,'https://api.github.com/graphql');
+    assert.equal(init.headers.authorization,'Bearer '+token);
+    const {query,variables}=JSON.parse(init.body);
+    if(query.startsWith('query'))return {ok:true,json:async()=>({data:{repository:{nameWithOwner:repository,id:'R_repo'}}})};
+    const expected={name:'refs/heads/'+run.published_branch,beforeOid:head,afterOid:successor,force:false};
+    assert.deepEqual(variables.input.refUpdates,[expected]);
+    assert.equal(providerHead,head);
+    writes++;
+    providerHead=successor;
+    throw Error('response lost after exact mutation');
+  }});
+  let lease, failReadback=true;
+  const rpc=async (op,values)=>{
+    if(op==='generation_advance_readback'&&failReadback)throw Error('Lost provider response and first readback');
+    if(op==='generation_advance_begin') {
+      lease=values;
+      assert.equal((await request({op,...values,tree:tree})).status,409);
+      assert.equal((await request({op,...values,worker_id:uuid()})).status,409);
+      assert.equal((await request({op,...values},{github:{...compare,samePullSource:async input=>observation(input,parent,tree)}})).status,409);
+    }
+    const result=await request({op,...values});
+    if(result.status>=400)throw Error('Protected operation denied');
+    return result.body;
+  };
+  const work=()=>transferGenerationAdvance({rpc,reference:scope,worker_id:scope.worker_id,repository,token,publisher,
+    storageReady:async()=>true});
+  const transfers=await Promise.all([work(),work()]);
+  assert.deepEqual(transfers.map(x=>x.status).sort(),['awaiting_readback','unavailable']);
   assert.equal(writes,1);
-  assert.equal(await publish(),null);
+  assert.equal(graphqlRequests,2);
+  assert.equal((await work()).status,'unavailable');
+  assert.equal((await request({op:'generation_advance_begin',...lease})).status,409);
   assert.equal(ledger()[2].kind,'advance_reserved');
   assert.equal(ledger()[2].generation_id,active.generation_id);
   assert.equal(ledger()[2].review_id,successor_review_id);
-  const permit=permits.find(Boolean);
-  const reconcile=(override={})=>reconcileCurrentGeneration({db,owner,namespace,run,expected_generation:active.generation_id,
-    reservation_id:permit.reservation_id,event_id:uuid(),github:compare,now,...override});
-  assert.equal(await reconcile({expected_generation:seed.generation_id}),null);
-  assert.equal(await reconcile({reservation_id:seed.event_id}),null);
-  assert.equal(await reconcile({github:{samePullSource:async input=>observation(input,head,tree)}}),null);
-  assert.equal(await reconcile({github:{samePullSource:async input=>observation(input,successor,tree)}}),null);
-  assert.equal(await reconcile({github:{samePullSource:async input=>({...observation(input),proof_head:head})}}),null);
+  failReadback=false;
+  assert.equal((await request({op:'generation_advance_readback',...lease,generation_id:seed.generation_id})).status,409);
+  assert.equal((await request({op:'generation_advance_readback',...lease,reservation_id:seed.event_id})).status,409);
+  assert.equal((await request({op:'generation_advance_readback',...lease},{github:{...compare,samePullSource:async input=>observation(input,head,tree)}})).body.observed,false);
+  assert.equal((await request({op:'generation_advance_readback',...lease},{github:{...compare,samePullSource:async input=>observation(input,successor,tree)}})).body.observed,false);
+  assert.equal((await request({op:'generation_advance_readback',...lease},{github:{...compare,samePullSource:async input=>({...observation(input),proof_head:head})}})).body.observed,false);
   assert.equal(ledger().length,3);
-  const pair=await Promise.all([reconcile(),reconcile()]);
-  assert.equal(pair.filter(Boolean).length,1);
-  const observedNew=pair.find(Boolean);
+  const readback=()=>request({op:'generation_advance_readback',...lease});
+  const pair=await Promise.all([readback(),readback()]);
+  assert.equal(pair.filter(x=>x.body.observed===true).length,1);
+  const observedNew=JSON.parse(sqlite.prepare('SELECT record FROM integration_runs WHERE id=?').get(run.id).record);
   assert.equal(observedNew.head_sha,successor);
   assert.equal(observedNew.pr_number,run.pr_number);
   assert.equal(observedNew.state,'checking','readback is not native green CI and cannot imply merge');
   assert.deepEqual(observedNew.same_pull_advance,observed,'prior immutable proof survives');
   assert.equal(ledger().length,4);
   assert.deepEqual(ledger()[0],seed);
-  assert.equal(await reconcile(),null);
+  assert.equal((await readback()).status,409);
   assert.equal(writes,1,'late or ambiguous response must never replay the provider write');
 });

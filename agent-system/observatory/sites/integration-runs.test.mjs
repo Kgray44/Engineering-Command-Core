@@ -1454,3 +1454,24 @@ test('PR-first never transfers or creates a protected candidate branch without t
   assert.deepEqual(published.initial_scope_receipt,begun.transfer.initial_receipt);
   assert.equal(writes,1);
 });
+
+test('generation advance MCP requires dedicated delivery credentials before GitHub or checkout',async t=>{
+  const {store}=setup(t,{});
+  const deliveryKey='delivery-fixture-'+'x'.repeat(30);
+  const executorKey='executor-fixture-'+'y'.repeat(30);
+  const verifierKey='verifier-fixture-'+'z'.repeat(30);
+  const env={DB:store,OBSERVATORY_TASK_ENGINE_OWNER_ID:owner,OBSERVATORY_DELIVERY_WORKER_KEY:deliveryKey,
+    OBSERVATORY_TASK_WORKER_KEY:executorKey,OBSERVATORY_VERIFIER_WORKER_KEY:verifierKey};
+  const body={op:'generation_advance_claim',id:uuid(),generation_id:uuid(),worker_id:uuid(),operation_id:uuid(),supports_delivery_generations:true};
+  const call=async (user,key,args={})=>{
+    const response=await mcp(new Request('https://observatory.example/mcp',{method:'POST',
+      headers:{'content-type':'application/json','oai-authenticated-user-id':user},body:JSON.stringify({
+        jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'delivery_v1',arguments:{request:body,delivery_key:key,...args}},
+      })}),env,{application:'aetherwake',fetcher:async()=>assert.fail('no unauthenticated provider access')});
+    return (await response.json()).result.structuredContent;
+  };
+  for(const key of [undefined,'wrong',executorKey,verifierKey])assert.equal((await call(owner,key)).status,403);
+  assert.equal((await call('other-owner',deliveryKey)).status,403);
+  assert.equal((await call(owner,deliveryKey,{verification:uuid()})).status,403);
+  assert.equal((await call(owner,deliveryKey)).status,503,'dedicated role passes the gate but still needs authenticated Checks access');
+});

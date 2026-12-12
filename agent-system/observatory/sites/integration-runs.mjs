@@ -1,3 +1,4 @@
+import {generationTransferOperation,generationTransferOperations} from './delivery-generation-worker.mjs';
 import { initialPublicationPaths, initialPublicationReceipt } from './initial-publication-scope.mjs';
 import { taskOperation } from './task-engine.mjs';
 import { reserveSamePullAdvance, settleSamePullAdvance } from './same-pull-ledger.mjs';
@@ -442,6 +443,15 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
   if (['delivery_policy','save_delivery_policy'].includes(body?.op)) return deliveryPolicy({db,owner,namespace,repository,access,worker,body});
   if (body?.op === 'delivery_tick') return worker && deliveryWorker ?
     tickDelivery({db,owner,namespace,repository,access,body,github,rerunJob,now,clock,taskValidate}) : errors(403,'Delivery executor authorization required');
+  if(generationTransferOperations.has(body?.op)) {
+    return generationTransferOperation({db,owner,namespace,repository,body,worker,deliveryWorker,access,github,now,
+      active:async()=>{
+        if(!worker||!deliveryWorker)return false;
+        const grant=activeVerifierGrant(access,repository,clock());
+        const policy=await deliveryPolicy({db,owner,namespace,repository,access,worker:false,body:{op:'delivery_policy'}});
+        return Boolean(grant&&policy.status===200&&policy.body.settings.auto_pr===true&&policy.body.capabilities.pr);
+      }});
+  }
   const scope = [owner, namespace];
   const query = (sql, ...args) => db.prepare(sql).bind(...args);
   const get = async id => decode(await query(

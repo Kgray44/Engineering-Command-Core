@@ -1,3 +1,4 @@
+import {transferGenerationAdvance} from './ecc-generation-delivery.mjs';
 import { randomUUID } from 'node:crypto';
 import { realpath, stat, statfs } from 'node:fs/promises';
 import { isAbsolute, join, parse, relative, sep } from 'node:path';
@@ -94,6 +95,8 @@ while (!signal.aborted) {
   try {
     const data=await rpc('delivery_tick');
     if (data.step) console.log(JSON.stringify({application,step:data.step,run:data.run?.id,state:data.run?.state}));
+    if(root&&data.generation_transfer)await transferGenerationAdvance({rpc,reference:data.generation_transfer,
+      worker_id,repository,token:transferToken,signal,storageReady});
     await transferOne().catch(error=>{if (![403,409].includes(error.status)) throw error;});
     pause=30_000;
   } catch(error) {
