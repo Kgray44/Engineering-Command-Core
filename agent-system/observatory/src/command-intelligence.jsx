@@ -282,8 +282,10 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
       turn.scope?.verifierRunId===scope.verifierRunId&&turn.scope?.workspaceView===scope.workspaceView&&
       (turn.analysis?.state==='READY'||turn.projection?.state==='READY')).slice(-3).map(turn=>{
       const result=turn.analysis?.state==='READY'?turn.analysis:turn.projection;
-      const ids=[...new Set((result.sources??[]).filter(source=>source.type==='task'&&taskId.test(source.canonicalId))
-        .map(source=>source.canonicalId))].slice(0,6);
+      const taskSources=(result.sources??[]).filter(source=>source.type==='task'&&taskId.test(source.canonicalId));
+      const visualAliases=new Set(result.presentation?.visual?.groups?.flatMap(group=>group.items.map(item=>item.source)));
+      const visualTasks=taskSources.filter(source=>visualAliases.has(source.id));
+      const ids=[...new Set((visualTasks.length?visualTasks:taskSources).map(source=>source.canonicalId))].slice(0,6);
       return {question:[...turn.question].slice(0,420).join(''),
         reply:[...(result.presentation?.reply?.answer??result.value?.answer??'')].slice(0,380).join(''),
         ...(ids.length?{taskIds:ids}:{})};

@@ -362,11 +362,16 @@ test('Ask presents each active Task and follows a failure using refreshed Task r
   const provider=createMockProvider(({schemaName,input,sources})=>{
     if(schemaName==='INT_08_plan') return {output:{data:{depth:'brief',cards:false,
       clarification:input.history.length?'failure':'none',clarificationOptions:[],
-      reads:input.history.length?[]:[{view:'running-work',scope:'workspace',project:'',target:'',phase:0,query:''}]},refs:[]}};
+      reads:input.history.length?[]:[
+        {view:'running-work',scope:'workspace',project:'',target:'',phase:0,query:''},
+        {view:'task-search',scope:'workspace',project:'',target:'',phase:0,query:'Scene integration'},
+      ]},refs:[]}};
     const failed=input.evidence.find(item=>item.record.failureReason);
+    const scene=input.evidence.filter(item=>item.record.title?.startsWith(names[2]));
+    if(!failed) assert.equal(scene.length,2,'the search and activity both supply the same Task');
     return {output:{data:{title:failed?'Recorded failure':'Workspace activity',
       answer:failed?failed.record.failureReason:'The workspace records show work in progress.',
-      keyPoints:[],sections:[],metricIds:[],nextStep:'',limitation:''},refs:[failed?.id??sources[0]]}};
+      keyPoints:[],sections:[],metricIds:[],nextStep:'',limitation:''},refs:[failed?.id??scene.at(-1)?.id??sources[0]]}};
   });
   const stage=await startStage(part,{intelligenceProvider:provider});
   t.after(()=>stage.close());

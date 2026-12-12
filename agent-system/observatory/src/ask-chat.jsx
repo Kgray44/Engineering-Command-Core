@@ -69,6 +69,7 @@ function Answer({turn,renderSources,linkFor,onNavigate,onRetry,onHelpful}) {
   const visual=result.presentation?.visual;
   return <article className="ecc-chat-reply" aria-label={live?(analysis.synthetic?'Synthetic answer':'OpenAI answer'):'Recorded answer'}>
     {title&&<h3 className="ecc-chat-answer-title">{title}</h3>}
+    {visual?.kind==='activity'&&limitation&&<p className="ecc-chat-limit">{limitation}</p>}
     <EvidenceView visual={visual} result={result} linkFor={linkFor} onNavigate={onNavigate}/>
     {answer&&<p className="ecc-chat-answer-copy">{answer}</p>}
     {metrics.length>0&&<dl className="ecc-chat-metrics">
@@ -82,7 +83,7 @@ function Answer({turn,renderSources,linkFor,onNavigate,onRetry,onHelpful}) {
       {points.length>0&&<ul className="ecc-chat-points">{points.map((point,i)=><li key={i}>{point}</li>)}</ul>}
     </section>)}</div>}
     {nextStep&&<p className="ecc-chat-next"><strong>Next step</strong> {nextStep}</p>}
-    {limitation&&<p className="ecc-chat-limit">{limitation}</p>}
+    {visual?.kind!=='activity'&&limitation&&<p className="ecc-chat-limit">{limitation}</p>}
     <footer className="ecc-chat-response-footer">
       {renderSources(analysis,live?null:projection)}
       <div className="ecc-chat-answer-actions">

@@ -204,9 +204,11 @@ export function presentChatSources(prepared) {
 }
 
 export function uniqueChatSources(sources,prepared,projection=false) {
-  const seen=new Set();
+  const unique=new Map();
   const records=projection?new Map(prepared.input.evidence.map(({id,record})=>[id,record])):null;
-  return sources.filter(({id,type,canonicalId})=>{
+  const aliases=new Set(prepared.visual?.groups?.flatMap(group=>group.items.map(item=>item.source)));
+  for(const source of sources) {
+    const {id,type,canonicalId}=source;
     const record=records?.get(id);
     let key=type+':'+canonicalId;
     if(type==='planning-document') key=planningDocumentHref(canonicalId,prepared.documentLocations?.[id])??key;
@@ -216,10 +218,10 @@ export function uniqueChatSources(sources,prepared,projection=false) {
       else if(record?.kind==='verified') key='verifier:'+record.subject;
       else if(/^task_[a-f0-9-]{36}$/i.test(record?.subject??'')) key='task:'+record.subject;
     }
-    if(seen.has(key)) return false;
-    seen.add(key);
-    return true;
-  });
+    const previous=unique.get(key);
+    if(!previous||aliases.has(id)&&!aliases.has(previous.id)) unique.set(key,source);
+  }
+  return [...unique.values()];
 }
 
 export function presentChangedAnswer(presentation, before, after) {

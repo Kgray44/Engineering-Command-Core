@@ -218,6 +218,9 @@ export async function prepareCommand({kind,reads,subject,fitsTextInput,retrieval
     const data=await reads.read(kind,args);
     return {kind,data,selection,sources:data?sourceItems(kind,data,args):[]};
   }));
+  const primary=packets.find(packet=>packet.sources.length);
+  const primaryRecords=new Set(primary?.sources);
+  const primaryAliases=new Set();
   const sources=[];
   const evidence=[];
   const ids=new Set();
@@ -236,6 +239,7 @@ export async function prepareCommand({kind,reads,subject,fitsTextInput,retrieval
     if(ids.has(key)) continue;
     ids.add(key);
     const id='s'+(sources.length+1);
+    if(primaryRecords.has(record)) primaryAliases.add(id);
     sources.push({id,type,canonicalId,revision:contentRevision});
     evidence.push({id,type,record:JSON.parse(message)});
     if(record.location) documentLocations[id]=record.location;
@@ -264,14 +268,12 @@ export async function prepareCommand({kind,reads,subject,fitsTextInput,retrieval
         :failures.fromConversation?'None of the Tasks from the previous answer are currently marked failed.':'No Tasks in this scope are currently marked failed.'},
   }:null;
   const recordedReply=failureReply??(blockers?blockerReply(blockers):null);
-  const primary=packets.find(packet=>packet.sources.length);
-  const visualScope=new Set(primary?.sources.map(source=>source.type+':'+source.canonicalId));
   let pullSummary;
   let visual;
   const makeInput=(evidenceTruncated=false)=>{
     pullSummary=recentPulls&&(!retrievalPlan||retrievalPlan.cards)
       ?summarizeRecentPulls(conversation.question,evidence,recentPulls.selection.pullMode):null;
-    visual=chat&&askVisual(primary?.kind,primary?.data,evidence,sources.filter(source=>visualScope.has(source.type+':'+source.canonicalId)));
+    visual=chat&&askVisual(primary?.kind,primary?.data,evidence,sources.filter(source=>primaryAliases.has(source.id)));
     return { ...(chat?{...conversation,responseDepth,metrics:chatMetrics(evidence)}:{}), evidence, missing,
       ...(visual?{visualEvidence:visual.kind}:{}),
       ...(retrievalPlan?{allowCards:retrievalPlan.cards}:{}),

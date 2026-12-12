@@ -36,7 +36,16 @@ function row(source, record) {
 export function askVisual(kind, data, evidence, sources) {
   if (!data) return null;
   const records = new Map(evidence.map(entry => [entry.id,entry.record]));
-  const rows = list => list.map(source => row(source,records.get(source.id))).filter(Boolean).slice(0,6);
+  const rows = list => {
+    const items = new Map();
+    for (const source of list) {
+      if (items.has(source.canonicalId)) continue;
+      const item = row(source, records.get(source.id));
+      if (item) items.set(source.canonicalId, item);
+      if (items.size === 6) break;
+    }
+    return [...items.values()];
+  };
   if (kind === 'running-work') {
     const groups = activityGroups.map(([label,key,collection,type,id]) => {
       const members = new Set(data[collection].map(record => String(record[id])));

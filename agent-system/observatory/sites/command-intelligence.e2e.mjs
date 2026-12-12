@@ -575,6 +575,12 @@ test('Command Center navigation and owner Memory controls work through a real de
   await capture('ask-activity-visual-desktop');
   await page.setViewportSize({width:390,height:844});
   assert.ok(await visual.evaluate(element=>element.scrollWidth<=element.clientWidth));
+  const updateNote=updated.getByText('Records updated while this answer was being generated.',{exact:true});
+  await page.waitForFunction(element=>{
+    const viewport=element.closest('.ecc-chat-thread').getBoundingClientRect();
+    const note=element.getBoundingClientRect();
+    return note.top>=viewport.top&&note.bottom<=viewport.bottom;
+  },await updateNote.elementHandle());
   await capture('ask-activity-visual-mobile');
   await page.setViewportSize({width:1330,height:950});
   part.sqlite.prepare('UPDATE proposals SET version=version+1,engine=? WHERE owner_id=? AND namespace=? AND task_id=?')
