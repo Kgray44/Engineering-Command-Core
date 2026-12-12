@@ -227,7 +227,7 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
         ...(Number.isFinite(candidateReady)&&candidateReady<=now?{candidate_ready_at:candidateReady}:{}),
         instructions:task.instructions,prerequisites:task.prerequisites,addenda:engine.addenda??[],
         spec_version:attempt.spec_version??engine.spec_version??1,base_revision:attempt.revision,
-        ...verifierRepairEvidence(task,engine,attempt),...(generation??{}),
+        ...verifierRepairEvidence(task,engine,attempt),...Object.fromEntries(Object.entries(generation??{}).filter(([key])=>key!=='generationLedger')),
         implementation_session:attempt.session_id,revision:body.revision,branch:attempt.branch});
       if (snapshot.length>100_000) return fail(409,'Verifier specification is too large');
       await q(`INSERT INTO verifier_reviews (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,policy_id,state,snapshot,updated_at,requested_at)
@@ -332,20 +332,20 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
           ORDER BY COALESCE(repair_checked_at,0),updated_at,id LIMIT 8`,...args,now).all();
         for(const repair of repairs) {
           const snapshot=JSON.parse(repair.snapshot);
-          if(snapshot.delivery_generation_id)continue; // No further turn without generation-specific budget admission.
           if(snapshot.published_binding) {
             const bind=snapshot.published_binding;
             if(prGrant?.task_id!==repair.task_id||prGrant.spec_version!==snapshot.spec_version||
               prGrant.lane_ruleset_id!==bind.lane_ruleset_id||!allowedVerifierContinuationPaths(prGrant.verifier_continuation_paths)) continue;
             const published=await q(`SELECT ${publishedCandidateBinding} AS binding FROM proposals p
               WHERE p.owner_id=? AND p.namespace=? AND p.task_id=? AND p.version=?`,owner,namespace,repair.task_id,repair.task_version).first();
-            if(!published?.binding||JSON.stringify(JSON.parse(published.binding))!==JSON.stringify(bind))continue;
+            if(!snapshot.delivery_generation_id&&(!published?.binding||JSON.stringify(JSON.parse(published.binding))!==JSON.stringify(bind)))continue;
             // The publication binding picks the original protected head even
             // when this exact review is for a later, unpublished candidate.
           }
           const attempt=await taskOperation({db,owner,namespace,repository,access:'verifier',validate:taskValidate,
           projectAware:true,now,publishedVerifierRepair:snapshot.published_binding?{
-            binding:snapshot.published_binding, paths:prGrant.verifier_continuation_paths}:null,
+            binding:snapshot.published_binding, paths:prGrant.verifier_continuation_paths,
+            ...(snapshot.delivery_generation_id?{generation_grant:prGrant}:{})}:null,
           body:{op:'command',task_id:repair.task_id,expected_version:repair.task_version,operation_id:repair.id,
             action:{type:'continue_candidate',attempt_id:repair.attempt_id,revision:repair.revision}}});
           if(attempt.status===409) await q(`UPDATE verifier_reviews SET repair_checked_at=? WHERE ${scope} AND id=? AND report_digest=?`,

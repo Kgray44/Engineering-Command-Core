@@ -8,7 +8,7 @@ CREATE TABLE delivery_generation_events(
   generation_id TEXT NOT NULL,
   generation_number INTEGER NOT NULL,
   event_id TEXT NOT NULL,
-  kind TEXT NOT NULL CHECK(kind IN ('generation_opened','advance_reserved','advance_observed')),
+  kind TEXT NOT NULL CHECK(kind IN ('generation_opened','verifier_continued','advance_reserved','advance_observed')),
   record TEXT NOT NULL CHECK(json_valid(record)),
   PRIMARY KEY(owner_id,namespace,repository,integration_id,ordinal),
   UNIQUE(owner_id,namespace,repository,event_id)
@@ -43,11 +43,18 @@ BEGIN
     AND i.task_id=OLD.task_id AND i.version=json_extract(NEW.engine,'$.event.generation_opened.integration_version') AND i.state='blocked'
     AND i.head_sha=json_extract(NEW.engine,'$.event.generation_opened.previous_head')
     AND i.pr_number=json_extract(NEW.engine,'$.event.generation_opened.pr_number')
-    AND json_extract(i.record,'$.same_pull_advance.status')='observed'
-    AND json_extract(i.record,'$.same_pull_advance.attempt_id')=v.attempt_id
-    AND json_extract(i.record,'$.same_pull_advance.review_id')=v.id
-    AND json_extract(i.record,'$.same_pull_advance.base')=json_extract(NEW.engine,'$.event.generation_opened.base_stop')
-    AND json_extract(i.record,'$.reviewed_source.tree_sha')=json_extract(NEW.engine,'$.event.generation_opened.previous_tree')
+    AND ((json_type(i.record,'$.delivery_generation_advance') IS NULL
+          AND json_extract(i.record,'$.same_pull_advance.status')='observed'
+          AND json_extract(i.record,'$.same_pull_advance.attempt_id')=v.attempt_id
+          AND json_extract(i.record,'$.same_pull_advance.review_id')=v.id
+          AND json_extract(i.record,'$.same_pull_advance.base')=json_extract(NEW.engine,'$.event.generation_opened.base_stop')
+          AND json_extract(i.record,'$.reviewed_source.tree_sha')=json_extract(NEW.engine,'$.event.generation_opened.previous_tree'))
+        OR (json_extract(i.record,'$.delivery_generation_advance.kind')='advance_observed'
+          AND json_extract(i.record,'$.delivery_generation_advance.event_id')=h.event_id
+          AND json_extract(i.record,'$.delivery_generation_advance.attempt_id')=v.attempt_id
+          AND json_extract(i.record,'$.delivery_generation_advance.review_id')=v.id
+          AND json_extract(i.record,'$.delivery_generation_advance.base_stop')=json_extract(NEW.engine,'$.event.generation_opened.base_stop')
+          AND json_extract(i.record,'$.delivery_generation_advance.tree')=json_extract(NEW.engine,'$.event.generation_opened.previous_tree')))
     AND COALESCE(json_extract(i.record,'$.stopped'),0)=0
     AND k.id=json_extract(NEW.engine,'$.event.generation_opened.policy_id')
     AND k.expires_at>json_extract(NEW.engine,'$.event.generation_opened.opened_at')
@@ -186,4 +193,39 @@ BEGIN
     AND json_extract(NEW.record,'$.delivery_generation_advance')=json_extract(OLD.record,'$.delivery_generation_advance')
     AND json_extract(NEW.record,'$.same_pull_advance')=json_extract(OLD.record,'$.same_pull_advance');
   SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'Generation landing fence changed') END;
+END;
+--> statement-breakpoint
+CREATE TRIGGER apply_generation_verifier_continuation AFTER UPDATE OF engine ON proposals
+WHEN json_type(NEW.engine,'$.event.generation_continued')='object'
+BEGIN
+  INSERT INTO delivery_generation_events(owner_id,namespace,repository,integration_id,task_id,
+    ordinal,generation_id,generation_number,event_id,kind,record)
+  SELECT h.owner_id,h.namespace,h.repository,h.integration_id,h.task_id,h.ordinal+1,h.generation_id,h.generation_number,v.id,
+    'verifier_continued',json_extract(NEW.engine,'$.event.generation_continued')
+  FROM delivery_generation_events h JOIN integration_runs i ON i.owner_id=h.owner_id AND i.namespace=h.namespace AND i.id=h.integration_id
+  JOIN verifier_reviews v ON v.owner_id=h.owner_id AND v.namespace=h.namespace AND v.repository=h.repository AND v.task_id=h.task_id
+  JOIN verifier_policies k ON k.owner_id=v.owner_id AND k.namespace=v.namespace AND k.repository=v.repository AND k.task_id=v.task_id AND k.id=v.policy_id
+  WHERE h.owner_id=NEW.owner_id AND h.namespace=NEW.namespace AND h.task_id=OLD.task_id
+    AND h.repository=json_extract(OLD.record,'$.repository') AND h.generation_id=json_extract(OLD.engine,'$.delivery_generation_id')
+    AND h.event_id=json_extract(NEW.engine,'$.event.generation_continued.prior_event_id')
+    AND h.kind IN ('generation_opened','verifier_continued')
+    AND i.head_sha=json_extract(h.record,'$.previous_head') AND i.pr_number=json_extract(h.record,'$.pr_number')
+    AND COALESCE(json_extract(i.record,'$.stopped'),0)=0 AND i.state='blocked'
+    AND json_extract(i.record,'$.policy.verifier_policy_id')=k.id
+    AND k.id=json_extract(h.record,'$.policy_id')
+    AND v.id=json_extract(NEW.engine,'$.event.generation_continued.rejected_review_id')
+    AND v.id=json_extract(NEW.engine,'$.event.operation_id')
+    AND v.report_digest=json_extract(NEW.engine,'$.event.generation_continued.rejected_report_digest')
+    AND v.task_version=OLD.version AND v.state='repair-required' AND v.cancelled_at IS NULL AND v.diagnostic_request_id IS NULL
+    AND v.attempt_id=json_extract(OLD.engine,'$.attempts[#-1].id') AND v.revision=json_extract(OLD.engine,'$.attempts[#-1].candidate_revision')
+    AND json_extract(v.snapshot,'$.purpose')='full' AND json_extract(v.snapshot,'$.delivery_generation_id')=h.generation_id
+    AND json_extract(v.snapshot,'$.published_binding.head_sha')=i.head_sha
+    AND json_extract(v.snapshot,'$.published_binding.base_sha')=json_extract(h.record,'$.base_stop')
+    AND json_extract(NEW.engine,'$.event.generation_continued.spent')=json_extract(h.record,'$.spent')+1
+    AND json_extract(NEW.engine,'$.event.generation_continued.spent')<=json_extract(k.configuration,'$.max_repairs')
+    AND json_extract(NEW.engine,'$.event.generation_continued.spent')<=3
+    AND k.expires_at>json_extract(NEW.engine,'$.event.generation_continued.rechecked_at')
+    AND NOT EXISTS(SELECT 1 FROM delivery_generation_events n WHERE n.owner_id=h.owner_id AND n.namespace=h.namespace
+      AND n.repository=h.repository AND n.integration_id=h.integration_id AND n.ordinal>h.ordinal);
+  SELECT CASE WHEN changes()<>1 THEN RAISE(ABORT,'Delivery generation continuation fence changed') END;
 END;

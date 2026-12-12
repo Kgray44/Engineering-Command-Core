@@ -1,3 +1,4 @@
+import {observedGenerationSource} from './delivery-generation-admission.mjs';
 import {reserveCurrentGeneration,reconcileCurrentGeneration} from './delivery-generation-store.mjs';
 
 export const generationTransferOperations=new Set(['generation_advance_claim','generation_advance_begin','generation_advance_readback',
@@ -75,7 +76,7 @@ export async function generationTransferOperation({db,owner,namespace,repository
   function sourceRequest(candidate){
     return {integration_id:id,pr_number:run.pr_number,branch:run.published_branch,prior:event.previous_head,
       candidate:candidate.head,tree:candidate.tree,base:event.base_stop,proof_branch:candidate.proof_branch,
-      repair_id:candidate.attempt_id.slice(8),lane_ruleset_id:grant.lane_ruleset_id};
+      repair_id:candidate.attempt_id.slice(8),lane_ruleset_id:grant.lane_ruleset_id,chain:candidate.chain};
   }
   async function reviewCurrent() {
     const current=await query(`SELECT p.version,p.engine,p.record,v.id,v.attempt_id,v.revision,v.report,v.report_digest,v.snapshot,
@@ -94,8 +95,8 @@ export async function generationTransferOperation({db,owner,namespace,repository
     const binding=snapshot.published_binding;
     if(record.repository!==repository||record.owner_acceptance!=='not_reviewed'||engine.state!=='verifying'||engine.pending_spec||
       engine.delivery_generation_id!==generation_id||attempt?.id!==current.attempt_id||attempt.candidate_revision!==current.revision||
-      attempt.revision!==event.previous_head||attempt.spec_version!==grant.spec_version||
-      snapshot.base_revision!==event.previous_head||snapshot.spec_version!==grant.spec_version||snapshot.revision!==current.revision||
+      attempt.revision!==(event.rejected_chain?.at(-1)??event.previous_head)||attempt.spec_version!==grant.spec_version||
+      snapshot.base_revision!==attempt.revision||snapshot.spec_version!==grant.spec_version||snapshot.revision!==current.revision||
       snapshot.implementation_session!==attempt.session_id||!binding||binding.integration_id!==id||binding.pr_number!==run.pr_number||
       binding.head_sha!==event.previous_head||binding.base_sha!==event.base_stop||binding.lane_ruleset_id!==grant.lane_ruleset_id||
       report.outcome!=='passed'||!sha(report.tree)||report.session_id===attempt.session_id||!session(report.session_id)||
@@ -115,13 +116,14 @@ export async function generationTransferOperation({db,owner,namespace,repository
     const {review,retained_branch}=proof;
     if(retained_branch!=='codex/aads-task-'+task.slice(5))return null;
     const branch='aads/integration/'+review.attempt_id.slice(8);
-    return {branch,tree:review.tree,head:review.head,attempt_id:review.attempt_id,
-      taskView:{id:task,head_sha:review.head,parent_sha:event.previous_head,tree_sha:review.tree,branch:retained_branch},
+    const chain=event.rejected_chain?.length?[...event.rejected_chain,review.head]:undefined;
+    return {branch,tree:review.tree,head:review.head,attempt_id:review.attempt_id,chain,
+      taskView:{id:task,head_sha:review.head,parent_sha:chain?.at(-2)??event.previous_head,tree_sha:review.tree,branch:retained_branch},
       proofView:{task_id:task,candidate_sha:review.head,head_sha:event.previous_head,tree_sha:review.tree,
-        retained_branch,attempt_id:review.attempt_id}};
+        retained_branch,attempt_id:review.attempt_id,...(chain?{chain}:{})}};
   }
   if(op.startsWith('generation_proof_')) {
-    if(event.kind!=='generation_opened'||run.stopped)return deny(409,'Generation proof is no longer available');
+    if(!['generation_opened','verifier_continued'].includes(event.kind)||run.stopped)return deny(409,'Generation proof is no longer available');
     const proof=await reviewCurrent(), current=proof&&await reviewProof(proof);
     if(!current)return deny(409,'Exact full review required for the candidate proof');
     if(op==='generation_proof_claim') {
@@ -134,7 +136,7 @@ export async function generationTransferOperation({db,owner,namespace,repository
         JOIN verifier_reviews v ON v.owner_id=p.owner_id AND v.namespace=p.namespace AND v.repository=h.repository
           AND v.task_id=p.task_id AND v.task_version=p.version
         WHERE h.owner_id=? AND h.namespace=? AND h.repository=? AND h.integration_id=? AND h.generation_id=? AND h.event_id=?
-          AND h.kind='generation_opened' AND i.version=? AND i.head_sha=? AND COALESCE(json_extract(i.record,'$.stopped'),0)=0
+          AND h.kind IN ('generation_opened','verifier_continued') AND i.version=? AND i.head_sha=? AND COALESCE(json_extract(i.record,'$.stopped'),0)=0
           AND v.id=? AND v.report_digest=? AND v.state='passed' AND v.cancelled_at IS NULL
           AND NOT EXISTS(SELECT 1 FROM delivery_generation_events n WHERE n.owner_id=h.owner_id AND n.namespace=h.namespace
             AND n.repository=h.repository AND n.integration_id=h.integration_id AND n.ordinal>h.ordinal)
@@ -154,7 +156,7 @@ export async function generationTransferOperation({db,owner,namespace,repository
       if(row.worker_id!==worker_id||row.expires_at<=now||row.send_event||!github.publicationSource||
         (body.shallow_base!==undefined&&(!sha(body.shallow_base)||!github.transferAnchor||!await github.transferAnchor(body.shallow_base))))
         return deny(409,'Exact proof upload lease changed');
-      const previous=run.same_pull_advance;
+      const previous=observedGenerationSource(run);
       if(previous?.status!=='observed'||previous.candidate!==event.previous_head||previous.base!==event.base_stop)
         return deny(409,'Previous protected PR proof unavailable');
       const old=await github.samePullSource({integration_id:id,pr_number:run.pr_number,branch:run.published_branch,
@@ -183,11 +185,11 @@ export async function generationTransferOperation({db,owner,namespace,repository
       return send?allowed(200,{send:true}):deny(409,'Proof upload already started or changed');
     }
     if(!row.send_event)return deny(409,'No authorized proof upload to reconcile');
-    const remote=await github.samePullSource(sourceRequest({head:current.head,tree:current.tree,proof_branch:current.branch,attempt_id:current.attempt_id}));
+    const remote=await github.samePullSource(sourceRequest({head:current.head,tree:current.tree,proof_branch:current.branch,attempt_id:current.attempt_id,chain:current.chain}));
     if(remote?.repository!==repository||remote.pr_number!==run.pr_number||remote.branch!==run.published_branch||
       remote.head_sha!==event.previous_head||remote.base_sha!==event.base_stop||remote.proof_branch!==current.branch||
       remote.proof_head!==current.head||remote.proof_tree!==current.tree||
-      !await github.repairDiffAllowed(event.previous_head,current.head,event.paths))
+      !await github.repairDiffAllowed(event.previous_head,current.head,event.paths,current.chain))
       return allowed(200,{observed:false,state:'awaiting_proof'});
     const observed=await query(`UPDATE delivery_generation_proofs AS a SET verified_at=COALESCE(verified_at,?)
       WHERE owner_id=? AND namespace=? AND repository=? AND integration_id=? AND generation_id=? AND claim_id=? AND send_event=?
@@ -202,7 +204,7 @@ export async function generationTransferOperation({db,owner,namespace,repository
     return allowed(200,{observed:Boolean(observed),state:observed?'proof_verified':'awaiting_proof'});
   }
   if(op==='generation_advance_claim') {
-    if(event.kind!=='generation_opened'||run.stopped)return deny(409,'Generation already claimed or stopped');
+    if(!['generation_opened','verifier_continued'].includes(event.kind)||run.stopped)return deny(409,'Generation already claimed or stopped');
     const proof=await reviewCurrent(); if(!proof)return deny(409,'Exact full review required');
     const frozen=await storedProof();
     if(!frozen?.verified_at||!frozen.send_event||frozen.candidate!==proof.review.head||frozen.tree!==proof.review.tree||
@@ -224,7 +226,7 @@ export async function generationTransferOperation({db,owner,namespace,repository
     if(remote?.repository!==repository||remote.pr_number!==run.pr_number||remote.branch!==run.published_branch||
       remote.head_sha!==event.previous_head||remote.base_sha!==event.base_stop||remote.proof_branch!==event.proof_branch||
       remote.proof_head!==event.head||remote.proof_tree!==event.tree||
-      !await github.repairDiffAllowed(event.previous_head,event.head,event.paths)||!await active())return deny(409,'Protected generation source changed');
+      !await github.repairDiffAllowed(event.previous_head,event.head,event.paths,event.chain)||!await active())return deny(409,'Protected generation source changed');
     const written=await query(`INSERT INTO delivery_generation_transfer_leases(owner_id,namespace,repository,integration_id,generation_id,
       reservation_event,worker_id,send_event,started_at)
       SELECT h.owner_id,h.namespace,h.repository,h.integration_id,h.generation_id,h.event_id,?,?,?

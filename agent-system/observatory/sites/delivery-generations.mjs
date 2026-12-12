@@ -51,7 +51,7 @@ export function openGeneration({run,history,policy,grant,now,source,evidence,pat
 export function reserveGenerationAdvance({run,history,policy,grant,now,review,expected_generation,event_id}) {
   if(!run||!Array.isArray(history)||!activated(run,policy,grant,now)||!unused(history,event_id))return null;
   const active=history.at(-1), identity=integrationIdentity(run);
-  if(active?.kind!=='generation_opened'||!same(active,identity,identityKeys)||active.generation_id!==expected_generation||
+  if(!['generation_opened','verifier_continued'].includes(active?.kind)||!same(active,identity,identityKeys)||active.generation_id!==expected_generation||
      active.previous_head!==run.head_sha||!positive(active.spent)||active.spent>policy.max_repairs||
      !review||review.purpose!=='full'||review.outcome!=='passed'||review.review_generation_id!==expected_generation||
      !same(review,identity,['repository','integration_id','task_id','pr_number','policy_id'])||
@@ -61,7 +61,11 @@ export function reserveGenerationAdvance({run,history,policy,grant,now,review,ex
      !id(review.review_id)||!/^[a-f0-9]{64}$/u.test(review.report_digest??'')||
      typeof review.implementation_session!=='string'||typeof review.verifier_session!=='string'||
      !review.implementation_session||!review.verifier_session||review.implementation_session===review.verifier_session)return null;
+  const rejected=active.rejected_chain??[];
+  if(!Array.isArray(rejected)||rejected.length>2||rejected.some(item=>!sha(item))||
+    new Set([active.previous_head,...rejected,review.head]).size!==rejected.length+2)return null;
   return {...active,kind:'advance_reserved',event_id,opening_event_id:active.event_id,
+    ...(rejected.length?{chain:[...rejected,review.head]}:{}),
     head:review.head,tree:review.tree,attempt_id:review.attempt_id,task_version:review.task_version,
     review_id:review.review_id,report_digest:review.report_digest,proof_branch:'aads/integration/'+review.attempt_id.slice(8)};
 }

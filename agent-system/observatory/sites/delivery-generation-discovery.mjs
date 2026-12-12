@@ -1,3 +1,4 @@
+import {observedGenerationSource} from './delivery-generation-admission.mjs';
 import {taskOperation} from './task-engine.mjs';
 import {bootstrapObservedGeneration} from './delivery-generation-store.mjs';
 
@@ -32,7 +33,7 @@ export async function discoverGenerationWork({db,owner,namespace,repository,acce
     const bootstrapped=await bootstrapObservedGeneration({db,owner,namespace,run,grant,now,github,active});
     return bootstrapped?{step:'bootstrap_generation_history',generation_id:bootstrapped.generation_id}:null;
   }
-  if(receipt.kind==='generation_opened') {
+  if(['generation_opened','verifier_continued'].includes(receipt.kind)) {
     const ready=await query(`SELECT 1 AS ready FROM proposals p JOIN verifier_reviews v ON v.owner_id=p.owner_id
       AND v.namespace=p.namespace AND v.task_id=p.task_id AND v.task_version=p.version
       JOIN verifier_policies k ON k.owner_id=v.owner_id AND k.namespace=v.namespace AND k.repository=v.repository
@@ -49,15 +50,15 @@ export async function discoverGenerationWork({db,owner,namespace,repository,acce
     if(proof&&!proof.verified_at)return null;
     return {generation_transfer:{id:run.id,generation_id:receipt.generation_id,phase:proof?'advance':'proof'}};
   }
-  // The first re-opened generation is admitted from the exact observed
-  // legacy advance. A later observed generation must use its own canonical
-  // projection and is not authorized by these predicates.
-  if(receipt.kind!=='advance_observed'||receipt.number!==1||run.delivery_generation_advance||
+  const source=observedGenerationSource(run);
+  if(receipt.kind!=='advance_observed'||!source||
+    (run.delivery_generation_advance?receipt.event_id!==run.delivery_generation_advance.event_id:receipt.number!==1)||
     run.state!=='blocked'||run.evidence?.reason!=='ci_failure'||!operation_id||!taskValidate||
     !github?.preview||!github?.repairSource||receipt.task_version!==task_version||receipt.head!==run.head_sha)return null;
-  const evidence=await github.preview({...run,reviewed_source:{...run.reviewed_source,head_sha:receipt.head,
-    tree_sha:receipt.tree,parent_sha:run.same_pull_advance.chain?.at(-2)??run.same_pull_advance.prior},expected_base:receipt.base_stop});
-  const diagnostics=await github.repairSource({...run,evidence:{...run.evidence,base_sha:receipt.base_stop}},
+  const view={...run,reviewed_source:{...run.reviewed_source,head_sha:receipt.head,
+    tree_sha:receipt.tree,parent_sha:source.chain?.at(-2)??source.prior},expected_base:receipt.base_stop};
+  const evidence=await github.preview(view);
+  const diagnostics=await github.repairSource({...view,evidence:{...run.evidence,base_sha:receipt.base_stop}},
     {requireExactNativeFailure:true});
   if(!diagnostics||diagnostics.head_sha!==receipt.head||diagnostics.base_sha!==receipt.base_stop||
     diagnostics.pr_number!==run.pr_number||!await active())return null;
@@ -68,4 +69,19 @@ export async function discoverGenerationWork({db,owner,namespace,repository,acce
       paths:diagnostics.paths,jobs:diagnostics.jobs.map(({run_id,workflow_id,run_attempt,job_id})=>({run_id,workflow_id,run_attempt,job_id})),
       generation:{generation_id:crypto.randomUUID(),prior_event_id:receipt.event_id,evidence,grant},recheck:active}});
   return response.status===200?{step:'generation_task_queued'}:null;
+}
+
+// Capability contract for a future tick integration. Keeping this predicate
+// separate makes off-by-default and exact repo/Task scoping testable without
+// enabling any existing delivery worker or touching its release configuration.
+export function generationDiscoveryScope({namespace,repository,access,body,settings,worker,deliveryWorker,now}) {
+  const grant=access?.automatic_delivery_verifier_grant;
+  return Boolean(namespace==='live'&&worker&&deliveryWorker&&access?.generations_enabled===true&&
+    access.automatic_delivery_enabled===true&&access.publish_enabled===true&&access.transfer_enabled===true&&
+    body?.supports_delivery_generations===true&&settings?.auto_pr===true&&settings.auto_ci===true&&
+    grant?.repository===repository&&Array.isArray(access.automatic_delivery_tasks)&&
+    access.automatic_delivery_tasks.length===1&&access.automatic_delivery_tasks[0]===grant.task_id&&
+    Array.isArray(body.task_ids)&&body.task_ids.length===1&&body.task_ids[0]===grant.task_id&&
+    Number.isSafeInteger(grant.lane_ruleset_id)&&grant.lane_ruleset_id>0&&Number.isFinite(now)&&
+    grant.expires_at>now&&grant.expires_at<=now+86400_000&&Date.parse(access.automatic_delivery_since)<=now);
 }

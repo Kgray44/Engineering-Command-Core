@@ -1,4 +1,4 @@
-import { generationAdmission } from './delivery-generation-admission.mjs';
+import { generationAdmission, generationContinuationAdmission } from './delivery-generation-admission.mjs';
 import { boundNativeContinuation, matchesNativeSnapshot } from './same-pull-verifier.mjs';
 import { repairablePath } from './source-repair.mjs';
 import { readLandedCIReceipts } from './landed-ci-receipts.mjs';
@@ -563,6 +563,9 @@ function workerChange(lifecycle, body, now) {
   }
   if (report.type === 'finished' && lifecycle.state === 'running' && report.result === 'candidate') {
     if (typeof report.revision !== 'string' || !revisionPattern.test(report.revision)) return failure(400, 'Candidate revision required');
+    if(lifecycle.delivery_generation_id&&(report.revision===active.revision||
+        lifecycle.attempts.slice(0,-1).some(attempt=>attempt.candidate_revision===report.revision)))
+      return failure(409,'Scoped delivery continuation requires a new candidate');
     active.candidate_revision = report.revision;
     active.state = 'verifying';
     active.finished_at = timestamp(now);
@@ -904,7 +907,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
         AND v.repository=? AND v.id=? AND v.task_version=proposals.version AND v.state='repair-required'
         AND v.report_digest=? AND k.expires_at>?)` : '';
     if(verifierFollowup) args.push(repository,body.operation_id,receipt.report_digest,now);
-    const generation=receipt.generation_opened;
+    const generation=receipt.generation_opened??receipt.generation_continued;
     const ciFence=ciFollowup && !generation ? ` AND EXISTS (
       SELECT 1 FROM integration_runs i WHERE i.owner_id=proposals.owner_id AND i.namespace=proposals.namespace
         AND i.task_id=proposals.task_id AND i.task_attempt_id=? AND i.id=? AND i.version=? AND i.head_sha=?
@@ -921,7 +924,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
       RETURNING *
     `, JSON.stringify(task), JSON.stringify(next), version, priority, owner, namespace, row.task_id, row.github_state, ...args).first();
     } catch(error) {
-      if(generation&&String(error).includes('Delivery generation admission fence changed'))return null;
+      if(generation&&String(error).includes('generation')&&String(error).includes('fence changed'))return null;
       throw error;
     }
     if (result) rows.set(row.task_id, result);
@@ -1037,7 +1040,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
   const task = record(currentRow);
   const lifecycle = details(currentRow);
   if(body.op==='recover_worker_candidate' && lifecycle.executor==='codex_cloud') return failure(409,'Cloud reviews cannot be recovered as native candidates');
-  let verifierReceipt, ciReceipt, generationReceipt;
+  let verifierReceipt, ciReceipt, generationReceipt, generationTurn;
   if(ciFollowup) {
     const {integration_id,integration_version,pr_number,base_sha,paths,jobs,published_source}=deliveryRepair;
     const positive=n=>Number.isSafeInteger(n)&&n>0;
@@ -1082,7 +1085,14 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
       JSON.stringify(snapshot.published_binding)===JSON.stringify(publishedVerifierRepair.binding);
     if(snapshot.published_binding&&!published)return failure(409,'Current published continuation authorization required');
     let continuationPaths=publishedVerifierRepair?.paths;
-    if(published&&lifecycle.ci_source_repair) {
+    if(snapshot.delivery_generation_id) {
+      generationTurn=await generationContinuationAdmission({query,owner,namespace,repository,task,row:currentRow,lifecycle,body,
+        grant:publishedVerifierRepair?.generation_grant,snapshot,report,policyId:review.policy_id,
+        configuration:JSON.parse(review.configuration),report_digest:review.report_digest,now});
+      if(!generationTurn)return failure(409,'Delivery generation continuation budget or scope is unavailable');
+      continuationPaths=generationTurn.paths;
+    }
+    if(published&&lifecycle.ci_source_repair&&!generationTurn) {
       const ci=lifecycle.ci_source_repair, binding=snapshot.published_binding;
       const origin=lifecycle.attempts.find(a=>a.id===ci.published_source?.attempt_id&&a.candidate_revision===binding.head_sha);
       if(!origin||!boundNativeContinuation(ci,{id:binding.integration_id,pr_number:binding.pr_number,head_sha:binding.head_sha,
@@ -1152,6 +1162,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
   const receipt = {
     ...verifierReceipt,
     ...(generationReceipt?{generation_opened:generationReceipt}:ciReceipt?{ci_source_repair:ciReceipt}:{}),
+    ...(generationTurn?{generation_continued:generationTurn}:{}),
     ...(change.addendum ? { addendum: change.addendum } : {}),
     ...(change.addenda?.length ? { addenda: change.addenda.map(addendumReceipt) } : {}),
     ...(['admit','configure_execution'].includes(action?.type) ? { max_attempt_minutes:attemptLimit(change.lifecycle),

@@ -59,7 +59,7 @@ export async function appendGenerationEvent({db,owner,namespace,repository,integ
       OR (p.event_id=? AND (
         (?='generation_opened' AND p.kind='advance_observed' AND ?=p.generation_number+1 AND ?<>p.generation_id)
         OR (p.generation_number=? AND p.generation_id=? AND (
-          (p.kind='generation_opened' AND ?='advance_reserved') OR
+          (p.kind IN ('generation_opened','verifier_continued') AND ?='advance_reserved') OR
           (p.kind='advance_reserved' AND ?='advance_observed'))))))
   ON CONFLICT DO NOTHING RETURNING ordinal,event_id`;
   return await db.prepare(sql).bind(owner,namespace,repository,integration_id,repository,event.generation_id,event.number,event.event_id,
@@ -83,11 +83,11 @@ export async function reserveCurrentGeneration({db,owner,namespace,run,history,p
   if(!event||!github?.samePullSource||!github?.repairDiffAllowed||typeof active!=='function')return null;
   const observation=await github.samePullSource({integration_id:run.id,pr_number:run.pr_number,branch:run.published_branch,
     prior:event.previous_head,candidate:event.head,tree:event.tree,base:event.base_stop,proof_branch:event.proof_branch,
-    repair_id:event.attempt_id.slice(8),lane_ruleset_id:event.lane_ruleset_id});
+    repair_id:event.attempt_id.slice(8),lane_ruleset_id:event.lane_ruleset_id,chain:event.chain});
   if(!observation||observation.repository!==event.repository||observation.pr_number!==event.pr_number||
     observation.branch!==event.branch||observation.head_sha!==event.previous_head||observation.base_sha!==event.base_stop||
     observation.proof_branch!==event.proof_branch||observation.proof_head!==event.head||observation.proof_tree!==event.tree||
-    !await github.repairDiffAllowed(event.previous_head,event.head,event.paths)||!await active())return null;
+    !await github.repairDiffAllowed(event.previous_head,event.head,event.paths,event.chain)||!await active())return null;
   return await appendGenerationEvent({db,owner,namespace,repository:run.repository,integration_id:run.id,
     expected_version:run.version,expected_head:run.head_sha,previous_event_id:event.opening_event_id,
     strict_reservation:true,event:{...event,reserved_at:now,...(worker_lease?{worker_lease}:{})}});
@@ -161,7 +161,7 @@ export async function reconcileCurrentGeneration({db,owner,namespace,run,expecte
     active.policy_id!==run.policy?.verifier_policy_id)return null;
   const observation=await github.samePullSource({integration_id:run.id,pr_number:active.pr_number,branch:active.branch,
     prior:active.previous_head,candidate:active.head,tree:active.tree,base:active.base_stop,proof_branch:active.proof_branch,
-    repair_id:active.attempt_id.slice(8),lane_ruleset_id:active.lane_ruleset_id});
+    repair_id:active.attempt_id.slice(8),lane_ruleset_id:active.lane_ruleset_id,chain:active.chain});
   if(!observation)return null;
   const readback=observeGenerationAdvance({history:[active],reservation_event:reservation_id,event_id,
     observation:{repository:observation.repository,integration_id:run.id,generation_id:expected_generation,pr_number:observation.pr_number,
@@ -216,11 +216,11 @@ export async function assessGenerationForMerge({db,owner,namespace,run,grant,git
   if(report.outcome!=='passed'||report.tree!==observed.tree||report.session_id===attempt.session_id||
     snapshot.purpose!=='full'||snapshot.delivery_generation_id!==observed.generation_id||
     snapshot.spec_version!==grant.spec_version||snapshot.implementation_session!==attempt.session_id||
-    attempt.revision!==observed.previous_head||snapshot.base_revision!==observed.previous_head||
+    attempt.revision!==(observed.chain?.at(-2)??observed.previous_head)||snapshot.base_revision!==attempt.revision||
     !same(snapshot.published_binding,{integration_id:run.id,pr_number:run.pr_number,head_sha:observed.previous_head,
       base_sha:observed.base_stop,lane_ruleset_id:grant.lane_ruleset_id},['integration_id','pr_number','head_sha','base_sha','lane_ruleset_id']))return null;
   const evidence=await github.preview({...run,reviewed_source:{id:run.task.id,branch:attempt.branch,
-    head_sha:observed.head,parent_sha:observed.previous_head,tree_sha:observed.tree},expected_base:observed.base_stop});
+    head_sha:observed.head,parent_sha:observed.chain?.at(-2)??observed.previous_head,tree_sha:observed.tree},expected_base:observed.base_stop});
   if(evidence?.state!=='merge_ready'||evidence.policy_observed!==true||!evidence.queue_required&&!evidence.strict_base||
     evidence.check_source!=='github_authenticated_check_runs'||evidence.pr_number!==run.pr_number||
     evidence.observed_head!==observed.head||evidence.tree_sha!==observed.tree||evidence.base_sha!==observed.base_stop||

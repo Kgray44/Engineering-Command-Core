@@ -1,6 +1,6 @@
 import {reserveLatestGenerationMerge,sendLatestGenerationMerge,reconcileGenerationLanding} from './delivery-generation-merge.mjs';
 import {readLandedCIReceipts} from './landed-ci-receipts.mjs';
-import {discoverGenerationWork} from './delivery-generation-discovery.mjs';
+import {discoverGenerationWork,generationDiscoveryScope} from './delivery-generation-discovery.mjs';
 import {integrationOperation} from './integration-runs.mjs';
 import {freezeGenerationProof,transferGenerationAdvance} from '../../../scripts/agent/ecc-generation-delivery.mjs';
 import {githubExactRefPublisher} from '../../../scripts/agent/github-exact-ref.mjs';
@@ -11,7 +11,7 @@ import {applyMigrations,openPartition} from './sqlite-runtime.mjs';
 import {assessGenerationForMerge,bootstrapObservedGeneration,reserveCurrentGeneration} from './delivery-generation-store.mjs';
 import {taskOperation} from './task-engine.mjs';
 
-test('current native CI generation enqueues the original Task and appends once in its SQLite CAS',async t=>{
+for(const repeat of [false,true])test('current native CI generation: '+(repeat?'bounded further Verifier rejection':'latest observed native retry'),async t=>{
   const {sqlite,DB:db}=openPartition(':memory:');
   t.after(()=>sqlite.close());
   applyMigrations(sqlite);
@@ -19,7 +19,7 @@ test('current native CI generation enqueues the original Task and appends once i
   const task_id='task_'+uuid(), attempt_id='attempt_'+uuid(), initial_attempt='attempt_'+uuid(), integration_id=uuid(), policy_id=uuid();
   const head=sha('d'), parent=sha('b'), main=sha('a'), tree=sha('e'), attempt_session=uuid(), verifier_session=uuid(), review_id=uuid();
   const report_digest='a'.repeat(64), event_id=uuid();
-  const grant={task_id,repository,lane_ruleset_id:71,expires_at:2000,spec_version:2};
+  const grant={task_id,repository,lane_ruleset_id:71,expires_at:2000,spec_version:2,verifier_continuation_paths:['src/item.mjs']};
   const task={id:task_id,repository,title:'Runtime test',objective:'Complete the protected Task',revision:main,
     acceptance:{criteria:[{id:'coverage',description:'Required coverage'}]},owner_acceptance:'not_reviewed',
     prerequisites:{task_ids:[],capabilities:[]}};
@@ -43,7 +43,7 @@ test('current native CI generation enqueues the original Task and appends once i
   sqlite.prepare('INSERT INTO integration_runs(owner_id,namespace,id,task_id,task_attempt_id,head_sha,pr_number,state,version,updated_at,record,event) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)')
     .run(owner,namespace,integration_id,task_id,initial_attempt,head,32,'blocked',11,'2026-12-11T00:00:01Z',JSON.stringify(run),JSON.stringify({operation_id:uuid()}));
   sqlite.prepare('INSERT INTO verifier_policies(owner_id,namespace,repository,task_id,id,configuration,expires_at) VALUES(?,?,?,?,?,?,?)')
-    .run(owner,namespace,repository,task_id,policy_id,JSON.stringify({delivery_sequence:'pr_first',max_repairs:2}),2000);
+    .run(owner,namespace,repository,task_id,policy_id,JSON.stringify({delivery_sequence:'pr_first',max_repairs:3}),2000);
   const binding={integration_id,pr_number:32,head_sha:parent,base_sha:main,lane_ruleset_id:71};
   sqlite.prepare(`INSERT INTO verifier_reviews(owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,policy_id,state,snapshot,report,report_digest,updated_at)
     VALUES(?,?,?,?,?,?,?,?,?,'passed',?,?,?,?)`).run(owner,namespace,repository,review_id,task_id,8,attempt_id,head,policy_id,
@@ -111,30 +111,85 @@ test('current native CI generation enqueues the original Task and appends once i
   assert.equal(ledger().length,2);
   // Actual native Task and Verifier leases, no simulated execution result
   // until the authenticated worker reports the exact candidate.
-  const active=ledger()[1], successor=sha('f'), successor_tree=sha('1');
+  const opened=ledger()[1], successor=sha('f'), successor_tree=sha('1'), intermediate=sha('5');
+  const immediate=repeat?intermediate:head;
   const taskWorker=(body,at=now+1)=>taskOperation({db,owner,namespace,repository,access:'worker',projectAware:true,validate:()=>true,
     now:at,body:{operation_id:uuid(),...body}});
   assert.equal((await taskWorker({op:'claim',conversation_continuation:true})).body.claim,null);
   const taskClaim=(await taskWorker({op:'claim',conversation_continuation:true,supports_delivery_generations:true})).body.claim;
-  assert.equal(taskClaim.delivery_generation_id,active.generation_id);
+  assert.equal(taskClaim.delivery_generation_id,opened.generation_id);
   assert.equal(taskClaim.attempt.revision,head);
   assert.equal(taskClaim.attempt.resume_session_id,attempt_session);
-  assert.equal((await taskWorker({op:'report',task_id,attempt_id:taskClaim.attempt.id,lease:taskClaim.lease,
-    report:{type:'finished',result:'candidate',revision:successor,session_id:attempt_session,branch}},now+2)).status,200);
-  const successor_id=taskClaim.attempt.id;
-  const version=sqlite.prepare('SELECT version FROM proposals WHERE task_id=?').get(task_id).version;
+  const finish=(claim,revision,at)=>taskWorker({op:'report',task_id,attempt_id:claim.attempt.id,lease:claim.lease,
+    report:{type:'finished',result:'candidate',revision,session_id:attempt_session,branch}},at);
+  assert.equal((await finish(taskClaim,repeat?intermediate:successor,now+2)).status,200);
+  let successor_id=taskClaim.attempt.id;
   const delivery={automatic_delivery_enabled:true,automatic_delivery_tasks:[task_id],publish_enabled:true,automatic_delivery_verifier_grant:grant};
   const verifier=(body,at=now+3)=>verifierOperation({db,owner,namespace,repository,access:'worker',now:at,
     reviewDeliveryAccess:delivery,taskValidate:()=>true,body});
   assert.equal((await verifier({op:'claim',receipt:uuid(),worker_id:uuid()})).body.claim,null);
-  const receipt=uuid(),worker_id=uuid();
-  const {claim}= (await verifier({op:'claim',receipt,worker_id,supports_delivery_generations:true})).body;
+  if(repeat){
+    sqlite.exec('SAVEPOINT cancelled_gen');
+    const pending=sqlite.prepare("SELECT id FROM verifier_reviews WHERE state='queued' ORDER BY rowid DESC LIMIT 1").get().id;
+    const cancelled=await verifierOperation({db,owner,namespace,repository,access:'owner',now:now+3,
+      reviewDeliveryAccess:delivery,body:{op:'cancel',id:pending}});
+    assert.equal(cancelled.status,200);
+    assert.equal((await verifier({op:'claim',receipt:uuid(),worker_id:uuid(),supports_delivery_generations:true})).body.claim,null);
+    assert.equal(await discover(native),null);
+    sqlite.exec('ROLLBACK TO cancelled_gen; RELEASE cancelled_gen');
+  }
+  const acquire=async()=>{
+    const receipt=uuid(), worker_id=uuid();
+    const {claim}= (await verifier({op:'claim',receipt,worker_id,supports_delivery_generations:true})).body;
+    return {receipt,worker_id,claim};
+  };
+  const attest=(key,tree)=>verifier({op:'events',id:key.claim.id,receipt:key.receipt,worker_id:key.worker_id,
+    events:[{id:uuid(),kind:'candidate_validated',tree}]},now+4);
+  const submit=(key,report)=>verifier({op:'report',id:key.claim.id,receipt:key.receipt,worker_id:key.worker_id,report},now+5);
+  const reject=(base,revision,parentTree)=>({base,revision,outcome:'repair-required',tree:parentTree,session_id:uuid(),
+    criteria:[{id:'coverage',status:'failed',finding:'Missing implementation',repair:'Finish the scoped behavior',evidence:[]}]});
+  let key=await acquire();
+  if(repeat){
+    const rejectedTree=sha('2'), first=key.claim.id;
+    assert.equal((await attest(key,rejectedTree)).status,200);
+    assert.equal((await submit(key,reject(head,intermediate,rejectedTree))).status,200);
+    grant.verifier_continuation_paths=['src/no-intersection.mjs'];
+    await acquire();
+    assert.equal(read().state,'verifying');
+    assert.equal(ledger().length,2);
+    grant.verifier_continuation_paths=['src/item.mjs'];
+    await Promise.all([acquire(),acquire()]);
+    assert.equal(read().state,'queued');
+    assert.equal(ledger().length,3);
+    assert.equal(ledger().at(-1).rejected_review_id,first);
+    assert.equal(ledger().at(-1).spent,3);
+    assert.equal(await discover(native),null,'a rejected revision cannot produce a proof or advance job');
+    assert.equal((await finish(taskClaim,successor,now+6)).status,409,'lost old Task lease cannot report a successor');
+    const next=(await taskWorker({op:'claim',conversation_continuation:true,supports_delivery_generations:true},now+7)).body.claim;
+    assert.equal(next.attempt.revision,intermediate);
+    assert.equal(next.attempt.resume_session_id,attempt_session);
+    assert.equal((await finish(next,intermediate,now+8)).status,409,'same retained SHA is not progress');
+    assert.equal(read().state,'running');
+    assert.equal((await finish(next,successor,now+8)).status,200);
+    successor_id=next.attempt.id;
+    key=await acquire();
+    const rejected=reject(intermediate,successor,successor_tree);
+    sqlite.exec('SAVEPOINT budgetcheck');
+    assert.equal((await attest(key,successor_tree)).status,200);
+    assert.equal((await submit(key,rejected)).status,200);
+    await acquire();
+    assert.equal(read().state,'verifying','no budget means a further rejected report cannot enqueue');
+    assert.equal(ledger().at(-1).spent,3);
+    sqlite.exec('ROLLBACK TO budgetcheck; RELEASE budgetcheck');
+  }
+  const active=ledger().at(-1), {claim,receipt,worker_id}=key;
+  const version=sqlite.prepare('SELECT version FROM proposals WHERE task_id=?').get(task_id).version;
   assert.equal(claim.delivery_generation_id,active.generation_id);
   assert.equal(claim.attempt_id,successor_id);
   assert.equal(claim.purpose,'full');
   assert.equal(claim.published_binding.head_sha,head);
   assert.equal(claim.ci_source_repair.jobs[0].run_id,101,'a previous native failure must not be substituted');
-  const result={base:head,revision:successor,outcome:'passed',tree:successor_tree,session_id:uuid(),
+  const result={base:immediate,revision:successor,outcome:'passed',tree:successor_tree,session_id:uuid(),
     criteria:[{id:'coverage',status:'passed',finding:'Coverage satisfied',
       evidence:[{type:'source',path:'src/item.mjs',detail:'Exact source reviewed'}]}]};
   assert.notEqual((await verifier({op:'report',id:claim.id,receipt,worker_id:uuid(),report:result},now+4)).status,200);
@@ -145,14 +200,17 @@ test('current native CI generation enqueues the original Task and appends once i
   assert.deepEqual((await discover(native)).generation_transfer,{id:integration_id,generation_id:active.generation_id,phase:'proof'});
   const successor_review_id=claim.id;
   const successor_digest=sqlite.prepare('SELECT report_digest FROM verifier_reviews WHERE id=?').get(claim.id).report_digest;
-  const policy={id:policy_id,max_repairs:2,expires_at:2000};
+  const policy={id:policy_id,max_repairs:3,expires_at:2000};
   const review={purpose:'full',outcome:'passed',policy_id,repository,integration_id,task_id,pr_number:32,base:main,
     review_generation_id:active.generation_id,prior:head,head:successor,tree:successor_tree,
     attempt_id:successor_id,task_version:version,review_id:successor_review_id,report_digest:successor_digest,
     implementation_session:attempt_session,verifier_session:result.session_id};
   const github={samePullSource:async input=>({repository,pr_number:input.pr_number,branch:input.branch,
     head_sha:input.prior,base_sha:input.base,proof_branch:input.proof_branch,proof_head:input.candidate,proof_tree:input.tree}),
-    repairDiffAllowed:async (prior,candidate,paths)=>prior===head&&candidate===successor&&paths.join(',')==='src/item.mjs'};
+    repairDiffAllowed:async (prior,candidate,paths,chain)=>{
+      assert.deepEqual(chain,repeat?[intermediate,successor]:undefined);
+      return prior===head&&candidate===successor&&paths.join(',')==='src/item.mjs';
+    }};
   const reserve=(overrides={})=>reserveCurrentGeneration({db,owner,namespace,run,history:[seed,active],policy,grant,now,review,
     expected_generation:active.generation_id,event_id:uuid(),github,active:async()=>true,...overrides});
   assert.equal(await reserve({github:{...github,repairDiffAllowed:async()=>false}}),null);
@@ -198,7 +256,8 @@ test('current native CI generation enqueues the original Task and appends once i
     application:'aetherwake',transfer:async({job,authorize})=>{
       assert.equal(job.kind,'repair_proof');
       assert.equal(job.proof.attempt_id,successor_id);
-      assert.equal(job.task.parent_sha,head);
+      assert.deepEqual(job.proof.chain,repeat?[intermediate,successor]:undefined);
+      assert.equal(job.task.parent_sha,immediate);
       assert.equal(job.task.head_sha,successor);
       assert.deepEqual(job.repair_paths,['src/item.mjs']);
       assert.equal(await authorize(successor_tree,main),true);
@@ -222,7 +281,7 @@ test('current native CI generation enqueues the original Task and appends once i
   assert.equal((await request(baseClaim,{github:{...compare,samePullSource:async input=>observation(input,parent,tree)}})).status,409);
   assert.equal((await request(baseClaim,{github:{...compare,samePullSource:async input=>({...observation(input,head,tree),proof_head:parent})}})).status,409);
   assert.equal((await request(baseClaim,{github:{...compare,samePullSource:async input=>({...observation(input,head,tree),base_sha:parent})}})).status,409);
-  assert.equal(ledger().length,2);
+  assert.equal(ledger().length,repeat?3:2);
   const token='ghs_'+'x'.repeat(30);
   const publisher=args=>githubExactRefPublisher({...args,read:async(url,init)=>{
     graphqlRequests++;
@@ -258,16 +317,16 @@ test('current native CI generation enqueues the original Task and appends once i
   assert.equal(graphqlRequests,2);
   assert.equal((await work()).status,'unavailable');
   assert.equal((await request({op:'generation_advance_begin',...lease})).status,409);
-  assert.equal(ledger()[2].kind,'advance_reserved');
-  assert.equal(ledger()[2].generation_id,active.generation_id);
-  assert.equal(ledger()[2].review_id,successor_review_id);
+  assert.equal(ledger().at(-1).kind,'advance_reserved');
+  assert.equal(ledger().at(-1).generation_id,active.generation_id);
+  assert.equal(ledger().at(-1).review_id,successor_review_id);
   failReadback=false;
   assert.equal((await request({op:'generation_advance_readback',...lease,generation_id:seed.generation_id})).status,409);
   assert.equal((await request({op:'generation_advance_readback',...lease,reservation_id:seed.event_id})).status,409);
   assert.equal((await request({op:'generation_advance_readback',...lease},{github:{...compare,samePullSource:async input=>observation(input,head,tree)}})).body.observed,false);
   assert.equal((await request({op:'generation_advance_readback',...lease},{github:{...compare,samePullSource:async input=>observation(input,successor,tree)}})).body.observed,false);
   assert.equal((await request({op:'generation_advance_readback',...lease},{github:{...compare,samePullSource:async input=>({...observation(input),proof_head:head})}})).body.observed,false);
-  assert.equal(ledger().length,3);
+  assert.equal(ledger().length,repeat?4:3);
   const readback=()=>request({op:'generation_pending_readback',worker_id:uuid(),supports_delivery_generations:true});
   const pair=await Promise.all([readback(),readback()]);
   assert.equal(pair.filter(x=>x.body.observed===true).length,1);
@@ -276,17 +335,41 @@ test('current native CI generation enqueues the original Task and appends once i
   assert.equal(observedNew.pr_number,run.pr_number);
   assert.equal(observedNew.state,'checking','readback is not native green CI and cannot imply merge');
   assert.deepEqual(observedNew.same_pull_advance,observed,'prior immutable proof survives');
-  assert.equal(ledger().length,4);
+  assert.equal(ledger().length,repeat?5:4);
   assert.deepEqual(ledger()[0],seed);
   assert.equal((await request({op:'generation_advance_readback',...lease})).status,409);
   assert.equal((await readback()).body.state,'idle');
   assert.equal(writes,1,'late or ambiguous response must never replay the provider write');
+  // A fresh native failure must use the observed new projection, never the
+  // first generation's identical PR with a stale head.
+  sqlite.exec('SAVEPOINT laterci');
+  const laterRun={...observedNew,state:'blocked',version:observedNew.version+1,
+    evidence:{reason:'ci_failure',base_sha:main,observed_head:successor}};
+  sqlite.prepare('UPDATE integration_runs SET record=?,state=?,version=?,event=? WHERE id=?').run(
+    JSON.stringify(laterRun),laterRun.state,laterRun.version,JSON.stringify({operation_id:uuid()}),integration_id);
+  const laterJob={...job,head_sha:successor,run_id:501,job_id:601};
+  const later={preview:async()=>({...evidence,observed_head:successor,jobs:[laterJob],workflows:[{...laterJob,same_repository:true,status:'completed'}]}),
+    repairSource:async()=>({head_sha:successor,base_sha:main,pr_number:32,paths:['src/item.mjs'],
+      jobs:[{run_id:501,workflow_id:laterJob.workflow_id,run_attempt:laterJob.attempt,job_id:601}]})};
+  assert.equal(await discover({...later,preview:async()=>evidence}),null);
+  const latest=await discover(later);
+  if(repeat)assert.equal(latest,null,'further native failure cannot exceed the shared budget spent on Verifier work');
+  else {
+    assert.equal(latest.step,'generation_task_queued');
+    assert.equal(ledger().at(-1).number,3);
+    assert.equal(ledger().at(-1).previous_head,successor);
+    assert.equal(ledger().at(-1).spent,3);
+    assert.equal(ledger().at(-1).native_jobs[0].run_id,501);
+    assert.equal(read().resume_attempt_id,successor_id);
+    assert.deepEqual(ledger()[0],seed);
+  }
+  sqlite.exec('ROLLBACK TO laterci; RELEASE laterci');
   const green={state:'merge_ready',policy_observed:true,strict_base:true,check_source:'github_authenticated_check_runs',
     pr_number:32,observed_head:successor,tree_sha:successor_tree,base_sha:main,checks:[{context:'verification',state:'passed'}],
     workflows:[{same_repository:true,head_sha:successor,status:'completed',conclusion:'success'}]};
   const inspect=evidence=>assessGenerationForMerge({db,owner,namespace,run:observedNew,grant,now,
     github:{preview:async next=>{
-      assert.equal(next.reviewed_source.parent_sha,head);
+      assert.equal(next.reviewed_source.parent_sha,immediate);
       assert.equal(next.reviewed_source.tree_sha,successor_tree);
       assert.equal(next.expected_base,main);
       return evidence;
@@ -361,4 +444,20 @@ test('current native CI generation enqueues the original Task and appends once i
   assert.equal(receipts.get(task_id).head,landedCommit);
   assert.equal(receipts.get(task_id).attempt_id,successor_id);
   assert.deepEqual(receipts.get(task_id).runs,[812]);
+});
+
+test('future generation dispatcher needs explicit owner configuration and one exact scoped capability',()=>{
+  const task='task_'+crypto.randomUUID(), repository='Owner/Repository', now=1000;
+  const access={generations_enabled:true,automatic_delivery_enabled:true,publish_enabled:true,transfer_enabled:true,
+    automatic_delivery_tasks:[task],automatic_delivery_since:new Date(0).toISOString(),
+    automatic_delivery_verifier_grant:{repository,task_id:task,expires_at:now+1000,lane_ruleset_id:12}};
+  const body={supports_delivery_generations:true,task_ids:[task]},settings={auto_pr:true,auto_ci:true};
+  const inputs={namespace:'live',repository,access,body,worker:true,deliveryWorker:true,settings,now};
+  assert.equal(generationDiscoveryScope(inputs),true);
+  for(const other of [{worker:false},{deliveryWorker:false},{namespace:'verification'},{repository:'Owner/Sibling'},
+    {body:{...body,task_ids:undefined}},{body:{task_ids:[task]}},{body:{...body,task_ids:[task,task]}},
+    {access:{...access,generations_enabled:undefined}},{access:{...access,automatic_delivery_tasks:null}},
+    {access:{...access,automatic_delivery_tasks:[task,'task_'+crypto.randomUUID()]}},
+    {settings:{...settings,auto_ci:false}},{settings:{...settings,auto_pr:false}},
+    {now:now+1500}])assert.equal(generationDiscoveryScope({...inputs,...other}),false);
 });

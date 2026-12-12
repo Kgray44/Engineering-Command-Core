@@ -80,7 +80,7 @@ export async function reconcileGenerationLanding({db,owner,namespace,run,github,
     reservation.tree_sha!==observed.tree||reservation.review_id!==observed.review_id||reservation.pr_number!==run.pr_number||
     !Array.isArray(reservation.checks)||!reservation.checks.length)return null;
   const evidence=await github.inspect({...run,reviewed_source:{id:run.task.id,branch:run.published_branch,
-    head_sha:observed.head,parent_sha:observed.previous_head,tree_sha:observed.tree},expected_base:observed.base_stop});
+    head_sha:observed.head,parent_sha:observed.chain?.at(-2)??observed.previous_head,tree_sha:observed.tree},expected_base:observed.base_stop});
   if(evidence?.state!=='merged'||evidence.pr_number!==run.pr_number||evidence.observed_head!==observed.head||
     evidence.tree_sha!==observed.tree||!sha(evidence.merged_sha))return {state:'awaiting_merge_readback'};
   const landed=await github.inspectLanded(evidence.merged_sha,observed.tree,reservation.checks);
