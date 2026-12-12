@@ -408,3 +408,64 @@ test('a native CI repair reaches independent review with the task and patch base
       finding:'Both exact Git diffs are readable',evidence:[{type:'source',path:'src/item.txt',detail:'Scope checked from both baselines'}]}]}});
   assert.equal(passed.status,200,JSON.stringify(passed.body));
 });
+
+test('ordinary Verifier continuation retains the authenticated original baseline in bounded custody', async t=>{
+  const f=await fixture(t);
+  const voyage='Kgray44/treasurehuntSoT';
+  git(f.workspace,'remote','set-url','origin','https://github.com/'+voyage+'.git');
+  await writeFile(join(f.workspace,'src/item.txt'),'Verifier continuation');
+  git(f.workspace,'commit','-am','complete missing criterion');
+  const revision=git(f.workspace,'rev-parse','HEAD'),tree=git(f.workspace,'rev-parse','HEAD^{tree}');
+  const {sqlite,DB:db}=openPartition(':memory:');
+  t.after(()=>sqlite.close());
+  applyMigrations(sqlite);
+  const owner='continuation-contract',namespace='live',now=Date.now(),session_id=crypto.randomUUID();
+  const initial={id:task,repository:voyage,revision:f.base,title:'Continuation',objective:'Preserve baseline',
+    owner_acceptance:'not_reviewed',acceptance:{criteria:[{id:'proof',description:'Preserve baseline'}]}};
+  const engine={executor:'codex',state:'verifying',spec_version:1,attempts:[{id:attempt,executor:'codex',state:'verifying',
+    revision:f.revision,candidate_revision:revision,branch,session_id,spec_version:1,finished_at:new Date(now-1000).toISOString()}],
+    event:{operation_id:crypto.randomUUID()}};
+  sqlite.prepare('INSERT INTO proposals (owner_id,namespace,task_id,created_at,record,engine,version) VALUES (?,?,?,?,?,?,1)')
+    .run(owner,namespace,task,new Date(now).toISOString(),JSON.stringify(initial),JSON.stringify(engine));
+  const verifier=(access,body)=>verifierOperation({db,owner,namespace,repository:voyage,access,body,now});
+  assert.equal((await verifier('owner',{op:'policy',task_id:task,mode:'independent',
+    model:'gpt-6.2-sol',thinking:'medium',expires_at:now+45*60_000})).status,200);
+  const receipt=crypto.randomUUID();
+  const result=await verifier('worker',{op:'claim',receipt});
+  assert.equal(result.status,200);
+  const {claim}=result.body;
+  assert.equal(claim.task_base_revision,f.base);
+  assert.equal(claim.base_revision,f.revision);
+  assert.equal(claim.ci_source_repair,undefined);
+  const options={...f.options,application:'voyagewright',repository:voyage,claim};
+  const proof=await prepareVerifierCustody(options);
+  assert.equal(git(proof.cwd,'show',f.base+':src/item.txt'),'base');
+  assert.equal(git(proof.cwd,'diff','--name-only',f.base,revision),'src/item.txt');
+  assert.equal(git(proof.cwd,'diff','--name-only',f.revision,revision),'src/item.txt');
+  assert.equal((await readFile(join(proof.cwd,'.git','shallow'),'utf8')).trim(),f.base);
+  assert.equal(git(proof.cwd,'remote'),'');
+  const historical=git(f.upstream,'rev-parse','HEAD^');
+  assert.throws(()=>git(proof.cwd,'cat-file','-t',historical));
+  assert.equal((await prepareVerifierCustody(options)).cwd,proof.cwd);
+  const deliveryClaim={repository:voyage,task_id:task,attempt_id:attempt,revision,base_revision:f.revision,tree};
+  assert.deepEqual(await readVerifierDeliveryObjects({...options,claim:deliveryClaim}),
+    {objectDir:join(proof.cwd,'.git','objects'),shallowBase:f.revision});
+  await assert.rejects(prepareVerifierCustody({...options,claim:{...claim,task_base_revision:f.revision}}),/seal/i);
+  await assert.rejects(prepareVerifierCustody({...options,claim:{...claim,task_base_revision:undefined}}),/seal/i);
+});
+
+test('ordinary continuation rejects malformed, missing, unrelated or newer original baselines', async t=>{
+  const f=await fixture(t);
+  await writeFile(join(f.workspace,'src/item.txt'),'continued');
+  git(f.workspace,'commit','-am','continue');
+  const revision=git(f.workspace,'rev-parse','HEAD');
+  git(f.workspace,'switch','-c','off-lineage',f.base);
+  git(f.workspace,'commit','--allow-empty','-m','unrelated');
+  const unrelated=git(f.workspace,'rev-parse','HEAD');
+  git(f.workspace,'switch',branch);
+  for(const original of [null,'not-a-sha','e'.repeat(40),unrelated,revision]){
+    const claim={...f.claim,revision,base_revision:f.revision,task_base_revision:original};
+    await assert.rejects(prepareVerifierCustody({...f.options,claim}),/ancestry|Git/i);
+  }
+  assert.equal(git(f.workspace,'remote','get-url','origin'),'https://github.com/'+repository+'.git');
+});
