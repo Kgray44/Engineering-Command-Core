@@ -44,6 +44,9 @@ export function TaskTimeline({task,canonical,github,telemetrySource,attempts,eve
   const [filtersOpen,setFiltersOpen]=useState(false);
   const [selected,setSelected]=useState('');
   const [limit,setLimit]=useState(14);
+  const [following,setFollowing]=useState(true);
+  const [unseen,setUnseen]=useState(new Set());
+  const lastItems=useRef(null);
   const focusDetails=useRef(false);
   const heading=useRef(null);
   const lastRequest=useRef(null);
@@ -59,6 +62,25 @@ export function TaskTimeline({task,canonical,github,telemetrySource,attempts,eve
   const event=visible.find(item=>item.id===selected)??visible[0];
   const activeId=event?.id;
   const activity=taskLinkedHref(event?.href);
+  useEffect(()=>{
+    const previous=lastItems.current;
+    lastItems.current=new Set(items.map(item=>item.id));
+    if(following||!previous)return;
+    const added=items.filter(item=>!previous.has(item.id)).map(item=>item.id);
+    if(added.length)setUnseen(current=>new Set([...current,...added]));
+  },[items,following]);
+
+  function changeFollowing(){
+    if(following){
+      setSelected(activeId??'');
+      setFollowing(false);
+    }else{
+      setSelected('');
+      setUnseen(new Set());
+      setFollowing(true);
+    }
+  }
+
   function updateCriterion(field,value){setCriteria(previous=>({...previous,[field]:value}));setLimit(14);}
   function focusEventDetails(){
     const title=heading.current;
@@ -81,6 +103,7 @@ export function TaskTimeline({task,canonical,github,telemetrySource,attempts,eve
     const index=items.findIndex(item=>item.id===requestedEvent);
     if (index===-1) return;
     lastRequest.current=requestedEvent;
+    setFollowing(false);
     setFilter('All');
     setCriteria({});
     setLimit(Math.max(14,index+1));
@@ -88,6 +111,7 @@ export function TaskTimeline({task,canonical,github,telemetrySource,attempts,eve
     else { focusDetails.current=true; setSelected(requestedEvent); }
   },[items,requestedEvent,activeId]);
   function open(id){
+    setFollowing(false);
     if(id===activeId){
       focusEventDetails();
       return;
@@ -97,10 +121,6 @@ export function TaskTimeline({task,canonical,github,telemetrySource,attempts,eve
   }
 
   return <section className="task-timeline" aria-label="Task timeline">
-    <dl className="github-facts task-telemetry-coverage">
-      {known.counts.map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value??'Unavailable'}</dd></div>)}
-    </dl>
-    <p className="low">{known.coverage} Trace events are ordered by journal occurrence. {journalReceiptSummary(items)}</p>
     <div className="task-timeline-toolbar">
       <nav aria-label="Timeline filters" className="task-timeline-filters">
         {categories.filter(kind=>kind==='All'||items.some(item=>item.type===kind)).map(kind=>
@@ -108,6 +128,11 @@ export function TaskTimeline({task,canonical,github,telemetrySource,attempts,eve
       </nav>
       <ExecutorHeartbeat taskId={task.id} attempt={executorAttempt} state={executorState} audits={audits}/>
     </div>
+    {items.length>0&&<div className="task-live-tools">
+      <button type="button" className="quiet-button" onClick={changeFollowing}>{following?'Pause following':'Follow latest'}</button>
+      <span className="low">Latest occurrence <time dateTime={items[0].at} title={items[0].at}>{new Date(items[0].at).toLocaleString()}</time></span>
+      {unseen.size>0&&<span role="status">{unseen.size} new {unseen.size===1?'event':'events'}</span>}
+    </div>}
     <div className="task-timeline-search">
       <label className="search">
         <Search size={16} aria-hidden="true"/>
@@ -166,6 +191,7 @@ export function TaskTimeline({task,canonical,github,telemetrySource,attempts,eve
           </li>)}</ul>}
           {event.attemptId&&onOpenAttempt&&<button type="button" className="text-button" onClick={()=>onOpenAttempt(event.attemptId)}>Open attempt details <ArrowRight size={14} aria-hidden="true"/></button>}
           {activity&&<a className="text-button" href={activity}>Open linked activity <ArrowRight size={14} aria-hidden="true"/></a>}
+          <details><summary>Timeline record</summary><pre className="json">{JSON.stringify(event,null,2)}</pre></details>
           {event.reviewedEvidence?.length>0&&<ul>{event.reviewedEvidence.map(item=>{
             const href=taskActivityHref(item.uri);
             return <li key={item.criterion_id}>{href?<a href={href}>{item.criterion_id}</a>:item.criterion_id} · {item.revision}</li>;
@@ -180,6 +206,13 @@ export function TaskTimeline({task,canonical,github,telemetrySource,attempts,eve
         {ref.provenance&&<small className="row-meta">{ref.provenance}{ref.source_status?' · '+ref.source_status+' snapshot':''}</small>}
       </li>)}</ul>
     </details>}
+    <details className="task-activity-coverage">
+      <summary>Activity source coverage</summary>
+      <dl className="github-facts task-telemetry-coverage">
+        {known.counts.map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value??'Unavailable'}</dd></div>)}
+      </dl>
+      <p className="low">{known.coverage} Trace events are ordered by journal occurrence. {journalReceiptSummary(items)}</p>
+    </details>
   </section>;
 }
 

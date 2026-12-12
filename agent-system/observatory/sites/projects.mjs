@@ -30,6 +30,9 @@ function projectFields(fields, repository) {
       result[key] = value.trim();
     } else if (key === 'icon' && validProjectIcon(value)) {
       result[key] = value;
+    } else if (key === 'milestone_suggestions' && Array.isArray(value) && value.length <= 12 &&
+        value.every(item => typeof item === 'string' && item.trim() && item.length <= 150)) {
+      result[key] = [...new Set(value.map(item => item.trim()))];
     } else if (key === 'category_id' || key === 'parent_project_id') {
       if (value !== null && !isId(value)) throw Error('Invalid ' + key);
       result[key] = value;

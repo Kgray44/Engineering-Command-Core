@@ -145,7 +145,7 @@ export function AnalyzeButton({id,capability,subject,headers,label,disabled=fals
 
 function exposeIntelligenceAction(id,activate=false) {
   const target=document.getElementById(id);
-  if (!target) return false;
+  if (!target || target.closest('[hidden]')) return false;
   if (activate) target.click();
   if (target instanceof HTMLDetailsElement) target.open=true;
   const focus=target.matches('button,input,select,textarea,a[href]')?target:
@@ -196,6 +196,11 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
     if ((action.target&&exposeIntelligenceAction(action.target))||
         (action.fallbackTarget&&exposeIntelligenceAction(action.fallbackTarget))||
         (action.activate&&exposeIntelligenceAction(action.activate,true))) {
+      setShortcutStatus('');
+      return;
+    }
+    if (action.route && window.location.hash!==action.route) {
+      window.location.hash=action.route;
       setShortcutStatus('');
       return;
     }
@@ -373,6 +378,22 @@ function OutcomeList({items}) {
     <a href={item.href}>{item.title??'Open record'}</a>
     {item.mandatory&&<small>Owner attention</small>}
   </li>)}</ul>;
+}
+export function WorkerObservations({headers,Panel,refresh}) {
+  const snapshot=useCommand('overview',{},headers,true,refresh);
+  const workers=snapshot?.data?.workers;
+  return <Panel title="Worker heartbeats">
+    {!workers ? <p role="status">{snapshot?'Worker observations are unavailable.':'Reading worker observations…'}</p>
+      : workers.length===0 ? <p className="low">No worker heartbeat is recorded in this workspace’s observation window.</p>
+        : <div className="table-wrap"><table>
+          <thead><tr><th scope="col">Worker</th><th scope="col">Observed state</th><th scope="col">Last heartbeat</th><th scope="col">Freshness</th></tr></thead>
+          <tbody>{workers.map(worker=><tr key={worker.id}>
+            <th scope="row"><code>{worker.id}</code></th><td>{String(worker.state??'Unknown').replaceAll('_',' ')}</td>
+            <td><time dateTime={worker.heartbeat} title={worker.heartbeat}>{new Date(worker.heartbeat).toLocaleString()}</time></td>
+            <td>{worker.fresh?'Observed in the last minute':'Last known'}</td>
+          </tr>)}</tbody>
+        </table></div>}
+  </Panel>;
 }
 function windowTitle(interval) {
   const fmt=new Intl.DateTimeFormat(undefined,{timeZone:interval.timezone,dateStyle:'medium',timeStyle:'short'});

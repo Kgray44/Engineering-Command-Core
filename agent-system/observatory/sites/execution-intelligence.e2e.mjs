@@ -48,8 +48,8 @@ test('owner can analyze an exact failed run, recover from AI outage, and read Ta
       state.outage=false;
       await page.goto(stage.origin+'/#tasks/'+taskId);
       const task=page.getByLabel('Task execution intelligence');
-      await page.getByRole('navigation',{name:'Jump to Task section'}).getByRole('button',{name:'Execution intelligence',exact:true}).press('Enter');
-      await page.waitForFunction(()=>document.activeElement?.textContent==='Execution intelligence');
+      await page.getByRole('navigation',{name:'Task sections'}).getByRole('link',{name:'Telemetry',exact:true}).press('Enter');
+      await page.waitForFunction(()=>document.activeElement?.textContent==='Telemetry');
       await task.getByRole('button',{name:'Read execution evidence',exact:true}).click();
       await task.getByText('No candidate has been submitted for independent verification.',{exact:true}).waitFor();
       await task.getByText(/Last pulse/).waitFor();
@@ -60,6 +60,7 @@ test('owner can analyze an exact failed run, recover from AI outage, and read Ta
       await page.waitForURL(/event=audit%3A/);
       await page.waitForFunction(()=>document.activeElement?.closest('#task-timeline-details'));
       await page.getByLabel('Selected timeline event').getByText(eventId,{exact:true}).waitFor();
+      await page.goBack();
       const before=state.calls;
       await task.getByRole('button',{name:'Summarize progress',exact:true}).click();
       await task.getByText('Fixture evidence interpretation',{exact:true}).waitFor();
@@ -89,7 +90,7 @@ test('the existing Task screen keeps original Verifier findings visible with can
   t.after(()=>browser.close());
   const page=await browser.newPage({viewport:{width:1280,height:900},reducedMotion:'reduce',extraHTTPHeaders:{authorization:'Bearer '+stage.proof}});
   t.after(()=>page.close());
-  await page.goto(stage.origin+'/#tasks/'+taskId);
+  await page.goto(stage.origin+'/#tasks/'+taskId+'?section=telemetry');
   const task=page.getByLabel('Task execution intelligence');
   await task.getByRole('button',{name:'Read execution evidence'}).click();
   await task.getByText(criterion+' · failed',{exact:true}).waitFor();

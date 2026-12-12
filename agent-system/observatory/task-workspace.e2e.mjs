@@ -14,6 +14,7 @@ import addFormats from 'ajv-formats';
 import { chromium } from 'playwright';
 import { createWorker } from './sites/worker.mjs';
 import { sha256 } from './sites/task-telemetry.mjs';
+import { taskEvidenceHref } from './src/task-workspace.mjs';
 
 const read = (path, type = 'utf8') => readFileSync(new URL(path, import.meta.url), type);
 const namespace = 'c0cf1399-8a73-4f08-9b10-997063853638';
@@ -187,6 +188,13 @@ async function start(t, { canonical = false, verifier = false, revision = 'a'.re
   return { origin, executor, seedGithubDetail, sql };
 }
 
+async function openTaskSection(page, name) {
+  const link = page.getByRole('navigation', { name: 'Task sections' }).getByRole('link', { name, exact: true });
+  if (await link.getAttribute('aria-current') !== 'page') await link.click();
+  await page.waitForFunction(value => [...document.querySelectorAll('.task-workspace-nav a')].some(
+    node => node.textContent === value && node.getAttribute('aria-current') === 'page'), name);
+}
+
 test('keyboard, reduced motion, versioned edits, dependency admission and reload in the real workspace', { timeout: 120_000 }, async t => {
   const { origin } = await start(t);
   const browser = await chromium.launch({
@@ -205,7 +213,7 @@ test('keyboard, reduced motion, versioned edits, dependency admission and reload
   await page.getByRole('heading', { name: 'Task explorer' }).waitFor();
   assert.equal(loadedScripts.some(url => /engineering-analytics-page|github-activity-pages/.test(url)), false);
   assert.equal(await page.evaluate(() => matchMedia('(prefers-reduced-motion: reduce)').matches), true);
-  assert.equal(await page.locator('canvas.ambient-canvas').evaluate(node => node.width), 300);
+  assert.equal(await page.locator('canvas.ambient-canvas').evaluateAll(nodes => nodes.every(node => node.width === 300)), true);
 
   await page.getByRole('button', { name: 'Create proposal' }).click();
   await page.getByLabel('Task title').fill(taskTitle);
@@ -217,8 +225,10 @@ test('keyboard, reduced motion, versioned edits, dependency admission and reload
   await page.getByLabel('Planned deliverables').fill('Verified implementation and a summary');
   await page.getByText('unverified', { exact: true }).waitFor();
   await page.getByRole('button', { name: 'Create proposed task' }).click();
-  await page.getByRole('heading', { name: 'Task editor' }).waitFor();
+  await page.getByRole('heading', { name: taskTitle, level: 1 }).waitFor();
   const detailUrl = page.url();
+  await openTaskSection(page, 'Specification');
+  await page.getByRole('heading', { name: 'Task editor' }).waitFor();
   const id = new URL(detailUrl).hash.split('/').at(-1);
   const editor = page.getByRole('form', { name: 'Edit proposed task' });
   await editor.getByLabel('Prerequisite Task IDs').fill(id);
@@ -237,8 +247,12 @@ test('keyboard, reduced motion, versioned edits, dependency admission and reload
   assert.equal(await editor.getByLabel('Priority').inputValue(), 'urgent');
   assert.equal(await editor.getByLabel('Input artifacts').inputValue(),'private-artifact:current-output');
   assert.equal(await editor.getByLabel('Planned deliverables').inputValue(),'Implementation PR with checked output');
+  await openTaskSection(page, 'Dependencies');
   await page.getByRole('heading', { name: 'Dependency graph' }).waitFor();
+  await openTaskSection(page, 'Activity');
   await page.getByRole('heading', { name: 'Task Timeline', exact: true }).waitFor();
+  await openTaskSection(page, 'Specification');
+  assert.equal(await editor.getByLabel('Task title').inputValue(), editTitle);
   await page.getByText('Change history', { exact: true }).click();
   await page.getByText(/Version 2 · edit/).waitFor();
 
@@ -252,12 +266,21 @@ test('keyboard, reduced motion, versioned edits, dependency admission and reload
 
   await page.getByRole('button', { name: 'Back to Task Control Center' }).click();
   await page.getByLabel('Search', { exact: true }).fill('worker-backed editor');
+  await page.getByRole('button', { name: 'Filters', exact: true }).click();
   await page.getByLabel('Group', { exact: true }).selectOption('state');
   await page.getByLabel('Sort', { exact: true }).selectOption('priority');
+  const modes=page.getByRole('group',{name:'Task presentation'});
+  await modes.getByRole('button',{name:'Board',exact:true}).click();
+  await page.getByRole('link',{name:/Worker-backed editor verification.*Manage/i}).waitFor();
+  await modes.getByRole('button',{name:'Timeline',exact:true}).click();
+  await page.getByRole('link',{name:editTitle,exact:true}).waitFor();
+  await modes.getByRole('button',{name:'Table',exact:true}).click();
+  assert.equal(await page.getByLabel('Search',{exact:true}).inputValue(),'worker-backed editor');
   const row = page.getByRole('link', { name: /Worker-backed editor verification.*Manage/i });
   await row.focus();
   await page.keyboard.press('Enter');
   await page.waitForURL(detailUrl);
+  await openTaskSection(page, 'Specification');
   await editor.getByLabel('Task title').fill('Unsaved local draft');
   const update = await fetch(origin + '/api/tasks/' + id + '/control', {
     method: 'POST', headers: { origin, 'content-type': 'application/json', 'x-observatory-verification': namespace },
@@ -359,6 +382,7 @@ test('owner schedules an engine Task, observes blockers and controls the queue',
     await page.reload();
     await repositoryStarted;
     await page.getByRole('link',{name:/Canonical prerequisite.*Manage/}).click({timeout:8000});
+    await openTaskSection(page, 'Activity');
     await page.getByRole('heading',{name:'Task Timeline',exact:true}).waitFor({timeout:8000});
     await page.waitForFunction(()=>Array.from(document.querySelectorAll('button')).some(button=>button.textContent.trim()==='Export PDF'&&!button.disabled),{},{timeout:8000});
   }finally{
@@ -369,17 +393,22 @@ test('owner schedules an engine Task, observes blockers and controls the queue',
   await page.getByRole('button', { name: 'Create proposal' }).click();
   await page.getByLabel('Task title').fill('Canonical schedule verification');
   await page.getByLabel('Tangible objective').fill('Use the existing engine API to register, schedule and control a genuine isolated Task.');
-  await page.getByLabel('Prerequisite task IDs').fill(prerequisite.task.id);
+  await page.getByLabel('Find a prerequisite', { exact: true }).fill('Canonical prerequisite');
+  await page.getByLabel('Prerequisite Task', { exact: true }).selectOption(prerequisite.task.id);
+  await page.getByRole('button', { name: 'Add prerequisite', exact: true }).click();
+  assert.equal(await page.getByLabel('Prerequisite task IDs').inputValue(),prerequisite.task.id);
   await page.getByLabel('Required capabilities').fill('Scoped verification workspace');
   await page.getByLabel('Acceptance criteria').fill('Observe the canonical schedule and audit receipts.');
   await page.getByLabel('Input artifacts').fill('private-artifact:scope-input');
   await page.getByLabel('Planned deliverables').fill('Schedule verification receipt');
   await page.getByRole('button', { name: 'Create Task', exact: true }).click();
+  await openTaskSection(page, 'Specification');
   const editor = page.getByRole('form', { name: 'Edit proposed task' });
   await editor.getByLabel('Task title').fill('Canonical schedule edited');
   await editor.getByRole('button', { name: 'Save proposal' }).click();
   await page.getByText('Task saved.', { exact: true }).waitFor();
 
+  await openTaskSection(page, 'Execution controls');
   await page.getByRole('button', { name: 'Admit to Codex queue', exact: true }).click();
   const admission = page.getByRole('form', { name: 'Admit to Codex queue' });
   await admission.getByText('You can queue this Task now. Execution also requires Codex worker access.').waitFor();
@@ -389,10 +418,11 @@ test('owner schedules an engine Task, observes blockers and controls the queue',
   await admission.getByRole('checkbox',{name:'Attest Scoped verification workspace on admission'}).check();
   await admission.getByRole('button', { name: 'Confirm', exact: true }).click();
   await page.getByRole('list', { name: 'Admission blockers' }).getByText(/Canonical prerequisite/).waitFor();
+  await openTaskSection(page, 'Dependencies');
   const capability=page.getByRole('list',{name:'Required capabilities'});
   await capability.getByText(/Owner attested/).waitFor();
   await capability.getByText('satisfied',{exact:true}).waitFor();
-  const id = new URL(page.url()).hash.split('/').at(-1);
+  const id = new URL(page.url()).hash.split('?')[0].split('/').at(-1);
   let detail = await send({ op: 'get', task_id: id });
   assert.deepEqual(detail.task.requirements,[{kind:'artifact',uri:'private-artifact:scope-input'}]);
   assert.deepEqual(detail.task.deliverables,['Schedule verification receipt']);
@@ -402,10 +432,12 @@ test('owner schedules an engine Task, observes blockers and controls the queue',
   assert.equal(detail.lifecycle.max_attempt_minutes,7);
   assert.equal(detail.lifecycle.start_at, await page.evaluate(() => new Date('2050-01-01T13:00').getTime()));
 
+  await openTaskSection(page, 'Specification');
   const admittedEditor = page.getByRole('form', { name: 'Edit Task specification' });
   await admittedEditor.getByLabel('Task title').fill('Canonical schedule amended after admission');
   await admittedEditor.getByRole('button', { name: 'Save Task revision' }).click();
   await admittedEditor.getByText('Task saved.', { exact: true }).waitFor();
+  await openTaskSection(page, 'Execution controls');
   await page.getByRole('button', { name: 'Add owner instructions', exact: true }).click();
   const addendum = page.getByRole('form', { name: 'Add owner instructions' });
   await addendum.getByLabel('Supplemental instructions').fill('Keep the schedule receipt with the candidate.');
@@ -442,7 +474,7 @@ test('owner schedules an engine Task, observes blockers and controls the queue',
     title: 'Candidate review verification', objective: 'Verify real worker lifecycle transitions and owner review from the front end.',
     primary: 'integration', profile_id: 'integration', criteria: ['Review the candidate result'],
   } });
-  await page.goto(origin + '/?verification=' + namespace + '#tasks/' + execution.task.id);
+  await page.goto(origin + '/?verification=' + namespace + '#tasks/' + execution.task.id + '?section=execution');
   await page.reload();
   await page.getByRole('button', { name: 'Admit to Codex queue', exact: true }).click();
   await page.getByRole('form', { name: 'Admit to Codex queue' }).getByRole('button', { name: 'Confirm' }).click();
@@ -463,6 +495,7 @@ test('owner schedules an engine Task, observes blockers and controls the queue',
     await executor({op:'report',task_id:execution.task.id,operation_id:crypto.randomUUID(),
       attempt_id:claim.attempt.id,lease:claim.lease,report:{type:'heartbeat'}});
     await page.clock.fastForward(6_000);
+    await openTaskSection(page, 'Activity');
     const heartbeat=page.getByRole('group',{name:'Executor heartbeat'});
     await heartbeat.getByText('Heartbeat received',{exact:true}).waitFor({timeout:8_000});
     assert.equal(await page.getByRole('region',{name:'Task timeline'}).getByRole('button',{name:/Executor heartbeat/}).count(),0);
@@ -492,6 +525,7 @@ test('owner schedules an engine Task, observes blockers and controls the queue',
     assert.equal(await git('show', candidate + ':artifact.txt'), execution.task.id);
     assert.equal(await git('status', '--porcelain'), '');
     await page.clock.fastForward(6_000);
+    await openTaskSection(page, 'Execution controls');
     await page.getByRole('button',{name:'Record owner acceptance',exact:true}).waitFor({timeout:8_000});
   } finally {
     unblockFeed();
@@ -541,27 +575,32 @@ test('owner schedules an engine Task, observes blockers and controls the queue',
   });
   assert.ok(synced.ok,synced.ok?'':await synced.text());
   const evidence = page.getByRole('region', { name: 'Execution and delivery evidence' });
+  await openTaskSection(page, 'Attempts');
   const attemptPanel=page.locator('#task-attempts');
   await attemptPanel.getByText('Candidate revision',{exact:true}).waitFor();
   await attemptPanel.getByText('Last lease deadline',{exact:true}).waitFor();
   await attemptPanel.getByText('Last successful lease renewal',{exact:true}).waitFor();
-  const reviewed = evidence.getByText('Review the candidate result',{exact:true});
-  await reviewed.waitFor();
-  assert.equal(await evidence.getByText(candidate,{exact:true}).count(),1);
   assert.equal(await attemptPanel.getByText(candidate,{exact:true}).count(),1);
   await attemptPanel.getByText('Candidate submitted for review',{exact:true}).waitFor();
   await attemptPanel.getByText('Owner accepted result',{exact:true}).waitFor();
+  await openTaskSection(page, 'Delivery');
+  const reviewed = evidence.getByText('Review the candidate result',{exact:true});
+  await reviewed.waitFor();
+  assert.equal(await evidence.getByText(candidate,{exact:true}).count(),1);
+  await openTaskSection(page, 'Acceptance & evidence');
   const ownerNotes=page.getByRole('region',{name:'Owner review receipts'});
   await ownerNotes.getByText('Checked the candidate.',{exact:false}).waitFor();
   assert.equal(await ownerNotes.getByRole('link',{name:'https://example.test/reviewed-artifact'}).getAttribute('href'),'https://example.test/reviewed-artifact');
   await page.getByText('Implementation complete',{exact:true}).waitFor();
+  await openTaskSection(page, 'Overview');
   await page.getByText('Merge not requested',{exact:true}).waitFor();
+  await openTaskSection(page, 'Acceptance & evidence');
   assert.equal(await page.getByRole('link',{name:'Open in Codex',exact:true}).getAttribute('href'),'codex://threads/'+conversationId);
   const matrix=page.getByRole('region',{name:'Task acceptance criteria'});
   await matrix.getByText('owner accepted',{exact:true}).waitFor();
   assert.equal(await matrix.getByRole('link',{name:'Open evidence artifact'}).count(),0);
-  assert.equal(await page.evaluate(()=>Boolean(document.querySelector('#task-controls')?.compareDocumentPosition(
-    document.querySelector('#task-timeline'))&Node.DOCUMENT_POSITION_FOLLOWING)),true);
+  assert.equal(await page.locator('#task-controls').isVisible(), false);
+  await openTaskSection(page, 'Execution controls');
   const sessionId = '10000000-0000-4000-8000-000000000002';
   await page.getByRole('button',{name:'Attach evidence link'}).click();
   const sessionLink = page.getByRole('form',{name:'Attach evidence link'});
@@ -569,7 +608,14 @@ test('owner schedules an engine Task, observes blockers and controls the queue',
   await sessionLink.getByLabel('Evidence URL').fill('https://chatgpt.com/c/' + sessionId);
   await sessionLink.getByLabel('Revision').fill(candidate);
   await sessionLink.getByRole('button',{name:'Confirm'}).click();
+  await openTaskSection(page, 'Delivery');
   await evidence.getByRole('link',{name:'executor session',exact:true}).waitFor();
+  await openTaskSection(page, 'Activity');
+  await page.waitForFunction(()=>document.activeElement?.textContent==='Task Timeline');
+  const liveTools=page.locator('.task-live-tools');
+  await liveTools.getByRole('button',{name:'Pause following',exact:true}).click();
+  const pinnedEvent=page.locator('#task-timeline-details h3');
+  const pinnedEventTitle=await pinnedEvent.textContent();
   const telemetryHeaders = { 'x-observatory-verification': namespace };
   const overview = await page.request.get(origin + '/api/overview', { headers: telemetryHeaders });
   const { telemetry_scope: scope } = await overview.json();
@@ -622,10 +668,14 @@ test('owner schedules an engine Task, observes blockers and controls the queue',
   await page.route(overviewRoute,staleGitHub);
   page.on('request',rememberRefresh);
   await page.clock.fastForward(31_000);
-  const jump=page.getByRole('navigation',{name:'Jump to Task section'});
-  await jump.getByRole('button',{name:'Timeline',exact:true}).click();
-  await page.waitForFunction(()=>document.activeElement?.textContent==='Task Timeline');
+  await openTaskSection(page, 'Activity');
   const timeline=page.getByRole('region',{name:'Task timeline'});
+  await liveTools.getByRole('status').filter({hasText:/[1-9][0-9]* new events?/}).waitFor();
+  assert.equal(await pinnedEvent.textContent(),pinnedEventTitle);
+  assert.equal(await page.evaluate(()=>document.activeElement?.textContent),'Follow latest');
+  await liveTools.getByRole('button',{name:'Follow latest',exact:true}).click();
+  assert.equal(await liveTools.getByRole('status').count(),0);
+  await timeline.getByText('Activity source coverage',{exact:true}).click();
   await timeline.getByText('Formal Task Engine attempts',{exact:true}).waitFor();
   await timeline.getByText('Known executor sessions',{exact:true}).waitFor();
   const search=timeline.getByRole('searchbox',{name:'Search timeline'});
@@ -655,14 +705,20 @@ test('owner schedules an engine Task, observes blockers and controls the queue',
   assert.equal(await receiptDetail.getByText(traceReceivedAt,{exact:true}).count(), 1);
   assert.equal(await receiptDetail.locator('time').getAttribute('datetime'), '2026-01-01T08:00:00.000Z');
   await timeline.getByText(/First-receipt timestamps are available for 7 of 7 journal events/).waitFor();
+  await openTaskSection(page, 'Acceptance & evidence');
   const reportedEvidence=page.locator('#task-evidence').getByRole('region',{name:'Reported verification activity'});
   await reportedEvidence.getByText(/Reported deployment validation · succeeded/).click();
   await reportedEvidence.getByText('Reported by the source journal',{exact:true}).waitFor();
   await reportedEvidence.getByText(traceReceivedAt,{exact:true}).waitFor();
+  await page.goto(origin+'/?verification='+namespace+taskEvidenceHref(execution.task.id,benchmarkRecord.id));
+  await page.waitForFunction(id=>document.activeElement?.id==='task-evidence-'+id,benchmarkRecord.id);
+  await page.goBack();
   page.off('request',rememberRefresh);
   await page.unroute(overviewRoute,staleGitHub);
   assert.ok(lateRefreshes.length>0);
   assert.ok(lateRefreshes.every(preference=>preference==='cached'));
+  await openTaskSection(page, 'Activity');
+  assert.equal(await search.inputValue(), 'fixture-receipt-trace');
   await search.clear();
   await timeline.getByRole('button',{name:/Task marked complete/}).waitFor();
   const earlier = timeline.getByRole('button',{name:'Show earlier events'});
@@ -676,6 +732,7 @@ test('owner schedules an engine Task, observes blockers and controls the queue',
   assert.ok((await selected.innerText()).includes('Attempt ID'));
   await selected.getByRole('button',{name:'Open attempt details'}).click();
   await page.waitForFunction(()=>document.activeElement?.textContent==='Attempt 1');
+  await openTaskSection(page, 'Execution controls');
   await page.getByRole('button',{name:'Attach evidence link'}).click();
   const association=page.getByRole('form',{name:'Attach evidence link'});
   const observedAt = new Date().toISOString();
@@ -691,10 +748,12 @@ test('owner schedules an engine Task, observes blockers and controls the queue',
   await association.getByLabel('Reference type').selectOption('pull_request');
   await association.getByLabel('Evidence URL').fill('https://github.com/Kgray44/Aetherwake/pull/319');
   await association.getByRole('button',{name:'Confirm'}).click();
+  await openTaskSection(page, 'Delivery');
   const pull=evidence.getByRole('link',{name:'pull request',exact:true});
   await pull.waitFor();
   assert.equal(await pull.getAttribute('href'),'#pull-requests/319');
   assert.equal(await pull.getAttribute('target'),null);
+  await openTaskSection(page, 'Execution controls');
   await page.getByRole('button',{name:'Attach evidence link'}).click();
   await seedGithubDetail('runs:5321',{
     kind:'run',id:5321,title:'Engineering validation',head:{sha:candidate},attempt:2,
@@ -705,9 +764,11 @@ test('owner schedules an engine Task, observes blockers and controls the queue',
   await association.getByLabel('Reference type').selectOption('ci_run');
   await association.getByLabel('Evidence URL').fill('https://github.com/Kgray44/Aetherwake/actions/runs/5321');
   await association.getByRole('button',{name:'Confirm'}).click();
+  await openTaskSection(page, 'Delivery');
   const run=evidence.getByRole('link',{name:'ci run',exact:true});
   await run.waitFor();
   assert.equal(await run.getAttribute('href'),'#ci-runs/5321');
+  await openTaskSection(page, 'Activity');
   await timeline.getByRole('button',{name:'Engineering',exact:true}).click();
   await timeline.getByRole('button',{name:/Review submitted on pull request #319/}).waitFor();
   await timeline.getByRole('button',{name:/Pull request #319 merged/}).click();
@@ -722,6 +783,7 @@ test('owner schedules an engine Task, observes blockers and controls the queue',
   await timeline.getByRole('button',{name:/CI job finished.*Observatory browser tests/}).click();
   await timeline.getByText('Job ID',{exact:true}).waitFor();
   await timeline.getByRole('button',{name:'All',exact:true}).click();
+  await openTaskSection(page, 'Execution controls');
   const actionCard = page.getByRole('button',{name:'Attach evidence link'});
   await actionCard.hover();
   assert.equal(await actionCard.evaluate(el => getComputedStyle(el).transform), 'none');
@@ -734,6 +796,7 @@ test('owner schedules an engine Task, observes blockers and controls the queue',
     return node && Math.abs(new DOMMatrix(getComputedStyle(node).transform).m42 + 1) < .05;
   });
   await page.setViewportSize({width:1440,height:660});
+  await openTaskSection(page, 'Activity');
   const hoverRow=timeline.getByRole('button',{name:/Task created/});
   if (!(await hoverRow.count())) await timeline.getByRole('button',{name:'Show earlier events'}).click();
   await hoverRow.hover();
@@ -751,13 +814,13 @@ test('owner schedules an engine Task, observes blockers and controls the queue',
     const rail=document.querySelector('#task-timeline-details');
     const originalTop=grid.getBoundingClientRect().top+window.scrollY;
     window.scrollTo({top:originalTop+56,behavior:'instant'});
-    return {top:rail.getBoundingClientRect().top,position:getComputedStyle(rail).position,
-      record:getComputedStyle(document.querySelector('.detail-right')).position};
+    return {top:rail.getBoundingClientRect().top,position:getComputedStyle(rail).position};
   });
-  assert.deepEqual({position:sticky.position,record:sticky.record},{position:'sticky',record:'sticky'});
+  assert.equal(sticky.position,'sticky');
   assert.ok(Math.abs(sticky.top-16)<3);
   await page.setViewportSize({width:820,height:620});
   assert.equal(await page.locator('#task-timeline-details').evaluate(node=>getComputedStyle(node).position),'static');
+  await openTaskSection(page, 'Telemetry');
   const telemetry = page.getByRole('region',{name:'Task telemetry'});
   await telemetry.getByRole('heading',{name:'Time by phase'}).waitFor();
   await telemetry.getByRole('heading',{name:'Observed Task token usage'}).waitFor();
@@ -827,19 +890,25 @@ test('owner schedules an engine Task, observes blockers and controls the queue',
   const report=Buffer.concat(chunks);
   assert.equal(report.subarray(0,5).toString(),'%PDF-');
   assert.match(report.toString('latin1'),/\/Outlines\s+\d+\s+0\s+R/);
+  await openTaskSection(page, 'Execution controls');
   await page.getByRole('button',{name:'Archive Task'}).click();
   await page.getByRole('form',{name:'Archive Task'}).getByRole('button',{name:'Confirm'}).click();
   await page.getByText(/Task archived · Owner accepted/).waitFor();
+  await openTaskSection(page, 'Acceptance & evidence');
   await matrix.getByText('owner accepted',{exact:true}).waitFor();
+  await openTaskSection(page, 'Execution controls');
   await page.getByRole('button',{name:'Reopen with feedback'}).click();
   const feedback=page.getByRole('form',{name:'Reopen with feedback'});
   await feedback.getByLabel('Feedback for the next attempt').fill('Include the second verification result.');
   await feedback.getByRole('button',{name:'Confirm'}).click();
   await page.getByText(/Stored state queued/).waitFor();
+  await openTaskSection(page, 'Acceptance & evidence');
   await matrix.getByText('unverified',{exact:true}).waitFor();
+  await openTaskSection(page, 'Activity');
   await timeline.getByRole('button',{name:'Audit',exact:true}).click();
   await timeline.getByRole('button',{name:/Task reopened with feedback/}).click();
-  await selected.getByText('Include the second verification result.').waitFor();
+  await selected.getByText('Include the second verification result.',{exact:true}).waitFor();
+  await openTaskSection(page, 'Delivery');
   await pull.click();
   await page.waitForURL(url => url.hash === '#pull-requests/319');
   await page.getByRole('heading',{name:'Pull request',exact:true}).waitFor();
@@ -848,13 +917,15 @@ test('owner schedules an engine Task, observes blockers and controls the queue',
   await page.waitForURL(url=>url.hash==='#ci-runs/5321');
   await page.getByRole('heading',{name:'CI run',exact:true}).waitFor();
   await page.getByRole('button',{name:'Overview',exact:true}).click();
-  const overviewCard = page.locator('.metric').filter({hasText:'Registered tasks'});
+  const overviewCard = page.getByRole('region',{name:'Current engineering operations'})
+    .getByRole('link',{name:/Queued or paused/});
+  const resting = await overviewCard.evaluate(node=>getComputedStyle(node).backgroundColor);
   await overviewCard.hover();
-  await page.waitForFunction(() => {
-    const node = document.querySelector('.metric:hover');
-    return node && Math.abs(new DOMMatrix(getComputedStyle(node).transform).m42 + 1) < .05;
-  });
-  await page.getByRole('link',{name:/queued, scheduled, or paused Tasks/}).click();
+  await page.waitForFunction(background=>{
+    const node=document.querySelector('.ecc-operation-metric:hover');
+    return node&&getComputedStyle(node).backgroundColor!==background;
+  },resting);
+  await overviewCard.click();
   await page.waitForURL(url=>url.hash==='#tasks?work=waiting');
   const workViews=page.getByRole('navigation',{name:'Task activity views'});
   const waitingView=workViews.getByRole('link',{name:/Queued or paused/});
@@ -866,6 +937,7 @@ test('owner schedules an engine Task, observes blockers and controls the queue',
   assert.equal(await waitingView.getAttribute('aria-current'),'page');
   await page.getByRole('link',{name:/Candidate review verification.*Manage/}).waitFor();
   await page.getByRole('button',{name:'Engineering analytics',exact:true}).click();
+  await page.getByRole('navigation',{name:'Analytics domains'}).getByRole('button',{name:'Usage & cost'}).click();
   await page.getByRole('heading',{name:'Codex token accounting',exact:true}).waitFor();
   const attemptTotal=page.locator('.analytics-counts > div').filter({hasText:'Input and output from final receipts'});
   await attemptTotal.getByText('90',{exact:true}).waitFor();
@@ -963,6 +1035,7 @@ test('live Task profile edits the four saved repository delivery switches', {tim
   t.after(()=>browser.close());
   const page=await browser.newPage({viewport:{width:390,height:844},reducedMotion:'reduce'});
   await page.goto(origin+'/#tasks/'+task.id);
+  await page.getByRole('navigation',{name:'Task sections'}).getByRole('link',{name:'Delivery',exact:true}).click();
   const section=page.locator('#task-delivery');
   await section.getByText('Showing saved repository settings.',{exact:true}).waitFor({timeout:8_000});
   assert.equal(await section.getByRole('switch').count(),4);

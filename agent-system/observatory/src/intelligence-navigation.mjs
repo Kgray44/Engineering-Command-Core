@@ -1,3 +1,5 @@
+import { taskSectionHref } from './task-workspace.mjs';
+
 const ask = (label, question) => ({label, question});
 const focus = (label, target, question) => ({label, target, question});
 const link = (label, href) => ({label, href});
@@ -29,7 +31,7 @@ const commands = {
 };
 
 export function intelligenceActions({
-  page,demo=false,projectId,githubKind,githubId,lessonId,settingsSection,settingsHref='#intelligence',
+  page,demo=false,projectId,githubKind,githubId,lessonId,taskId,settingsSection,settingsHref='#intelligence',
 }) {
   if (demo) return [];
   if (page==='projects') return projectId ? [
@@ -48,6 +50,8 @@ export function intelligenceActions({
     focus('Search lessons','intelligence-memory-search'),
     focus('Propose a lesson','intelligence-memory-propose'),
   ];
+  if (page==='detail'&&taskId) return commands.detail.map((action,index) =>
+    ({...action, route:taskSectionHref(taskId,index===0?'execution':'delivery')}));
   if (page==='settings') return settingsSection==='intelligence' ? commands.intelligence : [link('Intelligence settings',settingsHref)];
   return Object.hasOwn(commands,page)?commands[page]:[];
 }

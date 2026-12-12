@@ -30,7 +30,7 @@ function forwardHeaders(request) {
 }
 
 function serviceRequest(url, request, headers) {
-  return new Request(url, { method: request.method, headers,
+  return new Request(url, { method: request.method, headers, signal: request.signal,
     ...(request.body ? { body: request.body, duplex: 'half' } : {}) });
 }
 
@@ -94,7 +94,7 @@ export function createSitesStage({ role, applications, portfolio = { id: 'engine
       aetherwake.origin === voyagewright.origin) throw Error('Two distinct private ChatGPT Sites are required');
   const isEngine = role === 'aetherwake';
   const site = isEngine ? aetherwake : voyagewright;
-  const core = isEngine ? createCommandCore({ ...options, applications, portfolio, fetcher,
+  const core = isEngine ? createCommandCore({ ...options, applications, portfolio, fetcher, connectorApplication: aetherwake.id,
     trustedIdentity: (_request, _env, context) => context?.visitor ? owner : null,
     trustedWorkerIngress: (_request, _env, context) => context?.worker === true,
   }) : null;
@@ -122,7 +122,7 @@ export function createSitesStage({ role, applications, portfolio = { id: 'engine
           headers.set(key, value);
         }
         const forwarded = serviceRequest(target, request, headers);
-        return await fetchBridge(fetcher, 'canonical frontend', forwarded, { signal: AbortSignal.timeout(25_000) });
+        return await fetchBridge(fetcher, 'canonical frontend', forwarded, { signal: AbortSignal.any([request.signal, AbortSignal.timeout(25_000)]) });
       }
       let effective = request;
       const worker = url.pathname === '/worker/mcp' && !user;

@@ -48,7 +48,7 @@ export function DeliveryPolicyPreview({request}) {
   const automaticPR=settings?.auto_pr&&policy.capabilities.pr;
   return <section className="notice task-delivery-defaults" aria-label="Delivery defaults">
     <strong>Delivery defaults</strong>
-    <a href="#merge" target="_blank" rel="noreferrer" aria-label="Delivery settings (opens in a new tab)">Delivery settings ↗</a>
+    <a href="#merge?view=settings" target="_blank" rel="noreferrer" aria-label="Delivery settings (opens in a new tab)">Delivery settings ↗</a>
     {!policy ? <p role="status">{unavailable?'Delivery policy unavailable.':'Loading delivery policy…'}</p> : <>
       <p>{policy.version?'Inherits saved repository settings.':'Inherits repository defaults.'}
         {' '}{automaticPR ? (settings.pre_pr_completion_check?'Eligible Tasks with an active publication grant get a focused completion check before their pull request.':
@@ -96,18 +96,18 @@ export function DeliverySettings({request}) {
     finally { setBusy(false); }
   }
   const dirty=fields.some(([key])=>draft?.[key]!==data?.settings?.[key]);
-  return <form className="notice delivery-settings" onSubmit={save}>
+  return <form className="panel delivery-settings ops-settings-panel" onSubmit={save}>
     <fieldset disabled={busy||!draft}>
       <legend>Task delivery defaults</legend>
       <p>These settings apply to the whole repository, not just this Task. Required review and repository protections still apply.</p>
       <p role="status">{data?(data.version?'Showing saved repository settings.':'Showing defaults; no settings have been saved.'):
         (busy?'Loading delivery settings…':'Delivery settings unavailable.')}</p>
       {draft&&fields.map(([key,capability,label,description])=>
-        <div key={key} className="delivery-setting">
+        <div key={key} className="delivery-setting ops-setting-row">
           <label>
             <input type="checkbox" role="switch" checked={draft[key]}
               onChange={event=>setDraft({...draft,[key]:event.target.checked})}/>
-            {' '}{label}
+            {label}
           </label>
           <p>{description} {capability&&data&&!data.capabilities?.[capability]&&'Repository authority is not configured.'}</p>
         </div>

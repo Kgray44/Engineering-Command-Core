@@ -4,6 +4,7 @@ import { Save } from 'lucide-react';
 import { proposalChecks } from '../intake.mjs';
 import { PrerequisiteChecks } from './task-workspace.jsx';
 import { TaskScopeFields } from './task-scope.jsx';
+import { TaskPrerequisitePicker } from './task-authoring.jsx';
 import { dependencyGraph } from './task-workspace.mjs';
 
 const editorVersion = control => control.lifecycle
@@ -152,7 +153,9 @@ export function ProposalControls({ task, control, tasks, classes, headers, readF
           <label>Category <select name="primary" defaultValue={stored.classification.primary}>{classes.map(value => <option key={value}>{value}</option>)}</select></label>
           <label>Priority <select name="priority" defaultValue={snapshot.priority}>{['low', 'normal', 'high', 'urgent'].map(value => <option key={value}>{value}</option>)}</select></label>
         </div>
-        <label>Prerequisite Task IDs <input name="dependencies" readOnly={Boolean(control.lifecycle?.executor)} defaultValue={stored.prerequisites.task_ids.join(', ')}/></label>
+        <TaskPrerequisitePicker tasks={tasks} currentTaskId={task.id} label="Prerequisite Task IDs"
+          readOnly={Boolean(control.lifecycle?.executor)} initialValue={stored.prerequisites.task_ids.join(', ')}
+          onFieldsChange={form=>{setDraft(readFields(form));setSaved('');}}/>
         <label>Required capabilities <input name="capabilities" readOnly={Boolean(control.lifecycle?.executor)} defaultValue={stored.prerequisites.capabilities.join(', ')}/></label>
         <TaskScopeFields task={stored} checks={checks}/>
         <label>Verification profile <input name="profile_id" defaultValue={stored.acceptance.profile_id} required/></label>

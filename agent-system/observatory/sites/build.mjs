@@ -10,8 +10,9 @@ import { fileURLToPath } from 'node:url';
 const here = fileURLToPath(new URL('.', import.meta.url));
 const project = resolve(here, '..');
 const output = resolve(process.argv[2] || join(project, 'dist'));
-const sourceRevision = process.env.OBSERVATORY_SOURCE_REVISION ??
-  execFileSync('git', ['rev-parse', 'HEAD'], { cwd: project, encoding: 'utf8' }).trim();
+const checkoutRevision = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: project, encoding: 'utf8' }).trim();
+const sourceRevision = process.env.OBSERVATORY_SOURCE_REVISION ?? checkoutRevision;
+const siteSourceRevision = process.env.OBSERVATORY_SOURCE_REVISION ? checkoutRevision : null;
 if (!/^[a-f0-9]{40}$/.test(sourceRevision)) throw new Error('An exact source commit is required');
 
 const schema = JSON.parse(await readFile(join(project, '../contracts/v1.schema.json'), 'utf8'));
@@ -60,7 +61,7 @@ try {
         import validateEvent from ${JSON.stringify(join(temporary, 'event-validator.mjs'))};
         import { createCommandCore } from './sites/command-core.mjs';
         import { createSitesStage } from './sites/sites-stage.mjs';
-        const options = { validate, validateEvent, assets: ${JSON.stringify(assets)}, sourceRevision: ${JSON.stringify(sourceRevision)}, intelligencePriceCard: ${JSON.stringify(intelligencePriceCard)} };
+        const options = { validate, validateEvent, assets: ${JSON.stringify(assets)}, sourceRevision: ${JSON.stringify(sourceRevision)}, siteSourceRevision: ${JSON.stringify(siteSourceRevision)}, intelligencePriceCard: ${JSON.stringify(intelligencePriceCard)} };
         const configured = ${JSON.stringify(commandCore)};
         export default ${host === 'sites-stage' ? 'createSitesStage({ ...options, ...configured, role: ' +
           JSON.stringify(stageRole) + ' })' : commandCore ?
