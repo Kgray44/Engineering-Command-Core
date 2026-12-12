@@ -590,15 +590,66 @@ export async function provisionTaskWorkspace({ root, task, attempt, interruptedC
   }
 }
 
+const candidateSteps=Object.freeze({
+  initial_read:'read the candidate checkout',
+  stage:'stage the candidate edits',
+  write_tree:'write the candidate tree',
+  create_commit:'create the candidate checkpoint',
+  publish_ref:'advance the pinned candidate branch',
+  final_read:'read back the saved candidate',
+  checkpoint:'save the candidate checkpoint',
+});
+const storageSteps=Object.freeze({
+  storage_reserve_denied:'Storage reserve denied saving the candidate checkpoint.',
+  storage_guard_timeout:'The storage guard timed out before the candidate checkpoint.',
+  storage_guard_unavailable:'The storage guard could not confirm a safe candidate checkpoint.',
+});
+const candidateFailure=(failure_kind,message)=>({failure:{failure_kind,failure:message}});
+export async function verifyCandidateHandoff({base,branch,hasDeliverables,read,admitStorage,checkpoint}) {
+  let step='initial_read';
+  let candidate;
+  try {
+    candidate=await read();
+    if (candidate.dirty && candidate.branch === branch && candidate.revision === base) {
+      step='storage';
+      await admitStorage();
+      step='checkpoint';
+      await checkpoint(candidate);
+      step='final_read';
+      candidate=await read();
+    }
+  } catch(error) {
+    if(step==='storage')return candidateFailure('storage',
+      (Object.hasOwn(storageSteps,error?.code)?storageSteps[error.code]:'The storage check failed before saving the candidate checkpoint.')+
+      ' Checkout edits were retained.');
+    const operation=Object.hasOwn(candidateSteps,error?.candidateStep)?error.candidateStep:step;
+    const code=error?.exitCode ?? error?.code;
+    const exit=Number.isSafeInteger(code)&&code>0&&code<=255?' (exit '+code+')':'';
+    return candidateFailure('git','Git could not '+candidateSteps[operation]+exit+'. Checkout edits were retained.');
+  }
+  if (candidate?.branch!==branch)
+    return candidateFailure('git','Candidate branch did not match the Task checkout. No candidate was submitted.');
+  if (candidate.dirty)
+    return candidateFailure('checkout','Candidate checkout still has unsaved changes. Files were retained for reconciliation.');
+  if (hasDeliverables&&candidate.revision===base)
+    return candidateFailure('verification','Codex finished without a new revision for the declared deliverables.');
+  return {candidate};
+}
+
 async function checkpointCandidate(workspace, { branch, revision }, task, attempt, linkedCheckout) {
   const noHooks = 'core.hooksPath=' + join(workspace, '.git', 'aads-disabled-hooks-' + randomUUID());
   const writeGit = (...args) => git(workspace, '-c', noHooks, '-c', 'core.fsmonitor=false',
     '-c', 'commit.gpgsign=false', ...args);
-  await writeGit('add', '-A', ...(linkedCheckout ? candidatePathspec : ['--', '.']));
-  const tree = await writeGit('write-tree');
-  const candidate = await writeGit('commit-tree', tree, '-p', revision, '-m',
+  const run=async (candidateStep,...args)=>{
+    try { return await writeGit(...args); }
+    catch (cause) { throw Object.assign(Error('Candidate checkpoint step failed',{cause}),
+      {candidateStep,exitCode:cause?.code}); }
+  };
+  await run('stage','add', '-A', ...(linkedCheckout ? candidatePathspec : ['--', '.']));
+  const tree = await run('write_tree','write-tree');
+  const candidate = await run('create_commit','commit-tree', tree, '-p', revision, '-m',
     'Checkpoint AADS Task ' + task.id + ' attempt ' + attempt.id);
-  await writeGit('update-ref', 'refs/heads/' + branch, candidate, revision);
+  await run('publish_ref','update-ref', 'refs/heads/' + branch, candidate, revision);
 }
 
 export function mergeRepairPrompt(job) {
@@ -1093,9 +1144,12 @@ export async function runClaim({ claim, send, workspace, executable, signal, adm
         throw error;
       }
       if (recovered) identity=await identify(workspace,attempt.revision);
-      if (identity.revision !== attempt.revision || (recovered && identity.branch!==checkpoint.branch) ||
-          ((!attempt.resume_session_id || (attempt.resume_requires_clean && !recovered)) && identity.dirty)) {
-        stop('Workspace must match the attempt revision and cleanliness policy.','verification');
+      if (identity.revision !== attempt.revision || (recovered && identity.branch!==checkpoint.branch)) {
+        stop('Checkout revision or branch did not match the exact Task pin. No checkout was reset.','git');
+        workerSignal.throwIfAborted();
+      }
+      if ((!attempt.resume_session_id || (attempt.resume_requires_clean && !recovered)) && identity.dirty) {
+        stop('Checkout needs reconciliation: the previous attempt left uncommitted changes. The worker retained the files and did not start Codex.','checkout');
         workerSignal.throwIfAborted();
       }
       await checkWorkspaceTelemetryScope(workspace, verificationNamespace ?? undefined);
@@ -1200,31 +1254,24 @@ export async function runClaim({ claim, send, workspace, executable, signal, adm
       await terminal('stopped', checkpoint && checkpoint.branch === identity?.branch ? { revision: checkpoint.revision } : {});
       executionState = 'interrupted';
     } else if (outcome?.ok && !workerSignal.aborted) {
-      let result;
-      let failureKind='verification';
+      let handoff;
       try {
-        result = await measureStage('candidate_git_verification','verification',async () => {
-          let candidate = await identify(workspace, attempt.revision);
-          if (candidate.dirty && candidate.branch === identity.branch && candidate.revision === attempt.revision) {
-            await admitStorage();
-            await checkpointCandidate(workspace, candidate, task, attempt, linkedCheckout);
-            candidate = await identify(workspace, attempt.revision);
-          }
-          return candidate;
+        await measureStage('candidate_git_verification','verification',async()=>{
+          handoff=await verifyCandidateHandoff({
+            base:attempt.revision,branch:identity.branch,hasDeliverables:task.deliverables?.length>0,
+            read:()=>identify(workspace,attempt.revision),admitStorage,
+            checkpoint:candidate=>checkpointCandidate(workspace,candidate,task,attempt,linkedCheckout),
+          });
+          if (handoff.failure) throw Error('Candidate handoff failed');
         });
-      } catch (error) {
-        result = undefined;
-        failureKind=error.code?.startsWith?.('storage_')?'storage':'git';
+      } catch {
+        handoff??=candidateFailure('worker','The worker interrupted candidate handoff. Checkout edits were retained.');
       }
-      const lacksDeliverable=task.deliverables?.length>0&&result?.revision===attempt.revision;
-      if (result && !result.dirty && result.branch === identity.branch && !lacksDeliverable) {
-        await measureStage('candidate_submission','integration',() => terminal('finished', { result: 'candidate', revision: result.revision }));
-        executionState = 'completed';
+      if (handoff.candidate) {
+        await measureStage('candidate_submission','integration',() => terminal('finished', { result:'candidate',revision:handoff.candidate.revision }));
+        executionState='completed';
       } else {
-        await terminal('failed', { failure_kind:failureKind, failure: lacksDeliverable
-          ? 'The executor completed without creating a revision for the declared deliverables.'
-          : failureKind==='storage' ? 'Storage admission failed before the worker could save the candidate.'
-            : 'Candidate workspace did not yield a clean, pinned revision.' });
+        await terminal('failed',handoff.failure);
       }
     } else {
       if (workerSignal.aborted) executionState = 'interrupted';
