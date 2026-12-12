@@ -5,6 +5,7 @@ import { sha256 } from './task-telemetry.mjs';
 import { verifierOperation } from './verifier.mjs';
 import { augmentExecutionClaim } from './execution-claim.mjs';
 import { taskOperation } from './task-engine.mjs';
+import { mcp } from './mcp.mjs';
 
 const task_id = 'task_10000000-0000-4000-8000-000000000001';
 const attempt_id = 'attempt_10000000-0000-4000-8000-000000000002';
@@ -659,4 +660,69 @@ test('live Verifier scheduler consumes only the remaining mixed CI budget and in
   assert.equal(state().state,'verifying');
   assert.equal(state().verifier_repairs.length,1);
   assert.equal(sqlite.prepare('SELECT COUNT(*) AS n FROM integration_runs').get().n,1);
+});
+
+test('idle/proposed claims expose only a bounded phase and safe provider class on storage failure',async t=>{
+  const {run,db,sqlite,engine}=fixture(t);
+  sqlite.prepare('UPDATE proposals SET engine=?,version=2 WHERE task_id=?').run(JSON.stringify({...engine,state:'proposed',
+    attempts:[],event:{operation_id:crypto.randomUUID()}}),task_id);
+  assert.equal((await run({op:'policy',task_id,mode:'independent',expires_at:20_000},'owner',1000,
+    {reviewDeliveryAccess:stagedAccess})).status,200);
+  const options={reviewDeliveryAccess:stagedAccess,taskValidate:()=>true};
+  const msg={op:'claim',receipt:crypto.randomUUID(),worker_id:crypto.randomUUID(),supports_custody:true,
+    supports_completion_review:true,supports_staged_reviews:true,supports_delivery_generations:true};
+  assert.deepEqual(await run(msg,'worker',1000,options),{status:200,body:{claim:null}});
+  for(const [needle,phase] of [["SET interrupted_at=?",'expired_sweep'],["SELECT p.task_id,p.engine FROM verifier_policies",'eligible_list'],["SET state='active',receipt=?",'queue_reservation']]){
+    let hit=0;
+    const failing={prepare(sql){
+      if(sql.includes(needle)){
+        hit++;
+        // A real SQLite compilation error includes identifiers that must not be exposed.
+        return db.prepare('SELECT * FROM secret_fixture_identifier');
+      }
+      return db.prepare(sql);
+    }};
+    const result=await run(msg,'worker',1000,{...options,db:failing});
+    assert.equal(hit,1);
+    assert.deepEqual(result,{status:409,body:{error:'Verifier claim deferred by storage diagnostics',phase,
+      storage_class:'schema_unavailable',retryable:false}});
+    assert.doesNotMatch(JSON.stringify(result),/secret_fixture_identifier|SELECT|UPDATE/);
+  }
+  const failing={prepare(sql){
+    if(sql.includes("SELECT p.task_id,p.engine FROM verifier_policies"))
+      throw Object.assign(Error('opaque provider error; confidential SQL not returned'),{code:'D1_ERROR'});
+    return db.prepare(sql);
+  }};
+  const response=await mcp(new Request('https://site.fixture/mcp',{method:'POST',headers:{
+    'content-type':'application/json','oai-authenticated-user-id':'owner'},
+    body:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'verifier_v1',arguments:{request:msg,verifier_key:'a'.repeat(64)}}}),
+  }),{DB:failing,OBSERVATORY_TASK_ENGINE_OWNER_ID:'owner',OBSERVATORY_VERIFIER_WORKER_KEY:'a'.repeat(64)},
+  {application:{repository},validate:()=>true});
+  const {result}=await response.json();
+  assert.equal(result.isError,true);
+  assert.deepEqual(result.structuredContent,{status:409,error:'Verifier claim deferred by storage diagnostics',
+    phase:'eligible_list',storage_class:'unclassified',retryable:false});
+  assert.doesNotMatch(JSON.stringify(result),/confidential|opaque|D1_ERROR/);
+  assert.equal(sqlite.prepare('SELECT count(*) n FROM verifier_reviews').get().n,0);
+});
+
+test('a transient claim readback failure does not destroy or consume a second indexed lease', async t=>{
+  const {run,db,sqlite}=fixture(t);
+  assert.equal((await run({op:'enroll',task_id,attempt_id,revision})).status,200);
+  const req={op:'claim',receipt:crypto.randomUUID(),worker_id:crypto.randomUUID()};
+  let reservations=0;
+  const failing={prepare(sql){
+    if(sql.includes("SET state='active',receipt=?"))reservations++;
+    if(sql.includes('AND receipt=?')&&sql.startsWith('SELECT')&&reservations>0)
+      throw Object.assign(Error('opaque D1 transport details'),{code:'SQLITE_BUSY'});
+    return db.prepare(sql);
+  }};
+  const result=await run(req,'worker',1000,{db:failing});
+  assert.deepEqual(result,{status:503,body:{error:'Verifier claim deferred by storage diagnostics',
+    phase:'claim_readback',storage_class:'database_busy',retryable:true}});
+  const count=()=>sqlite.prepare('SELECT count(*) n FROM verifier_reviews WHERE receipt=?').get(req.receipt).n;
+  assert.equal(count(),1);
+  const replay=await run(req,'worker',1000);
+  assert.equal(replay.status,200);assert.equal(replay.body.claim.task_id,task_id);
+  assert.equal(count(),1);
 });
