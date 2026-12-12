@@ -166,30 +166,33 @@ async function sourceIdentity({sourceRoot,claim,repository,git,registryPath}) {
   return {objects,revision,partial};
 }
 
-function repairHistory(claim) {
-  if(claim.ci_source_repair===undefined) {
-    const anchor=claim.published_binding?.head_sha;
-    if(!anchor||anchor===claim.revision||anchor===claim.base_revision)return {};
-    if(!sha.test(anchor)||claim.purpose!=='full')throw Error('Verifier published ancestry is invalid');
-    const original=claim.task_base_revision??anchor;
-    if(!sha.test(original))throw Error('Verifier Task baseline is invalid');
-    return {history_base_revision:original,pr_anchor_revision:anchor};
-  }
+function custodyHistory(claim) {
   const {task_base_revision:original}=claim;
-  const failed=claim.ci_source_repair?.revision;
-  if(![original,failed].every(value=>sha.test(value??'')) || failed===claim.revision)
-    throw Error('Verifier native repair ancestry is invalid');
-  return {history_base_revision:original,ci_failed_revision:failed};
+  const exact=value=>typeof value==='string' && sha.test(value);
+  if(original!==undefined && (!exact(original)||original===claim.revision))
+    throw Error('Verifier Task baseline ancestry is invalid');
+  if(claim.ci_source_repair!==undefined) {
+    const failed=claim.ci_source_repair?.revision;
+    if(!exact(original)||!exact(failed)||failed===claim.revision)
+      throw Error('Verifier native repair ancestry is invalid');
+    return {history_base_revision:original,ci_failed_revision:failed};
+  }
+  const anchor=claim.published_binding?.head_sha;
+  if(anchor!==undefined&&anchor!==claim.revision&&anchor!==claim.base_revision) {
+    if(!exact(anchor)||claim.purpose!=='full')throw Error('Verifier published ancestry is invalid');
+    return {history_base_revision:original??anchor,pr_anchor_revision:anchor};
+  }
+  return original!==undefined && original!==claim.base_revision ? {history_base_revision:original} : {};
 }
 
 async function verifyHistory(git,cwd,identity) {
-  await git(cwd,['merge-base','--is-ancestor',identity.base_revision,identity.revision]);
-  if(identity.history_base_revision) {
-    const anchor=identity.ci_failed_revision??identity.pr_anchor_revision;
-    if(!sha.test(anchor??''))throw Error('Verifier historical anchor missing');
-    await git(cwd,['merge-base','--is-ancestor',identity.history_base_revision,anchor]);
-    await git(cwd,['merge-base','--is-ancestor',anchor,identity.base_revision]);
+  const {base_revision:base,revision,history_base_revision:original,ci_failed_revision,pr_anchor_revision}=identity;
+  const anchor=ci_failed_revision??pr_anchor_revision;
+  if(original!==undefined) {
+    await git(cwd,['merge-base','--is-ancestor',original,anchor??base]);
+    if(anchor!==undefined) await git(cwd,['merge-base','--is-ancestor',anchor,base]);
   }
+  await git(cwd,['merge-base','--is-ancestor',base,revision]);
 }
 
 async function planSnapshot(git,capsule,claim,seal) {
@@ -257,10 +260,10 @@ export async function readVerifierDeliveryObjects({targetRoot,application,reposi
   const cwd=await safeDir(join(home,'checkout'));
   const gitDir=await safeDir(join(cwd,'.git'));
   const boundary=prior.history_base_revision??claim.base_revision;
-  if(!sha.test(boundary) || (prior.history_base_revision!==undefined && !sha.test(prior.ci_failed_revision??prior.pr_anchor_revision??'')) ||
+  const anchor=prior.ci_failed_revision??prior.pr_anchor_revision;
+  if(!sha.test(boundary) || (prior.history_base_revision!==undefined && (typeof prior.history_base_revision!=='string'||boundary===claim.revision)) ||
       (prior.ci_failed_revision!==undefined&&prior.pr_anchor_revision!==undefined) ||
-      (prior.pr_anchor_revision!==undefined&&!sha.test(prior.pr_anchor_revision)) ||
-      (prior.history_base_revision===undefined && (prior.ci_failed_revision!==undefined||prior.pr_anchor_revision!==undefined)) ||
+      (anchor!==undefined&&(prior.history_base_revision===undefined||typeof anchor!=='string'||!sha.test(anchor)||anchor===claim.revision)) ||
       await metadata(join(gitDir,'HEAD'),1024)!==claim.revision||
       await metadata(join(gitDir,'shallow'),4096)!==boundary||
       !await standaloneObjects(gitDir)) throw Error('Verifier delivery requires independent exact Git objects');
@@ -317,7 +320,7 @@ export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim
   const reserve=requiredBytes=>checkStorage({targetRoot,systemDrive,requiredBytes});
   if(!await reserve(0n))return null;
   const seal={application,repository,task_id:claim.task_id,attempt_id:claim.attempt_id,revision:claim.revision,
-    base_revision:claim.base_revision,...repairHistory(claim),tree:claim.tree??null};
+    base_revision:claim.base_revision,...custodyHistory(claim),tree:claim.tree??null};
   const appPath=await makeDir(join(targetRoot,application));
   // A full stack of long identifiers breaks valid Windows Git paths.
   const home=join(appPath,custodyKey(claim));
@@ -327,7 +330,8 @@ export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim
   if(!identity||!enoughTime()) return null;
 
   // Fresh capsule reads only the exact source's object directory, not its config or refs.
-  // Intentionally declare the base shallow in the capsule to bound unrelated history.
+  // Keep one exact shallow boundary: the authorized original Task base when
+  // continuing an earlier candidate, otherwise the immediate patch base.
   const capsule=await mkdtemp(join(appPath,'.transport-'));
   let ownsHome=false,complete=false,interrupted=false;
   try {
