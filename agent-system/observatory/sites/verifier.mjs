@@ -397,10 +397,11 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
             AND v.repository=k.repository AND v.task_id=k.task_id AND v.task_version=p.version AND v.policy_id=k.id
             AND ${reviewPurposeSQL('v')}=CASE
               WHEN json_type(p.engine,'$.delivery_generation_id')='text' THEN 'full'
-              WHEN json_extract(k.configuration,'$.delivery_sequence')='completion_first' AND NOT ${publishedCurrentCandidate}
-              THEN 'completion'
-              WHEN json_extract(k.configuration,'$.delivery_sequence')='pr_first' AND NOT ${publishedCurrentCandidate}
-              THEN 'custody' ELSE 'full' END)
+              WHEN json_extract(k.configuration,'$.delivery_sequence') IN ('completion_first','pr_first')
+                AND NOT ${publishedCurrentCandidate}
+              THEN CASE json_extract(k.configuration,'$.delivery_sequence')
+                WHEN 'completion_first' THEN 'completion' ELSE 'custody' END
+              ELSE 'full' END)
         AND (COALESCE(json_extract(k.configuration,'$.delivery_sequence'),'legacy')<>'pr_first' OR k.task_id=?)
         ORDER BY p.created_at,p.task_id LIMIT 8`,...args,now,prGrant?.task_id??null).all();
       phase='eligible_enroll';
