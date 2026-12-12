@@ -7,6 +7,7 @@ import { planningRepository } from '../src/planning-source.mjs';
 import { AUTH_REASON, capture, githubReader, isRevision, runItems } from './github.mjs';
 import { redactText } from './intelligence/security.mjs';
 import { verifierQuery } from './verifier-queries.mjs';
+import { executionText } from './execution-ci-evidence.mjs';
 import { activeRepair } from './source-repair.mjs';
 import { taskHref } from '../src/task-workspace.mjs';
 import { verifierRunHref } from '../src/verifier-routes.mjs';
@@ -23,6 +24,11 @@ const visibleGitHub=group=>['available','stale'].includes(group?.status)?group.i
 const currentKinds=new Set(['blocked','failed','owner','repairing','security','authorization','policy']);
 const wideList=(list,count=MAX_RECORDS)=>list.slice(0,count);
 const safeJson=value=>JSON.parse(value??'null');
+const recurringEvidenceText=value=>{
+  if (typeof value!=='string' || value.length>4000) return '';
+  const text=executionText(value,4000).replace(/\s+/g,' ').trim();
+  return /\[(?:redacted|[^\]]*withheld[^\]]*)\]/i.test(text)?'':text;
+};
 const projectWords=value=>' '+String(value??'').toLowerCase().replace(/[^\p{L}\p{N}]+/gu,' ').trim()+' ';
 const taskPriority={blocked:5,verifying:4,running:3,failed:2,ready:1};
 
@@ -431,19 +437,42 @@ export function commandReads({db,scope,changes,fetcher,readToken,signal,memorySe
       }).filter(entry=>entry.score).sort((a,b)=>b.score-a.score).map(entry=>entry.task),8);
     },
     'verification-patterns':async()=>{
-      const rows=await all("SELECT id,task_id,revision,json_extract(report,'$.criteria') AS criteria FROM verifier_reviews WHERE owner_id=? AND namespace=? AND repository=? AND state IN ('repair-required','rejected') AND COALESCE(json_extract(snapshot,'$.purpose'),'full')='full' ORDER BY updated_at DESC LIMIT 40",repository);
+      const rows=await all(`SELECT id,task_id,revision,COALESCE(completed_at,updated_at) AS observed_at,
+        json_extract(report,'$.criteria') AS outcomes,json_extract(snapshot,'$.criteria') AS criteria
+        FROM verifier_reviews WHERE owner_id=? AND namespace=? AND repository=?
+          AND state IN ('repair-required','rejected') AND cancelled_at IS NULL AND diagnostic_request_id IS NULL
+          AND COALESCE(json_extract(snapshot,'$.purpose'),'full')='full'
+        ORDER BY observed_at DESC,id LIMIT 40`,repository);
       const groups=new Map();
-      for (const row of rows) for (const item of (safeJson(row.criteria)??[]).filter(criterion=>criterion.status==='failed')) {
-        const criterion=bounded(item.id,80);
-        if(!criterion) continue;
-        const group=groups.get(criterion)??{criterion,reviews:[],tasks:new Set()};
-        if(!group.reviews.some(review=>review.id===row.id))group.reviews.push({id:row.id,task_id:row.task_id,revision:row.revision});
-        group.tasks.add(row.task_id);
-        groups.set(criterion,group);
+      for (const row of rows) {
+        const outcomes=safeJson(row.outcomes);
+        const criteria=safeJson(row.criteria);
+        if (!Array.isArray(outcomes) || !Array.isArray(criteria) || !Number.isSafeInteger(row.observed_at) || !isRevision(row.revision)) continue;
+        const observedDate=new Date(row.observed_at);
+        if (!Number.isFinite(+observedDate)) continue;
+        const observedAt=observedDate.toISOString();
+        for (const outcome of outcomes.filter(item=>item?.status==='failed')) {
+          const description=criteria.find(item=>item?.id===outcome.id)?.description;
+          const criterion=recurringEvidenceText(description);
+          const finding=recurringEvidenceText(outcome.finding);
+          if (!criterion || !finding) continue;
+          const key=JSON.stringify([criterion,finding]);
+          const group=groups.get(key)??{criterion,finding,candidates:new Map()};
+          // Keep the earliest receipt in the sample for each unique candidate revision.
+          group.candidates.set(row.revision,{
+            id:row.id,task_id:row.task_id,revision:row.revision,criterion_id:outcome.id,observedAt,
+          });
+          groups.set(key,group);
+        }
       }
-      return [...groups.values()].filter(group=>group.reviews.length>1).sort((a,b)=>b.reviews.length-a.reviews.length)
-        .slice(0,4).map(group=>({criterion:group.criterion,reviews:group.reviews.slice(0,3),outcomes:group.reviews.length,
-          distinctTasks:group.tasks.size,coverage:'Shared failed criterion among up to 40 recent exact reviews.'}));
+      return [...groups.values()].filter(group=>group.candidates.size>1).map(group=>{
+        const reviews=[...group.candidates.values()].sort((a,b)=>b.observedAt.localeCompare(a.observedAt)||a.id.localeCompare(b.id));
+        const distinctTasks=new Set(reviews.map(review=>review.task_id)).size;
+        return {criterion:bounded(group.criterion,220),finding:bounded(group.finding,300),
+          reviews:reviews.slice(0,3),outcomes:reviews.length,distinctTasks,
+          firstObservedAt:reviews.at(-1).observedAt,lastObservedAt:reviews[0].observedAt,
+          coverage:'Matching requirement and reported finding on distinct candidates among up to 40 recent independent reviews. A common cause has not been established.'};
+      }).sort((a,b)=>b.distinctTasks-a.distinctTasks||b.outcomes-a.outcomes||b.lastObservedAt.localeCompare(a.lastObservedAt)).slice(0,4);
     },
     verification:async({id})=>(await verification(id)).map(row=>({...row,href:verifierRunHref(row.id,row.task_id)})),
     'verifier-overview':verifierSummary,

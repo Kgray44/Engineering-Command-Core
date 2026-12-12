@@ -120,6 +120,49 @@ test('owner, partition and verification are bound by the actual Command Core rea
   assert.equal(a.sqlite.prepare('SELECT COUNT(*) AS rows FROM projects').get().rows,1);
 });
 
+test('recurring Verifier evidence requires the same finding and requirement on distinct exact candidates', async t=>{
+  const part=openPartition(':memory:');
+  t.after(()=>part.sqlite.close());
+  applyMigrations(part.sqlite);
+  const repository='fixtures/first';
+  const seed=part.sqlite.prepare('INSERT OR IGNORE INTO proposals(owner_id,namespace,task_id,created_at,record) VALUES (?,?,?,?,?)');
+  const insert=part.sqlite.prepare(`INSERT INTO verifier_reviews
+    (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,state,snapshot,report,updated_at,requested_at,
+     completed_at,diagnostic_request_id)
+    VALUES (?,?,?,?,?,1,?,?,'repair-required',?,?,?,?,?,?)`);
+  const at=Date.parse('2026-12-12T10:00:00Z');
+  const stage=(id,task,revision,offset,{criterion='criterion-1',description='Verify the checkout receipt',finding='The checkout receipt omitted the protected base.',
+    repo=repository,diagnostic=null}={})=>{
+    seed.run(owner,'live',task,new Date(at).toISOString(),'{}');
+    const observed=at+offset;
+    insert.run(owner,'live',repo,id,task,crypto.randomUUID(),revision,
+      JSON.stringify({purpose:'full',criteria:[{id:criterion,description}]}),
+      JSON.stringify({criteria:[{id:criterion,status:'failed',finding}]}),observed,observed,observed,diagnostic);
+  };
+  const a='task_'+crypto.randomUUID(), b='task_'+crypto.randomUUID();
+  const firstReview=crypto.randomUUID(), lastReview=crypto.randomUUID(), unrelated=crypto.randomUUID();
+  stage(firstReview,a,'a'.repeat(40),1);
+  stage(crypto.randomUUID(),a,'a'.repeat(40),3);
+  stage(crypto.randomUUID(),b,'a'.repeat(40),9);
+  stage(lastReview,b,'b'.repeat(40),4,{criterion:'criterion-2'});
+  stage(unrelated,b,'c'.repeat(40),5,{finding:'The CI summary omitted queue latency.'});
+  stage(crypto.randomUUID(),b,'d'.repeat(40),6,{description:'Validate that the CI duration is known'});
+  stage(crypto.randomUUID(),b,'e'.repeat(40),7,{diagnostic:crypto.randomUUID()});
+  stage(crypto.randomUUID(),b,'f'.repeat(40),8,{repo:'fixtures/second'});
+  const scope={owner,namespace:'live',repository,applicationId:'first'};
+  const groups=await commandReads({db:part.DB,scope}).read('verification-patterns');
+  assert.equal(groups.length,1);
+  assert.equal(groups[0].finding,'The checkout receipt omitted the protected base.');
+  assert.equal(groups[0].criterion,'Verify the checkout receipt');
+  assert.equal(groups[0].outcomes,2);
+  assert.equal(groups[0].distinctTasks,2);
+  assert.equal(groups[0].firstObservedAt,new Date(at+1).toISOString());
+  assert.equal(groups[0].lastObservedAt,new Date(at+4).toISOString());
+  assert.deepEqual(groups[0].reviews.map(review=>review.id),[lastReview,firstReview]);
+  assert.deepEqual(groups[0].reviews.map(review=>review.criterion_id),['criterion-2','criterion-1']);
+});
+
+
 test('retrieval budget, missing coverage and linked source revisions are server produced',async()=>{
   const operation=[];
   const subject={question:'What is blocking projects and which tasks failed? Show CI run 45, PR 14 and recurring problems overnight.'};

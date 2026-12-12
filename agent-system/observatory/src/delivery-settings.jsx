@@ -99,11 +99,13 @@ export function DeliverySettings({request}) {
   return <form className="notice delivery-settings" onSubmit={save}>
     <fieldset disabled={busy||!draft}>
       <legend>Task delivery defaults</legend>
-      <p>These preferences apply to this repository. Required review and repository protections still apply.</p>
-      {fields.map(([key,capability,label,description])=>
+      <p>These settings apply to the whole repository, not just this Task. Required review and repository protections still apply.</p>
+      <p role="status">{data?(data.version?'Showing saved repository settings.':'Showing defaults; no settings have been saved.'):
+        (busy?'Loading delivery settings…':'Delivery settings unavailable.')}</p>
+      {draft&&fields.map(([key,capability,label,description])=>
         <div key={key} className="delivery-setting">
           <label>
-            <input type="checkbox" role="switch" checked={draft?.[key]??(key!=='pre_pr_completion_check')}
+            <input type="checkbox" role="switch" checked={draft[key]}
               onChange={event=>setDraft({...draft,[key]:event.target.checked})}/>
             {' '}{label}
           </label>

@@ -11,7 +11,7 @@ import {ownerReviewByCriterion} from './evidence-status.mjs';
 import {GitHubFeed} from './github-feed.jsx';
 import {ProposalControls} from './proposal-controls.jsx';
 import {activityHref,parseActivityHref} from './github-activity.mjs';
-import {IntegrationTaskStatus,MergeWorkspace,TaskDeliveryDefaults,useIntegrationRuns} from './merge-workspace.jsx';
+import {IntegrationTaskStatus,MergeWorkspace,TaskDeliveryDefaults,TaskProfileDeliverySettings,useIntegrationRuns} from './merge-workspace.jsx';
 import {proposalChecks} from '../intake.mjs';
 import {PrerequisiteChecks,RawTaskRecord,TaskAcceptanceMatrix,TaskActivityLabel,TaskAttemptHistory,TaskEvidenceLedger,TaskCapabilitySummary,TaskDependencies,TaskExplorer,TaskRows,defaultTaskFilters,useTaskFilters} from './task-workspace.jsx';
 import {dependencyGraph,parseTaskHref,overviewTaskResults,taskActivity,taskHref,workspaceActivity} from './task-workspace.mjs';
@@ -576,6 +576,7 @@ return <div className="app-shell"><Ambient/><aside className="sidebar"><div clas
 </Panel></Rise>}
 {page==='detail'&&canonical&&<Rise><Panel id="task-delivery" title="Execution and delivery"><Suspense fallback={<p role="status">Loading delivery records…</p>}>
   <TaskDeliveryEvidence task={canonical.task} lifecycle={canonical.lifecycle} landedCI={canonical.landed_ci}/>
+  {!demo&&!verification&&<TaskProfileDeliverySettings key={canonical.task.id}/> }
   {!demo && <TaskCompletionRecap key={canonical.task.id} taskId={canonical.task.id} headers={verificationHeaders} runHref={verifierRunHref}
     binding={JSON.stringify([canonical.version,canonical.landed_ci,integrationRuns.runs.map(run=>run.version),refreshId.current])}/>}
 </Suspense></Panel></Rise>}
