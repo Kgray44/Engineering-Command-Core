@@ -6,7 +6,7 @@ import {chromium} from 'playwright';
 import {createMockProvider} from './intelligence/index.mjs';
 import {applyMigrations,openPartition} from './sqlite-runtime.mjs';
 import {startStage} from './staging-fixture.mjs';
-import {applicationId,attachment,beforeId,runId,seedVerifierIntelligence,taskId} from './verifier-intelligence-fixture.mjs';
+import {applicationId,attachment,beforeId,runId,seedVerifierIntelligence,seedSamePullLanded,taskId} from './verifier-intelligence-fixture.mjs';
 
 const endpoint='/api/verifier/v1/intelligence?run_id=';
 const providerMode=process.env.OBSERVATORY_VERIFIER_TEST_NO_PROVIDER!=='1';
@@ -188,4 +188,45 @@ test('the integrated Verifier shows authoritative evidence, private visual revie
   await capture('06-completion');
   assert.deepEqual(errors,[]);
   assert.deepEqual(snapshot(),original);
+});
+
+test('Task recap shows the landed repair and withholds a mismatched observation', {timeout:45_000}, async t=>{
+  const part=openPartition(':memory:');
+  t.after(()=>part.sqlite.close());
+  applyMigrations(part.sqlite);
+  const {record,saveRun,snapshot,landed}=seedSamePullLanded(part);
+  const assets=await assetsFromBuild();
+  const stage=await startStage(part,{assets,applicationId});
+  t.after(()=>stage.close());
+  const browser=await chromium.launch({headless:true,executablePath:process.env.OBSERVATORY_BROWSER_EXECUTABLE});
+  t.after(()=>browser.close());
+  const page=await browser.newPage({viewport:{width:1360,height:950},reducedMotion:'reduce',
+    extraHTTPHeaders:{authorization:'Bearer '+stage.proof}});
+  const captureDirectory=process.env.OBSERVATORY_VERIFIER_INTELLIGENCE_EVIDENCE;
+  if (captureDirectory) await mkdir(captureDirectory,{recursive:true});
+  const start=snapshot();
+  const recap=page.getByRole('region',{name:'Task completion recap'});
+  await page.goto(stage.origin+'/#tasks/'+taskId);
+  await page.getByRole('region',{name:'ECC Intelligence',exact:true})
+    .getByRole('button',{name:'Completion recap',exact:true}).click();
+  await recap.getByText('PR #71',{exact:true}).waitFor();
+  await recap.getByText('Repaired candidate check · success',{exact:true}).waitFor();
+  await recap.getByText('Landed CI · passed',{exact:true}).waitFor();
+  await recap.getByText('Merged to main',{exact:true}).waitFor();
+  await recap.getByText(landed,{exact:true}).waitFor();
+  await recap.getByText('not reviewed',{exact:true}).waitFor();
+  assert.equal(await recap.getByText('Earlier candidate check',{exact:false}).count(),0);
+  assert.deepEqual(snapshot(),start);
+  if (captureDirectory) await recap.screenshot({path:join(captureDirectory,'same-pr-repair-desktop.png')});
+
+  await page.setViewportSize({width:390,height:844});
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+  if (captureDirectory) await recap.screenshot({path:join(captureDirectory,'same-pr-repair-mobile.png')});
+
+  saveRun({...record,same_pull_advance:{...record.same_pull_advance,tree:'e'.repeat(40)}});
+  await page.reload();
+  await recap.getByText('No exact candidate PR recorded',{exact:true}).waitFor();
+  await recap.getByText('No merge receipt recorded',{exact:true}).waitFor();
+  await recap.getByText('not reviewed',{exact:true}).waitFor();
+  if (captureDirectory) await recap.screenshot({path:join(captureDirectory,'same-pr-mismatched-observation.png')});
 });

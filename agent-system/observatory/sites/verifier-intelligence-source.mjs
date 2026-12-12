@@ -21,19 +21,31 @@ export async function readVerificationRun(db, scope, id) {
 }
 
 export async function readCompletionState(db, scope, review) {
-  const [proposal,delivery] = await Promise.all([
+  const [proposal,directDelivery]=await Promise.all([
     db.prepare(`SELECT task_id,record,engine FROM proposals WHERE owner_id=? AND namespace=? AND task_id=?
       AND json_extract(record,'$.repository')=?`).bind(scope.owner,scope.namespace,review.task_id,scope.repository).first(),
-    db.prepare(`SELECT id,task_attempt_id,head_sha,state,pr_number,record FROM integration_runs WHERE
-      owner_id=? AND namespace=? AND task_id=? AND task_attempt_id=? AND head_sha=?`)
-      .bind(scope.owner,scope.namespace,review.task_id,review.attempt_id,review.revision).first(),
+    db.prepare(`SELECT id,head_sha,state,pr_number,record FROM integration_runs
+      WHERE owner_id=? AND namespace=? AND task_id=? AND task_attempt_id=? AND head_sha=?
+        AND json_extract(record,'$.repository')=?`)
+      .bind(scope.owner,scope.namespace,review.task_id,review.attempt_id,review.revision,scope.repository).first(),
   ]);
   if (!proposal) return null;
-  const record = delivery ? JSON.parse(delivery.record) : null;
-  const scopedDelivery = record?.repository===scope.repository ? [{...record,...delivery}] : [];
+
   const landed=await readLandedCIReceipts({db,...scope,taskRows:[proposal]});
+  const receipt=landed.get(review.task_id);
+  // The integration keeps the original attempt after a same-PR repair.
+  // Its separately validated landed observation binds the row to the reviewed repair.
+  const exactReceipt=receipt?.attempt_id===review.attempt_id &&
+    (!receipt.tree || receipt.tree===review.tree) ? receipt : null;
+  let delivery=directDelivery;
+  if (!delivery && exactReceipt) delivery=await db.prepare(`SELECT id,head_sha,state,pr_number,record FROM integration_runs
+    WHERE owner_id=? AND namespace=? AND task_id=? AND id=? AND head_sha=? AND pr_number=? AND state IN ('merged','deployed')
+      AND json_extract(record,'$.repository')=? AND json_extract(record,'$.evidence.merged_sha')=?`)
+    .bind(scope.owner,scope.namespace,review.task_id,exactReceipt.integration_id,review.revision,
+      exactReceipt.pr_number,scope.repository,exactReceipt.head).first();
+  const deliveries=delivery ? [{...JSON.parse(delivery.record),...delivery,task_attempt_id:review.attempt_id}] : [];
   return completionFacts(review,{task:JSON.parse(proposal.record),engine:JSON.parse(proposal.engine),
-    deliveries:scopedDelivery,landedCI:landed.get(review.task_id)});
+    deliveries,landedCI:exactReceipt});
 }
 
 export async function readVerifierIntelligence(db, scope, {runId, taskId:task, compareTo}) {
