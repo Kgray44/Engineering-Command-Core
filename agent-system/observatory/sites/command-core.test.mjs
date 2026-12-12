@@ -1,3 +1,4 @@
+import {mintLandedObservation} from './landed-observation.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
@@ -30,7 +31,7 @@ function partition(t) {
   return { sqlite, DB };
 }
 
-function setup(t,{deliveryIngress=false}={}) {
+function setup(t,{deliveryIngress=false,provider}={}) {
   const applications=deliveryIngress?actualRepos:fixture;
   const one = partition(t);
   const two = partition(t);
@@ -57,6 +58,7 @@ function setup(t,{deliveryIngress=false}={}) {
           expires_at:new Date(Date.now()+3600_000).toISOString(),repositories:repositories.map(name=>({full_name:'Kgray44/'+name}))},
           {status:201});
       }
+      if(provider)return provider(String(url),init);
       if (init?.method === 'PUT') return Response.json({}, { status: 201 });
       return Response.json(String(url).endsWith('/git/ref/heads/main')
         ? { ref: 'refs/heads/main', object: { sha: 'a'.repeat(40) } }
@@ -646,4 +648,81 @@ test('Project and Category icon choices round-trip with independent color and le
   for(const value of ['unregistered-id','category-glyph:'+String.fromCodePoint(0x1f9ed).repeat(9),'category-glyph:\u0001']) {
     assert.equal((await write({op:'update',id:legacy,expected_version:1,fields:{icon:value}})).status,400);
   }
+});
+
+test('shared private collector has one tenant flag and only authenticated repo-scoped read authority',async t=>{
+  const now=Date.now(), at=new Date(now).toISOString();
+  const [head,tree,parent,landed]=['1','2','3','4'].map(x=>x.repeat(40));
+  const repository=actualRepos[0].repository;
+  const urlFor='https://github.com/'+repository+'/actions/runs/123/job/555';
+  const id=crypto.randomUUID(),task='task_'+crypto.randomUUID(),attempt='attempt_'+crypto.randomUUID();
+  const oldId=crypto.randomUUID(),oldTask='task_'+crypto.randomUUID(),oldAttempt='attempt_'+crypto.randomUUID();
+  const {env,one,requests,rpc,call,workerRPC}=setup(t,{deliveryIngress:true,provider:async(input,init)=>{
+    assert.equal(new Headers(init.headers).get('authorization'),'Bearer ghs_'+'g'.repeat(40));
+    assert.ok(init.method===undefined||init.method==='GET');
+    const route=new URL(input).pathname;
+    const root='/repos/'+repository;
+    if(route===root+'/pulls/42')return Response.json({number:42,state:'closed',merged:true,merged_at:at,merge_commit_sha:landed,
+      base:{ref:'main',repo:{id:9,full_name:repository}},head:{sha:head,ref:'codex/fixture',repo:{id:9,full_name:repository}}});
+    if(route===root+'/git/ref/heads/main')return Response.json({ref:'refs/heads/main',object:{type:'commit',sha:landed}});
+    if(route===root+'/commits/'+head)return Response.json({sha:head,parents:[{sha:parent}],commit:{tree:{sha:tree}}});
+    if(route===root+'/commits/'+landed)return Response.json({sha:landed,commit:{tree:{sha:tree}}});
+    if(route===root+'/commits/'+landed+'/check-runs')return Response.json({total_count:1,check_runs:[{head_sha:landed,
+      name:'native-required',app:{id:8},status:'completed',conclusion:'success',details_url:urlFor}]});
+    if(route===root+'/actions/runs')return Response.json({total_count:1,workflow_runs:[{head_sha:landed,event:'push',
+      head_branch:'main',repository:{full_name:repository},head_repository:{full_name:repository},id:123}]});
+    return Response.json({}, {status:404});
+  }});
+  const owner=env.ONE.OBSERVATORY_TASK_ENGINE_OWNER_ID;
+  function seed(integration,task_id,attempt_id,prospective) {
+    const source={id:task_id,attempt_id,head_sha:head,tree_sha:tree,parent_sha:parent,branch:'codex/fixture'};
+    const pr=prospective?42:43, run={id:integration,repository,state:'merged',version:1,target:'main',
+      policy:{approval:'verified_delivery_defaults'},head_sha:head,pr_number:pr,task:source,
+      evidence:{state:'merged',pr_number:pr,merged_sha:landed,observed_head:head,tree_sha:tree},merge_attempt:{
+        id:crypto.randomUUID(),head_sha:head,base_sha:parent,status:'merged',checks:[{context:'native-required',app:8}]}};
+    if(prospective) run.landed_observation=mintLandedObservation({run,repository,taskVersion:1,now});
+    one.sqlite.prepare('INSERT INTO proposals(owner_id,namespace,task_id,created_at,record,engine,version) VALUES (?,?,?,?,?,?,1)')
+      .run(owner,'live',task_id,at,JSON.stringify({repository,owner_acceptance:'not_reviewed'}),
+        JSON.stringify({attempts:[{id:attempt_id,candidate_revision:head}],event:{operation_id:crypto.randomUUID()}}));
+    one.sqlite.prepare('INSERT INTO integration_runs(owner_id,namespace,id,task_id,task_attempt_id,head_sha,pr_number,state,version,updated_at,record,event) VALUES (?,?,?,?,?,?,?,\'merged\',1,?,?,?)')
+      .run(owner,'live',integration,task_id,attempt_id,head,pr,at,JSON.stringify(run),JSON.stringify({operation_id:crypto.randomUUID(),kind:'merge_response'}));
+  }
+  seed(id,task,attempt,true);
+  seed(oldId,oldTask,oldAttempt,false);
+  const body={application_id:'aetherwake',integration_id:id,operation_id:crypto.randomUUID()};
+  const collect=(args=body)=>rpc(0,'landed_ci_v1',args);
+  env.ECC_LANDED_RECEIPT_COLLECTION_ENABLED='true';
+  assert.equal((await collect()).status,403,'unscoped process flag does not activate an app');
+  const list=async app=>(await call(app,'/mcp',{jsonrpc:'2.0',id:1,method:'tools/list'})).body.result.tools;
+  assert.equal((await list(0)).some(tool=>tool.name==='landed_ci_v1'),false);
+  env.ONE_ECC_LANDED_RECEIPT_COLLECTION_ENABLED='true';
+  assert.ok((await list(0)).find(tool=>tool.name==='landed_ci_v1').inputSchema.required.includes('application_id'));
+  assert.equal((await list(1)).some(tool=>tool.name==='landed_ci_v1'),false);
+  assert.equal((await rpc(1,'landed_ci_v1',body)).status,403,'sibling origin cannot address the enabled app');
+  assert.equal((await rpc(1,'landed_ci_v1',{...body,application_id:'voyagewright'})).status,403,'sibling app was not enabled');
+  assert.equal((await collect({...body,application_id:undefined})).body.error.code,-32602);
+  assert.equal((await collect({...body,application_id:'voyagewright'})).status,403);
+  assert.equal((await collect({...body,verification:crypto.randomUUID()})).status,403);
+  const message={jsonrpc:'2.0',id:1,method:'tools/call',params:{name:'landed_ci_v1',arguments:body}};
+  assert.equal((await call(0,'/mcp',message,'unknown-owner')).status,403);
+  assert.equal((await call(0,'/mcp',message,owner,{'x-observatory-verification':crypto.randomUUID()})).status,403);
+  assert.equal((await workerRPC(0,'landed_ci_v1',body,env.ONE.OBSERVATORY_TASK_WORKER_KEY)).status,403);
+  env.ONE.OBSERVATORY_DELIVERY_WORKER_KEY='c'.repeat(64);
+  assert.equal((await workerRPC(0,'landed_ci_v1',body,env.ONE.OBSERVATORY_DELIVERY_WORKER_KEY)).status,403);
+  assert.equal((await collect({...body,integration_id:oldId})).body.result.structuredContent.status,404,'no grant means no collection');
+  assert.equal(requests.length,0);
+  const appId=env.ECC_GITHUB_CHECKS_APP_ID;
+  delete env.ECC_GITHUB_CHECKS_APP_ID;
+  assert.equal((await collect()).body.result.structuredContent.status,503);
+  assert.equal(requests.length,0);
+  env.ECC_GITHUB_CHECKS_APP_ID=appId;
+  const receipt=(await collect()).body.result.structuredContent;
+  assert.deepEqual(receipt,{status:200,state:'passed'});
+  assert.ok(requests.length>=6);
+  const [token,...reads]=requests;
+  assert.equal(token.method,'POST');
+  const requested=JSON.parse(token.body);
+  assert.deepEqual(requested.repositories,['Aetherwake']);
+  assert.ok(Object.values(requested.permissions).every(value=>value==='read'));
+  assert.ok(reads.every(p=>!p.method||p.method==='GET'));
 });

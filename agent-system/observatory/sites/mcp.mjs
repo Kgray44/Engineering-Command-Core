@@ -1,3 +1,4 @@
+import {collectLandedObservation} from './landed-observation.mjs';
 import {generationTransferOperations} from './delivery-generation-worker.mjs';
 import { githubAppRepositoryReader } from './github-app-reader.mjs';
 import { readBounded } from './github.mjs';
@@ -15,6 +16,11 @@ import { executionScope } from './execution-routes.mjs';
 import { recordEngineeringContext, scheduleEngineeringKnowledge } from './engineering-knowledge.mjs';
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const tools=[
+ {name:'landed_ci_v1',description:'Privately collect exact post-merge native CI evidence for a current previously authorized observation. No publication, merge, approval or Task writes.',
+  inputSchema:{type:'object',additionalProperties:false,required:['integration_id','operation_id'],properties:{
+    integration_id:{type:'string',format:'uuid'},operation_id:{type:'string',format:'uuid'}
+  }}},
+
  {name:'delivery_v1',description:'Advance one eligible independently reviewed Task using the live repository defaults. A dedicated delivery credential is required.',
    inputSchema:{type:'object',additionalProperties:false,required:['request'],properties:{
      request:{type:'object',required:['op','operation_id'],properties:{op:{enum:['delivery_tick','integration_claim','integration_begin','integration_report']},operation_id:{type:'string',format:'uuid'}}},
@@ -77,19 +83,33 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
  const rpc=result=>reply({jsonrpc:'2.0',id,result});
  const fail=(code,text)=>reply({jsonrpc:'2.0',id,error:{code,message:text}});
  if(message.method==='server/discover')return rpc({supportedVersions:['2026-07-28'],capabilities:{tools:{}}});
- const activeTools=tools.filter(t=>!['verifier_v1','delivery_v1'].includes(t.name)||application);
+ const activeTools=tools.filter(t=>!['verifier_v1','delivery_v1','landed_ci_v1'].includes(t.name)||application);
  if(message.method==='tools/list')return rpc({tools:activeTools});
  if(message.method!=='tools/call')return fail(-32601,'Method not found');
  const name=message.params?.name,args=message.params?.arguments??{};
  if(!activeTools.some(t=>t.name===name))return fail(-32601,'Tool not found');
- const fields = name==='delivery_v1' ? ['request','delivery_key'] : name==='verifier_v1' ? ['request','verifier_key'] : name==='task_engine_v1' ? ['request','worker_key'] : name==='project_execution_snapshot' ? ['projection'] : name==='sync_task_telemetry' ? ['task_id','change'] : [];
+ const fields = name==='landed_ci_v1' ? ['integration_id','operation_id'] : name==='delivery_v1' ? ['request','delivery_key'] : name==='verifier_v1' ? ['request','verifier_key'] : name==='task_engine_v1' ? ['request','worker_key'] : name==='project_execution_snapshot' ? ['projection'] : name==='sync_task_telemetry' ? ['task_id','change'] : [];
  if(!args||Array.isArray(args)||typeof args!=='object'||Object.keys(args).some(k=>!['verification',...fields].includes(k)))return fail(-32602,'Invalid arguments');
  if(args.verification!==undefined&&!UUID.test(args.verification))return fail(-32602,'Invalid verification namespace');
  const namespace=args.verification?'verification:'+args.verification:'live';
  const result=(data,isError=false)=>rpc({content:[{type:'text',text:JSON.stringify(data)}],isError,
-  ...(['task_engine_v1','verifier_v1','delivery_v1'].includes(name)?{structuredContent:data}:{})});
+  ...(['task_engine_v1','verifier_v1','delivery_v1','landed_ci_v1'].includes(name)?{structuredContent:data}:{})});
  if(!env.DB)return result({error:'Storage unavailable'},true);
  try{
+  if(name==='landed_ci_v1'){
+   if(!application||args.verification!==undefined||owner!==env.OBSERVATORY_TASK_ENGINE_OWNER_ID||
+      env.ECC_LANDED_RECEIPT_COLLECTION_ENABLED!=='true')
+     return result({status:403,error:'Private owner landed observation unavailable'},true);
+   const read=async()=>{
+    const token=await githubAppRepositoryReader({issuer:env.ECC_GITHUB_CHECKS_APP_ID,
+      installation:env.ECC_GITHUB_CHECKS_INSTALLATION_ID,secret:env.ECC_GITHUB_CHECKS_APP_PEM,repository,fetcher})();
+    if(!token)return null;
+    const {inspect,inspectLanded}=githubIntegration(fetcher,token,null,null,repository);
+    return {inspect,inspectLanded};
+   };
+   const response=await collectLandedObservation({db:env.DB,owner,namespace,repository,body:args,read,enabled:true});
+   return result({status:response.status,...response.body},response.status>=400);
+  }
   if(name==='delivery_v1'){
    const key=env.OBSERVATORY_DELIVERY_WORKER_KEY;
    if (!application||args.verification!==undefined||owner!==env.OBSERVATORY_TASK_ENGINE_OWNER_ID ||

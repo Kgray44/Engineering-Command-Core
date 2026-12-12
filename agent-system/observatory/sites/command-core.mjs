@@ -28,6 +28,7 @@ const environmentKeys = [
   'OBSERVATORY_VERIFIER_WORKER_KEY', 'OBSERVATORY_DELIVERY_WORKER_KEY',
   'OBSERVATORY_AUTOMATIC_DELIVERY_OWNER_ID', 'OBSERVATORY_AUTOMATIC_DELIVERY_SINCE', 'OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE',
   'OBSERVATORY_AUTOMATIC_DELIVERY_VERIFIER_GRANT', 'OBSERVATORY_DELIVERY_GENERATIONS_ENABLED',
+  'ECC_LANDED_RECEIPT_COLLECTION_ENABLED',
   'DB', 'OBSERVATORY_TASK_ENGINE_OWNER_ID', 'OBSERVATORY_TASK_WORKER_KEY', 'OBSERVATORY_CI_OWNER_ID', 'OBSERVATORY_CODEX_CLOUD','OBSERVATORY_CODEX_SELECTORS',
   'OBSERVATORY_INTEGRATION_MERGE_OWNER_ID', 'OBSERVATORY_INTEGRATION_PUBLISH_OWNER_ID',
   'OBSERVATORY_INTEGRATION_SOURCE_REPAIR_OWNER_ID', 'OBSERVATORY_INTEGRATION_TRANSFER_ENABLED', 'GITHUB_READ_TOKEN', 'GITHUB_PROPOSAL_TOKEN',
@@ -252,9 +253,13 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
           if (message.method === 'tools/list') {
             const app = allowed[0];
             const original = await (await forward(app, resolve(env, owner, app), message)).json();
-            const existing = original.result.tools.map(tool => ({ ...tool, inputSchema: { ...tool.inputSchema,
-              properties: { ...tool.inputSchema.properties, application_id: toolSchema.properties.application_id },
-            } }));
+            const collectionEnabled=resolve(env,owner,originRuntime)?.ECC_LANDED_RECEIPT_COLLECTION_ENABLED==='true';
+            const existing = original.result.tools.filter(tool=>tool.name!=='landed_ci_v1'||collectionEnabled)
+              .map(tool => ({ ...tool, inputSchema: { ...tool.inputSchema,
+                ...(tool.name==='landed_ci_v1'?{required:[...tool.inputSchema.required,'application_id']}:{}),
+                properties: { ...tool.inputSchema.properties, application_id: toolSchema.properties.application_id },
+              } }));
+
             return rpc({ tools: [...existing, { name: 'projects_v1', description: 'List and manage scoped engineering Projects, categories, and subprojects', inputSchema: toolSchema },
               { name: 'list_applications', description: 'List engineering applications assigned to the authenticated caller',
                 inputSchema: { type: 'object', additionalProperties: false, properties: {} } }] });
@@ -267,7 +272,7 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
             return rpc({ structuredContent, content: [{ type: 'text', text: JSON.stringify(structuredContent) }] });
           }
           const { application_id: selected, ...params } = args;
-          const compatible = named !== 'projects_v1' && originRuntime.application.id === legacyApplication;
+          const compatible = !['projects_v1','landed_ci_v1'].includes(named) && originRuntime.application.id === legacyApplication;
           if (selected === undefined && !compatible || selected !== undefined && (typeof selected !== 'string' || !applicationId.test(selected))) {
             return reject(-32602, 'Explicit application identity required');
           }
@@ -275,6 +280,16 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
           const scoped = resolve(env, owner, runtime);
           if (!scoped) return error('Application access denied', 403);
           if (!await checkPartition(env, runtime, scoped)) return error('Application partition unavailable', 503);
+          if (named==='landed_ci_v1') {
+            if(runtime!==originRuntime||params.verification!==undefined||request.headers.has('x-observatory-verification')||
+              scoped.ECC_LANDED_RECEIPT_COLLECTION_ENABLED!=='true')return error('Application landed observation unavailable',403);
+            // The owner-facing observation has no route to a delivery mutation
+            // credential. Share only the repository-scoped Checks App material.
+            const collection={DB:scoped.DB,OBSERVATORY_TASK_ENGINE_OWNER_ID:owner,ECC_LANDED_RECEIPT_COLLECTION_ENABLED:'true',
+              ECC_GITHUB_CHECKS_APP_PEM:env.ECC_GITHUB_CHECKS_APP_PEM,ECC_GITHUB_CHECKS_APP_ID:env.ECC_GITHUB_CHECKS_APP_ID,
+              ECC_GITHUB_CHECKS_INSTALLATION_ID:env.ECC_GITHUB_CHECKS_INSTALLATION_ID};
+            return forward(runtime,collection,{...message,params:{name:named,arguments:params}});
+          }
           if (named === 'projects_v1') {
             if (Object.keys(params).some(key => !['verification', 'request'].includes(key))) return reject(-32602, 'Invalid Projects arguments');
             const result = await project(runtime, scoped, owner, params.verification, params.request);

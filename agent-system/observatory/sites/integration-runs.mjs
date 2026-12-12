@@ -1,3 +1,4 @@
+import {mintLandedObservation} from './landed-observation.mjs';
 import {discoverGenerationWork,generationDiscoveryScope} from './delivery-generation-discovery.mjs';
 import {generationTransferOperation,generationTransferOperations} from './delivery-generation-worker.mjs';
 import { initialPublicationPaths, initialPublicationReceipt } from './initial-publication-scope.mjs';
@@ -117,6 +118,7 @@ export function integrationAccess(env, owner, namespace) {
       Number.isFinite(Date.parse(env.OBSERVATORY_AUTOMATIC_DELIVERY_SINCE)) ?
       { automatic_delivery_enabled:true, automatic_delivery_since:new Date(env.OBSERVATORY_AUTOMATIC_DELIVERY_SINCE).toISOString(),
         generations_enabled:env.OBSERVATORY_DELIVERY_GENERATIONS_ENABLED==='true',
+        landed_collection_enabled:env.ECC_LANDED_RECEIPT_COLLECTION_ENABLED==='true',
         automatic_delivery_tasks:configuredDeliveryTasks(env.OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE),
         automatic_delivery_verifier_grant:configuredVerifierGrant(env.OBSERVATORY_AUTOMATIC_DELIVERY_VERIFIER_GRANT) } : {}),
     ...(namespace === 'live' && env.OBSERVATORY_INTEGRATION_SOURCE_REPAIR_OWNER_ID === owner ? { repair_enabled: true } : {}) };
@@ -644,12 +646,23 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
     ...(['retry', 'rerun_job'].includes(action.op) ? { feedback: action.feedback } : {}),
     ...(kind.startsWith('repair_') ? { repair_attempt: run.repair_attempts?.at(-1) } : {}),
   });
-  const update = async (run, version, operation = action.operation_id, kind = action.op, inputDigest = digest) => query(
+  const update = async (run, version, operation = action.operation_id, kind = action.op, inputDigest = digest) => {
+    // Grant observation only at a new automatic, independently reviewed merge observation.
+    // An already-merged row never gets a retrospective permit.
+    if(access.landed_collection_enabled===true&&automation?.purpose==='full'&&namespace==='live'&&
+        ['merge_response','refresh'].includes(kind)&&run.state==='merged'&&current.state!=='merged'&&
+        run.merge_attempt?.checks?.length&&automation.tree===run.evidence?.tree_sha&&
+        await Promise.resolve().then(automation.guard).catch(()=>false)) {
+      const observation=mintLandedObservation({run,repository,taskVersion:automation.task_version,now:clock()});
+      if(observation)run.landed_observation=observation;
+    }
+    return query(
     `UPDATE integration_runs SET pr_number = ?, head_sha = ?, state = ?, version = ?, updated_at = ?, record = ?, event = ?
       WHERE owner_id = ? AND namespace = ? AND id = ? AND version = ? RETURNING record`,
     run.pr_number, run.head_sha, run.state, run.version, at, JSON.stringify(run), JSON.stringify(makeEvent(run, operation, kind, inputDigest)),
     ...scope, run.id, version,
   ).first();
+  };
   const conflict = async () => await replay() ?? errors(409, 'Integration changed or the exact source already has an integration run');
 
   if (action.op === 'start') {
