@@ -411,21 +411,27 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
         }
       }
       phase='eligible_list';
-      eligibleSql=`SELECT p.task_id,p.engine FROM verifier_policies k
-        JOIN proposals p ON p.owner_id=k.owner_id AND p.namespace=k.namespace AND p.task_id=k.task_id
+      // D1 rejects the deeply correlated combined plan, even without reading rows.
+      // Compute the exact purpose in its own plan before checking for a prior review.
+      eligibleSql=`WITH eligible_purposes AS MATERIALIZED (
+        SELECT p.task_id,p.engine,p.created_at,p.version,k.owner_id,k.namespace,k.repository,k.id AS policy_id,
+          CASE
+            WHEN json_type(p.engine,'$.delivery_generation_id')='text' THEN 'full'
+            WHEN json_extract(k.configuration,'$.delivery_sequence') IN ('completion_first','pr_first')
+              AND NOT ${publishedCurrentCandidate}
+            THEN CASE json_extract(k.configuration,'$.delivery_sequence')
+              WHEN 'completion_first' THEN 'completion' ELSE 'custody' END
+            ELSE 'full' END AS purpose
+        FROM verifier_policies k JOIN proposals p ON p.owner_id=k.owner_id AND p.namespace=k.namespace AND p.task_id=k.task_id
         WHERE k.owner_id=? AND k.namespace=? AND k.repository=? AND k.expires_at>?
           AND json_extract(p.engine,'$.state')='verifying'
-          AND NOT EXISTS (SELECT 1 FROM verifier_reviews v WHERE v.owner_id=k.owner_id AND v.namespace=k.namespace
-            AND v.repository=k.repository AND v.task_id=k.task_id AND v.task_version=p.version AND v.policy_id=k.id
-            AND ${reviewPurposeSQL('v')}=CASE
-              WHEN json_type(p.engine,'$.delivery_generation_id')='text' THEN 'full'
-              WHEN json_extract(k.configuration,'$.delivery_sequence') IN ('completion_first','pr_first')
-                AND NOT ${publishedCurrentCandidate}
-              THEN CASE json_extract(k.configuration,'$.delivery_sequence')
-                WHEN 'completion_first' THEN 'completion' ELSE 'custody' END
-              ELSE 'full' END)
-        AND (COALESCE(json_extract(k.configuration,'$.delivery_sequence'),'legacy')<>'pr_first' OR k.task_id=?)
-        ORDER BY p.created_at,p.task_id LIMIT 8`;
+          AND (COALESCE(json_extract(k.configuration,'$.delivery_sequence'),'legacy')<>'pr_first' OR k.task_id=?)
+      )
+      SELECT e.task_id,e.engine FROM eligible_purposes e
+      WHERE NOT EXISTS (SELECT 1 FROM verifier_reviews v WHERE v.owner_id=e.owner_id AND v.namespace=e.namespace
+        AND v.repository=e.repository AND v.task_id=e.task_id AND v.task_version=e.version AND v.policy_id=e.policy_id
+        AND ${reviewPurposeSQL('v')}=e.purpose)
+      ORDER BY e.created_at,e.task_id LIMIT 8`;
       const {results:eligible}=await q(eligibleSql,...args,now,prGrant?.task_id??null).all();
       phase='eligible_enroll';
       for(const item of eligible) {
