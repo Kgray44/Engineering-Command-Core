@@ -280,14 +280,15 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
         },
         body: JSON.stringify({ sha: head, merge_method: method, merge_action: queue ? 'merge_queue' : 'direct_merge', bypass_rules: false }),
       });
+      if ([400, 401, 403, 404, 405, 422].includes(response.status)) {
+        await response.body?.cancel().catch(()=>{});
+        return { status: 'rejected', http_status: response.status };
+      }
       const result = JSON.parse(await readBounded(response.body, 8192));
       if ([200, 202].includes(response.status) && ['merged', 'enqueued', 'pending'].includes(result?.status)) {
         const requestId = result.details?.uuid;
         return { status: result.status, ...(typeof requestId === 'string' && /^[a-f0-9-]{36}$/.test(requestId)
           ? { github_request_id: requestId } : {}) };
-      }
-      if ([400, 401, 403, 404, 405, 422].includes(response.status)) {
-        return { status: 'rejected', http_status: response.status };
       }
     } catch { /* A connection loss is ambiguous. Reconcile from GitHub before any further action. */ }
     return { status: 'unknown' };
@@ -379,11 +380,12 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
   // Read-only validation for the separate fast-forward PR lane; the
   // immutable publication path below keeps its original rules.
   async function samePullSource(input) {
-    const {integration_id,pr_number,branch,prior,candidate,tree,base,proof_branch,repair_id,lane_ruleset_id}=input??{};
+    const {integration_id,pr_number,branch,prior,candidate,tree,base,proof_branch,repair_id,lane_ruleset_id,chain}=input??{};
     const idPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/u;
     if (!token || !idPattern.test(integration_id) || !idPattern.test(repair_id) || !positive(pr_number) ||
         branch!=='aads/repair-pr/'+integration_id || proof_branch!=='aads/integration/'+repair_id ||
-        !positive(lane_ruleset_id) || ![prior,candidate,tree,base].every(isRevision) || prior===candidate) return null;
+        !positive(lane_ruleset_id) || ![prior,candidate,tree,base].every(isRevision) || prior===candidate ||
+        !validContinuationChain(prior,candidate,chain)) return null;
     const uncachedRead=(url,init)=>read(url,{...init,cache:'no-store'});
     const reader=githubReader(uncachedRead,AbortSignal.timeout(8000),token,Date.now,null,0,repository);
     async function get(path) {
@@ -395,7 +397,7 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
       const path='/rulesets/'+lane_ruleset_id;
       const [branchRules,exactProof]=await Promise.all([
         get('/rules/branches/'+encodeURIComponent(branch)+'?per_page=100'),
-        publicationSource({head_sha:candidate,parent_sha:prior},proof_branch),
+        publicationSource({head_sha:candidate,parent_sha:chain?.at(-2)??prior},proof_branch),
       ]);
       if(!exactProof.available||!exactProof.branch_exists||exactProof.tree_sha!==tree||exactProof.pr_number||
           !Array.isArray(branchRules)||!['non_fast_forward','deletion'].every(type=>branchRules.some(rule=>
@@ -416,27 +418,40 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
           pr.head.ref!==branch||![prior,candidate].includes(actual)||
           ref?.ref!=='refs/heads/'+branch||ref.object?.type!=='commit'||ref.object.sha!==actual||
           main?.ref!=='refs/heads/main'||main.object?.type!=='commit'||main.object.sha!==base)return null;
+      if(chain) {
+        const parents=await Promise.all(chain.map(id=>get('/git/commits/'+id)));
+        if(parents.some((commit,i)=>commit?.sha!==chain[i]||commit.parents?.length!==1||
+          commit.parents[0]?.sha!==(i===0?prior:chain[i-1])||(i===chain.length-1&&commit.tree?.sha!==tree)))return null;
+      }
       const commit=await get('/git/commits/'+actual);
       if(commit?.sha!==actual||!isRevision(commit.tree?.sha)||
-          (actual===candidate&&(commit.tree.sha!==tree||commit.parents?.length!==1||commit.parents[0]?.sha!==prior)))return null;
+          (actual===candidate&&(commit.tree.sha!==tree||commit.parents?.length!==1||commit.parents[0]?.sha!==(chain?.at(-2)??prior))))return null;
       return {repository,pr_number,branch,head_sha:actual,base_sha:base,tree_sha:commit.tree.sha,
         proof_branch,proof_head:candidate,proof_tree:tree};
     } catch { return null; }
   }
 
-  async function repairDiffAllowed(parent,head,paths) {
+  function validContinuationChain(prior,candidate,chain) {
+    return chain===undefined || Array.isArray(chain)&&chain.length>=2&&chain.length<=3&&
+      chain.every(isRevision)&&chain.at(-1)===candidate&&new Set([prior,...chain]).size===chain.length+1;
+  }
+
+  async function repairDiffAllowed(parent,head,paths,chain) {
     if(!token||!isRevision(parent)||!isRevision(head)||parent===head||!Array.isArray(paths)||!paths.length||
-        paths.length>12||!paths.every(repairablePath))return false;
+        paths.length>12||!paths.every(repairablePath)||!validContinuationChain(parent,head,chain))return false;
     try {
       const reader=githubReader((url,init)=>read(url,{...init,cache:'no-store'}),
         AbortSignal.timeout(6000),token,Date.now,null,0,repository);
       const result=await reader.get('/compare/'+parent+'...'+head+'?per_page=100');
       const diff=result.data;
-      return !result.hasNext&&diff?.status==='ahead'&&diff.ahead_by===1&&diff.behind_by===0&&
-        diff.base_commit?.sha===parent&&diff.merge_base_commit?.sha===parent&&diff.total_commits===1&&
-        diff.commits?.length===1&&diff.commits[0]?.sha===head&&Array.isArray(diff.files)&&
+      const expected=chain??[head];
+      const allowed=!result.hasNext&&diff?.status==='ahead'&&diff.ahead_by===expected.length&&diff.behind_by===0&&
+        diff.base_commit?.sha===parent&&diff.merge_base_commit?.sha===parent&&diff.total_commits===expected.length&&
+        diff.commits?.length===expected.length&&diff.commits.every((commit,i)=>commit.sha===expected[i]&&
+          (!chain||commit.parents?.length===1&&commit.parents[0].sha===(i?expected[i-1]:parent)))&&Array.isArray(diff.files)&&
         diff.files.length>=1&&diff.files.length<=paths.length&&new Set(diff.files.map(f=>f.filename)).size===diff.files.length&&
         diff.files.every(file=>file.status==='modified'&&paths.includes(file.filename));
+      return allowed&&(!chain||(await Promise.all(chain.map((commit,i)=>repairDiffAllowed(i?chain[i-1]:parent,commit,paths)))).every(Boolean));
     } catch {return false;}
   }
 
@@ -478,7 +493,7 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
       if (verified.pr_number) return { status: 'opened', pr_number: verified.pr_number };
       if (authorize && !await authorize()) return {status:'rejected',reason:'authorization_expired'};
       // Task titles, owner feedback, and private Task identities stay in Observatory.
-      const response = await post('/pulls', { title: 'Integrate reviewed candidate ' + task.head_sha.slice(0, 12),
+      const response = await post('/pulls', { title: 'Integrate candidate ' + task.head_sha.slice(0, 12),
         base: 'main', head: branch, maintainer_can_modify: false });
       const result = JSON.parse(await readBounded(response.body, 512 * 1024));
       if (response.status === 201 && positive(result?.number)) return { status: 'opened', pr_number: result.number };

@@ -2,9 +2,66 @@ import {useEffect,useState} from 'react';
 
 const fields=[
   ['auto_ci','ci','Run CI automatically','Observe the repository’s required checks and use its permitted retry rules.'],
-  ['auto_pr','pr','Open pull requests automatically','Publish an exact reviewed candidate to its task’s repository.'],
+  ['auto_pr','pr','Open pull requests automatically','Publish an authorized exact candidate to the repository linked to the Task.'],
   ['auto_merge','merge','Merge to main automatically','Require independent review, exact-head CI, and all branch protections.'],
+  ['pre_pr_completion_check',null,'Check completion before opening a PR',
+    'Off by default. When on, new eligible Tasks get a focused completion check before publication. Unfinished work can continue within the existing retry limit. Full review and required CI still gate merging.'],
 ];
+const policyUpdates='ecc-delivery-policy-updated';
+
+function checkedPolicy(data) {
+  if (!data?.settings || !data?.capabilities || !Number.isSafeInteger(data.version))
+    throw Error('Delivery settings unavailable.');
+  return data;
+}
+
+export function DeliveryPolicyPreview({request}) {
+  const [policy,setPolicy]=useState(null);
+  const [unavailable,setUnavailable]=useState(false);
+  useEffect(()=>{
+    let generation=0;
+    function refresh() {
+      const load=++generation;
+      request('?delivery_policy=1').then(checkedPolicy).then(data=>{
+        if(generation===load) {
+          setPolicy(data);
+          setUnavailable(false);
+        }
+      }).catch(()=>{
+        if(generation===load) {
+          setPolicy(null);
+          setUnavailable(true);
+        }
+      });
+    }
+    refresh();
+    window.addEventListener('focus',refresh);
+    const updates=typeof BroadcastChannel==='function'?new BroadcastChannel(policyUpdates):null;
+    updates?.addEventListener('message',refresh);
+    return ()=>{
+      generation++;
+      window.removeEventListener('focus',refresh);
+      updates?.close();
+    };
+  },[request]);
+  const settings=policy?.settings;
+  const automaticPR=settings?.auto_pr&&policy.capabilities.pr;
+  return <section className="notice task-delivery-defaults" aria-label="Delivery defaults">
+    <strong>Delivery defaults</strong>
+    <a href="#merge" target="_blank" rel="noreferrer" aria-label="Delivery settings (opens in a new tab)">Delivery settings ↗</a>
+    {!policy ? <p role="status">{unavailable?'Delivery policy unavailable.':'Loading delivery policy…'}</p> : <>
+      <p>{policy.version?'Inherits saved repository settings.':'Inherits repository defaults.'}
+        {' '}{automaticPR ? (settings.pre_pr_completion_check?'Eligible Tasks with an active publication grant get a focused completion check before their pull request.':
+          'Eligible Tasks with an active publication grant open their pull request before independent verification.'):
+          'An automated pull request depends on the repository’s publication setting and authority.'}</p>
+      <dl>{fields.map(([key,capability,label])=>{
+        const available=key==='pre_pr_completion_check'?automaticPR:policy.capabilities[capability];
+        return <div key={key}><dt>{label}</dt><dd>{settings[key]?'On':'Off'}
+          {settings[key]&&!available?' · unavailable':''}</dd></div>;
+      })}</dl>
+    </>}
+  </section>;
+}
 
 export function DeliverySettings({request}) {
   const [data,setData]=useState(null);
@@ -14,8 +71,7 @@ export function DeliverySettings({request}) {
   async function load() {
     setBusy(true);
     try {
-      const result=await request('?delivery_policy=1');
-      if (!result?.settings || !result?.capabilities || !Number.isSafeInteger(result.version)) throw Error('Delivery settings unavailable.');
+      const result=checkedPolicy(await request('?delivery_policy=1'));
       setData(result);
       setDraft(result.settings);
       setMessage('');
@@ -27,11 +83,15 @@ export function DeliverySettings({request}) {
     event.preventDefault();
     setBusy(true);
     try {
-      const result=await request('',{op:'save_delivery_policy',expected_version:data.version,settings:draft});
-      if (!result?.settings || !result?.capabilities || !Number.isSafeInteger(result.version)) throw Error('Delivery settings unavailable.');
+      const result=checkedPolicy(await request('',{op:'save_delivery_policy',expected_version:data.version,settings:draft}));
       setData(result);
       setDraft(result.settings);
       setMessage('Delivery settings saved.');
+      if(typeof BroadcastChannel==='function') {
+        const updates=new BroadcastChannel(policyUpdates);
+        updates.postMessage(null);
+        updates.close();
+      }
     } catch(error) { setMessage(error.message); }
     finally { setBusy(false); }
   }
@@ -39,20 +99,20 @@ export function DeliverySettings({request}) {
   return <form className="notice delivery-settings" onSubmit={save}>
     <fieldset disabled={busy||!draft}>
       <legend>Task delivery defaults</legend>
-      <p>Applies to this repository. Turning a switch on does not override review or repository rules.</p>
+      <p>These preferences apply to this repository. Required review and repository protections still apply.</p>
       {fields.map(([key,capability,label,description])=>
-        <div key={key}>
+        <div key={key} className="delivery-setting">
           <label>
-            <input type="checkbox" role="switch" checked={draft?.[key]??true}
+            <input type="checkbox" role="switch" checked={draft?.[key]??(key!=='pre_pr_completion_check')}
               onChange={event=>setDraft({...draft,[key]:event.target.checked})}/>
             {' '}{label}
           </label>
-          <p>{description} {data&&!data.capabilities?.[capability]&&'Repository authority is not configured.'}</p>
+          <p>{description} {capability&&data&&!data.capabilities?.[capability]&&'Repository authority is not configured.'}</p>
         </div>
       )}
-      <button type="submit" disabled={!dirty}>Save delivery settings</button>
+      <button type="submit" className="primary-button" disabled={!dirty}>Save delivery settings</button>
     </fieldset>
     {message&&<p role="status">{message}</p>}
-    <button type="button" onClick={load} disabled={busy}>Reload settings</button>
+    <button type="button" className="quiet-button" onClick={load} disabled={busy}>Reload settings</button>
   </form>;
 }

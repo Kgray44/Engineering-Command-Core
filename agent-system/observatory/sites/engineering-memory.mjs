@@ -138,7 +138,7 @@ function lessonSource(review) {
     const snapshot = parse(review.snapshot);
     if (!isRevision(report?.tree) || !Array.isArray(report.criteria) ||
         !report.criteria.every(item=>typeof item?.id==='string') || !snapshot || typeof snapshot!=='object') return null;
-    return {...review,report,snapshot};
+    return (snapshot.purpose??'full')==='full'?{...review,report,snapshot}:null;
   } catch { return null; }
 }
 

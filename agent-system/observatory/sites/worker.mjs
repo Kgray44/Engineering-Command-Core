@@ -11,7 +11,7 @@ import { cachedGitHub, cachedGitHubDetail, peekGitHub, peekTaskGitHubDetails } f
 import { publishProposal } from './github-proposals.mjs';
 import { changeProposal, operationId as UUID, proposalControl } from './proposal-controls.mjs';
 import { ciAccess, ciStatus, integrationCIRerunner, submitCI } from './ci-controls.mjs';
-import { integrationAccess, integrationOperation, integrationPath } from './integration-runs.mjs';
+import { integrationAccess, integrationOperation, integrationPath, reviewDeliveryAccess } from './integration-runs.mjs';
 import { githubIntegration } from './github-integration.mjs';
 import { readPublicCheckEvidence } from './public-check-evidence.mjs';
 import { combinedTelemetry, ingestTaskTelemetry, sha256, telemetryBaseline } from './task-telemetry.mjs';
@@ -118,7 +118,7 @@ export function createWorker({ assets, validate, sourceRevision, validateEvent, 
         return json(result.body,result.status);
       }
       if (!dispatch && !readOnly && body?.op!=='cancel') return error('Independent verifier worker not configured',503);
-      const result = await verifierOperation({db:env.DB,owner,namespace,repository,body,access:'owner'});
+      const result = await verifierOperation({db:env.DB,owner,namespace,repository,body,access:'owner',reviewDeliveryAccess:reviewDeliveryAccess(env,owner,namespace)});
       return json(result.body,result.status);
     }
 
@@ -150,6 +150,11 @@ export function createWorker({ assets, validate, sourceRevision, validateEvent, 
             { op: 'list', task_id: url.searchParams.get('task_id') ?? undefined }
           : JSON.parse(await readBounded(request.body, 4096));
       } catch (cause) { return error('Invalid integration request', cause instanceof RangeError ? 413 : 400); }
+      if (['delivery_policy','save_delivery_policy'].includes(body?.op)) {
+        const result=await integrationOperation({db:env.DB,owner,namespace,body,repository,
+          access:{...access,...reviewDeliveryAccess(env,owner,namespace)}});
+        return json(result.body,result.status);
+      }
       const github = githubIntegration(fetcher, env.GITHUB_READ_TOKEN, access.merge_enabled ? env.GITHUB_INTEGRATION_MERGE_TOKEN : null,
         access.publish_enabled ? env.GITHUB_INTEGRATION_PUBLISH_TOKEN : null, repository);
       const rerunJob = integrationCIRerunner({env,owner,verification,fetcher,repository});

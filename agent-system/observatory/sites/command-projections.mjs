@@ -171,7 +171,7 @@ export function commandReads({db,scope,changes,fetcher,readToken,signal,memorySe
     });
   }
   const verification=async task=>all(
-    'SELECT id,task_id,attempt_id,revision,state,updated_at,report_digest FROM verifier_reviews WHERE owner_id=? AND namespace=? AND repository=? AND task_id=? ORDER BY updated_at DESC LIMIT 12',repository,task);
+    "SELECT id,task_id,attempt_id,revision,state,updated_at,report_digest FROM verifier_reviews WHERE owner_id=? AND namespace=? AND repository=? AND task_id=? AND COALESCE(json_extract(snapshot,'$.purpose'),'full')='full' ORDER BY updated_at DESC LIMIT 12",repository,task);
   const verifierRead=params=>verifierQuery({db,owner,namespace,repository,params:new URLSearchParams(params),dispatch:false,now});
   const verifierOperations=()=>readOnce('verifier-operations',()=>verifierRead({view:'operations'}));
   const verifierSummary=()=>readOnce('verifier-overview',async()=>{
@@ -297,7 +297,7 @@ export function commandReads({db,scope,changes,fetcher,readToken,signal,memorySe
       listTasks(),readGitHub(),
       all('SELECT worker_id,seen_at,state FROM task_worker_liveness WHERE owner_id=? AND namespace=? AND seen_at>=? ORDER BY seen_at DESC LIMIT 81',now-86_400_000),
       all("SELECT task_id,version,json_extract(event,'$.kind') AS kind,json_extract(event,'$.state') AS state,json_extract(event,'$.attempt_id') AS attempt_id,json_extract(event,'$.at') AS at FROM task_engine_events WHERE owner_id=? AND namespace=? AND json_extract(event,'$.at')>=? AND json_extract(event,'$.at')<? ORDER BY at DESC,task_id,version DESC LIMIT 601",interval.start,interval.end),
-      all("SELECT r.id,r.task_id,r.revision,r.state,e.kind,e.recorded_at FROM verifier_run_events e JOIN verifier_reviews r ON r.owner_id=e.owner_id AND r.namespace=e.namespace AND r.repository=e.repository AND r.id=e.review_id WHERE e.owner_id=? AND e.namespace=? AND e.repository=? AND e.kind IN ('finalized','execution_interrupted') AND e.recorded_at>=? AND e.recorded_at<? ORDER BY e.recorded_at DESC,r.id LIMIT 601",repository,Date.parse(interval.start),Date.parse(interval.end)),
+      all("SELECT r.id,r.task_id,r.revision,r.state,e.kind,e.recorded_at FROM verifier_run_events e JOIN verifier_reviews r ON r.owner_id=e.owner_id AND r.namespace=e.namespace AND r.repository=e.repository AND r.id=e.review_id WHERE e.owner_id=? AND e.namespace=? AND e.repository=? AND e.kind IN ('finalized','execution_interrupted') AND COALESCE(json_extract(r.snapshot,'$.purpose'),'full')='full' AND e.recorded_at>=? AND e.recorded_at<? ORDER BY e.recorded_at DESC,r.id LIMIT 601",repository,Date.parse(interval.start),Date.parse(interval.end)),
       all("SELECT r.id,r.task_id,r.pr_number,e.version,json_extract(e.event,'$.state') AS state,json_extract(e.event,'$.kind') AS kind,json_extract(e.event,'$.at') AS at,(SELECT json_extract(prior.event,'$.state') FROM integration_events prior WHERE prior.owner_id=e.owner_id AND prior.namespace=e.namespace AND prior.integration_id=e.integration_id AND prior.version=e.version-1) AS previous_state FROM integration_events e JOIN integration_runs r ON r.owner_id=e.owner_id AND r.namespace=e.namespace AND r.id=e.integration_id WHERE e.owner_id=? AND e.namespace=? AND json_extract(e.event,'$.at')>=? AND json_extract(e.event,'$.at')<? ORDER BY at DESC,r.id,e.version DESC LIMIT 601",interval.start,interval.end),
       usageFor(interval),
       all("SELECT id,task_id,pr_number,state,updated_at,record FROM integration_runs WHERE owner_id=? AND namespace=? AND state IN ('blocked','repairing') ORDER BY updated_at DESC,id LIMIT 601"),
@@ -416,7 +416,7 @@ export function commandReads({db,scope,changes,fetcher,readToken,signal,memorySe
       }).filter(entry=>entry.score).sort((a,b)=>b.score-a.score).map(entry=>entry.task),8);
     },
     'verification-patterns':async()=>{
-      const rows=await all("SELECT id,task_id,revision,json_extract(report,'$.criteria') AS criteria FROM verifier_reviews WHERE owner_id=? AND namespace=? AND repository=? AND state IN ('repair-required','rejected') ORDER BY updated_at DESC LIMIT 40",repository);
+      const rows=await all("SELECT id,task_id,revision,json_extract(report,'$.criteria') AS criteria FROM verifier_reviews WHERE owner_id=? AND namespace=? AND repository=? AND state IN ('repair-required','rejected') AND COALESCE(json_extract(snapshot,'$.purpose'),'full')='full' ORDER BY updated_at DESC LIMIT 40",repository);
       const groups=new Map();
       for (const row of rows) for (const item of (safeJson(row.criteria)??[]).filter(criterion=>criterion.status==='failed')) {
         const criterion=bounded(item.id,80);

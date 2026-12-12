@@ -287,3 +287,25 @@ test('expired ambiguous native start releases only the expired receipt without r
   assert.equal(record.phase,'complete');
   assert.equal(record.review_id,'review');
 });
+
+test('custody-only checkpoint uses no model and durably replays only the sealed tree receipt',async()=>{
+  const {runVerifierCycle}=await import('./ecc-verifier-worker.mjs');
+  let saved, inspections=0, reports=0;
+  const claim={id:'review',purpose:'custody',base_revision:'a'.repeat(40),revision:'b'.repeat(40)};
+  const report={kind:'custody_sealed',tree:'c'.repeat(40),base:claim.base_revision,revision:claim.revision};
+  const cycle={store:{load:async()=>saved,save:async v=>{saved=structuredClone(v);}},resolveWorkspace:async()=>({cwd:'D:/sealed'}),
+    execute:async()=>assert.fail('custody must never invoke the semantic Verifier'),
+    confirmCustody:async({claim:current})=>{assert.deepEqual(current,claim);inspections++;return report;},
+    transport:async body=>{
+      if(body.op==='claim')return {claim};
+      assert.equal(body.op,'report');
+      assert.deepEqual(body.report,report);
+      reports++;
+      if(reports===1)throw Error('acknowledgement lost');
+      return {review:{purpose:'custody',outcome:'custody-sealed'}};
+    }};
+  await assert.rejects(runVerifierCycle(cycle),/acknowledgement lost/);
+  assert.equal(saved.phase,'report');
+  assert.equal((await runVerifierCycle(cycle)).review.outcome,'custody-sealed');
+  assert.equal(inspections,1);
+});

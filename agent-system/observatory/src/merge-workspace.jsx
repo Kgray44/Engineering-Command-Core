@@ -1,5 +1,5 @@
-import { DeliverySettings } from './delivery-settings.jsx';
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { DeliveryPolicyPreview, DeliverySettings } from './delivery-settings.jsx';
+import { useEffect, useRef, useState } from 'react';
 import { GitMerge, GitPullRequest, RefreshCw } from 'lucide-react';
 import { motion, useReducedMotion } from 'motion/react';
 import { taskHref } from './task-workspace.mjs';
@@ -21,6 +21,12 @@ async function integrationRequest(headers, search = '', body) {
   const data = await response.json();
   if (!response.ok) throw new Error(data.error ?? 'Integration request failed');
   return data;
+}
+
+const policyRequest=(query,body)=>integrationRequest({},query,body);
+
+export function TaskDeliveryDefaults() {
+  return <DeliveryPolicyPreview request={policyRequest}/>;
 }
 
 export function useIntegrationRuns(headers, enabled, taskId) {
@@ -75,7 +81,6 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
   const reduce = useReducedMotion();
   const { runs, access, loading, error, reload } = useIntegrationRuns(headers, !demo);
   const verification = headers?.['x-observatory-verification'];
-  const policyRequest = useCallback((query, body) => integrationRequest({}, query, body), []);
   useEffect(() => {
     if (!selected) return;
     let active = true;
@@ -196,7 +201,11 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
         {run.evidence.required_approvals > 0 && ' · ' + run.evidence.required_approvals + ' required approvals'}</p>}
       {run.evidence?.detail && <p className="notice">{run.evidence.detail}</p>}
       {run.publication && <p>PR publication <strong>{run.publication.status}</strong></p>}
-      {run.transfer && <p>Candidate transfer <strong>{run.transfer.status}</strong></p>}
+      {run.transfer && <p>Candidate transfer <strong>{run.transfer.status}</strong>
+        {run.transfer.reason==='initial_inventory_not_verified'&& <>. The initial Git inventory could not be verified against the authorized files.</>}
+        {run.transfer.reason==='exact_readback_unavailable'&& <>. Awaiting confirmation of the exact GitHub ref before publication.</>}</p>}
+      {run.same_pull_advance?.blocker && <p role="status">Repair publication is awaiting exact GitHub confirmation.
+        {run.same_pull_advance.blocker==='prior_head_still_observed'&& ' The pull request still shows the prior head.'}</p>}
       {run.policy.auto_source_repair && <p>Automatic source repair <strong>{run.policy.auto_source_repair.status}</strong>
         {run.policy.auto_source_repair.reason && <small> {run.policy.auto_source_repair.reason}</small>}</p>}
       {autoCI && <p>Automatic CI reruns <strong>{autoCI.status}</strong>
@@ -253,7 +262,17 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
             {!repair.usage.complete && ' · observed lower bound'}</small>}
         </span></li>)}
       </ol></section>}
-      {!['merged', 'deployed'].includes(run.state) && <div className="integration-controls">
+      {run.delivery_generation_merge && <p role="status">
+        {run.delivery_generation_merge.state==='merge_rejected'
+          ? `GitHub rejected the exact merge request (HTTP ${run.delivery_generation_merge.http_status}).`
+          : 'ECC stopped before sending the merge request because its authorization or GitHub preflight no longer passed.'}
+        {' '}No second request will be sent automatically. The original PR and candidate are preserved.
+      </p>}
+      {run.delivery_generation_disposition?.state==='repair_budget_exhausted' && <p role="status">
+        Required CI failed on this exact PR revision after all authorized continuation attempts were used.
+        No further automatic write will occur. The original PR and candidate are preserved.
+      </p>}
+      {!run.delivery_generation_merge && !run.delivery_generation_disposition && !['merged', 'deployed'].includes(run.state) && <div className="integration-controls">
         {!run.pr_number && !run.stopped && (run.task || run.reviewed_source) && access.publish_enabled && <form onSubmit={event => {
           event.preventDefault();
           change('publish', { head_sha: run.head_sha });
@@ -262,7 +281,7 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
             I approve publication of this exact candidate to GitHub.</label>
           <button className="primary-button" disabled={busy || !confirm}>
             {run.publication && run.publication.status !== 'rejected' ? 'Reconcile publication' :
-              run.transfer && !['verified','failed'].includes(run.transfer.status) ? 'Reconcile transfer' : 'Publish reviewed PR'}
+              run.transfer && !['verified','failed'].includes(run.transfer.status) ? 'Reconcile transfer' : run.policy?.sequence==='pr_first' ? 'Publish candidate PR' : 'Publish reviewed PR'}
           </button>
           <small>{access.transfer_enabled
             ? 'If the candidate exists only on the worker, this queues transfer. Confirm publication again after the branch is verified.'

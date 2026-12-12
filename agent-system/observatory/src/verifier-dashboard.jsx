@@ -266,13 +266,15 @@ function Choice({label, value, choices, empty, onChange}) {
 }
 
 function HistoryRun({run, title, href}) {
-  const value = run.operational_status ?? (run.state === 'superseded' && run.outcome ? run.outcome : run.state);
+  const preliminary=run.purpose==='custody'?'Git custody only':run.purpose==='completion'?'Pre-PR completion check':null;
+  const value=run.purpose==='custody'&&run.outcome==='custody-sealed'?'custody-sealed':
+    run.operational_status??(run.state==='superseded'&&run.outcome?run.outcome:run.state);
   return <li>
     <a className="verifier-history-run" href={href}>
       <RunTitle run={run} title={title}/>
       <span><Outcome value={value}/><small>{run.current === true ? 'Current candidate' :
         run.current === false ? 'Historical candidate' : 'Applicability unreported'}</small></span>
-      <span className="verifier-history-detail">{triggerLabel(run.trigger)}
+      <span className="verifier-history-detail">{preliminary??triggerLabel(run.trigger)}
         <small>{run.worker_id ?? 'Worker unreported'}</small></span>
       <span className="verifier-history-detail">{elapsed(run.execution_ms)}
         <small>{when(run.completed_at ?? run.updated_at)}</small></span>

@@ -306,7 +306,7 @@ function lineage(engine, review, related, deliveries) {
       title:repaired?'Repair attempt':'Implementation attempt',revision:attempt.candidate_revision??attempt.revision,
       state:attempt.state,occurred_at:attempt.started_at??attempt.created_at??null});
     for (const run of reviews.filter(item=>item.attempt_id===attempt.id).sort((a,b)=>(a.requested_at??a.updated_at)-(b.requested_at??b.updated_at))) {
-      steps.push({kind:'verification',id:run.id,run_id:run.id,title:'Independent verification',revision:run.revision,
+      steps.push({kind:'verification',id:run.id,run_id:run.id,title:run.purpose==='completion'?'Pre-PR completion check':'Independent verification',revision:run.revision,
         state:run.outcome??run.state,occurred_at:run.requested_at??null});
       if (receipts.has(run.id)) steps.push({kind:'repair_requested',id:run.id+'-repair',run_id:run.id,
         title:'Verifier repair authorized',revision:run.revision,occurred_at:null});

@@ -668,7 +668,8 @@ export function VerifierRunProfile({
       </span><Status value={run.outcome ?? run.operational_status ?? run.state}/></div>
       <Heading ref={title} tabIndex={primaryHeading ? -1 : undefined}>{run.title ?? run.task_id}</Heading>
       <div className="vr-run-subtitle">
-        <span>{run.diagnostic ? 'Diagnostic reverification' : 'Independent candidate verification'}</span>
+        <span>{run.purpose==='custody'?'Git custody only':run.purpose==='completion'?'Pre-PR completion check':
+          run.diagnostic?'Diagnostic reverification':'Independent candidate verification'}</span>
         <span>{run.trigger ? label(run.trigger) : 'Trigger unknown'}</span>
         {run.project_name && <span>{run.project_name}{run.subproject_name ? ' / ' + run.subproject_name : ''}</span>}
         <a className="text-button" href={taskHref(run.task_id)}>Open Task <ArrowRight size={14} aria-hidden="true"/></a>
@@ -679,8 +680,8 @@ export function VerifierRunProfile({
       </div>
       {live && run.operational_status!=='report-pending' && (run.stage || currentStage) && <p className="vr-current-stage"><CircleDot size={15} aria-hidden="true"/>
         {run.activity ?? eventLabels[run.stage ?? currentStage.kind] ?? label(run.stage ?? currentStage.kind)}</p>}
-      {(run.blocker ?? run.queue_reason ?? run.interruption_reason) && <p className="notice">
-        <CircleAlert size={16} aria-hidden="true"/>{run.blocker ?? run.queue_reason ?? label(run.interruption_reason)}</p>}
+      {(run.continuation_blocker ?? run.blocker ?? run.queue_reason ?? run.interruption_reason) && <p className="notice">
+        <CircleAlert size={16} aria-hidden="true"/>{run.continuation_blocker ?? run.blocker ?? run.queue_reason ?? label(run.interruption_reason)}</p>}
       <RunActions key={run.id} run={run} headers={headers} runHref={runHref} refresh={loadMore}/>
     </header>
     <SummaryMetrics run={run} criteria={criteria} findings={findings}/>

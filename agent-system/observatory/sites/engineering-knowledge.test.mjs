@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { parseDevelopmentNote } from '../development-notes.mjs';
+import { proposedTask } from '../intake.mjs';
 import { advanceEngineeringKnowledge, readEngineeringKnowledgeHealth, readEngineeringNotes, recordEngineeringContext } from './engineering-knowledge.mjs';
 import { engineeringMemoryOperation } from './engineering-memory.mjs';
 import { findExecutionMemory } from './execution-claim.mjs';
+import { readExecutionTask } from './execution-readers.mjs';
 import { applyMigrations, openPartition } from './sqlite-runtime.mjs';
 
 const owner='fixture-owner';
@@ -17,7 +19,8 @@ function fixture(t, settings) {
   const part=openPartition(':memory:');
   t.after(()=>part.sqlite.close());
   applyMigrations(part.sqlite,settings);
-  const task={id:taskId,repository:scope.repository};
+  const task=proposedTask({title:'Timestamp ordering',objective:'Reject backward timestamps before conversion.',
+    primary:'backend',profile_id:'backend',criteria:['Correctly order exact timestamps.']},main,()=>taskId.slice(5),scope.repository);
   part.sqlite.prepare('INSERT INTO proposals(owner_id,namespace,task_id,created_at,record) VALUES(?,?,?,?,?)')
     .run(owner,scope.namespace,taskId,new Date(now).toISOString(),JSON.stringify(task));
   return part;
@@ -43,6 +46,8 @@ test('historical backfill pages beyond twenty, survives retries and quarantines 
   for(let i=0;i<26;i++) insertReview(sqlite,'historical_'+i,{key:'ordering_'+i,attempt:'attempt_'+i});
   insertReview(sqlite,'malformed',{attempt:'malformed_attempt'});
   sqlite.prepare("UPDATE verifier_reviews SET report='null' WHERE id='malformed'").run();
+  insertReview(sqlite,'completion_only',{attempt:'completion_attempt'});
+  sqlite.prepare("UPDATE verifier_reviews SET snapshot=json_set(snapshot,'$.purpose','completion') WHERE id='completion_only'").run();
   insertReview(sqlite,'incomplete_receipt',{state:'passed',attempt:'incomplete_attempt',revision:'c'.repeat(40),
     previous:'historical_1',key:'ordering_1'});
   sqlite.prepare("UPDATE verifier_reviews SET snapshot=json_remove(snapshot,'$.spec_version') WHERE id IN ('historical_1','incomplete_receipt')").run();
@@ -91,6 +96,25 @@ test('ingestion failure is recorded and retry resumes the persisted source',asyn
   await process(DB,now+30_000);
   assert.equal((await readEngineeringKnowledgeHealth(DB,scope,now+45_000)).state,'active');
   assert.equal((await readEngineeringNotes(DB,scope,taskId)).notes.length,1);
+});
+
+test('completion-only findings stay out of historical defect recommendations',async t=>{
+  const {DB,sqlite}=fixture(t);
+  const at=new Date(now).toISOString();
+  sqlite.prepare('UPDATE proposals SET engine=? WHERE task_id=?').run(JSON.stringify({state:'verifying',
+    attempts:[{id:attemptId,state:'verifying',revision:main,candidate_revision:main}],
+    event:{operation_id:'initial_qualification',at}}),taskId);
+  insertReview(sqlite,'missing_implementation_1');
+  insertReview(sqlite,'missing_implementation_2',{attempt:'completion_retry'});
+  sqlite.prepare("UPDATE verifier_reviews SET snapshot=json_set(snapshot,'$.purpose','completion')").run();
+  const completion=await readExecutionTask({db:DB,scope,taskId,now,reviewId:'missing_implementation_1'});
+  assert.equal(completion.state,'READY');
+  assert.equal(completion.repair,null);
+  assert.deepEqual(completion.repair_loops,[]);
+  insertReview(sqlite,'defective_candidate_1',{attempt:'defect_attempt_a'});
+  insertReview(sqlite,'defective_candidate_2',{attempt:'defect_attempt_b'});
+  const history=await readExecutionTask({db:DB,scope,taskId,now});
+  assert.deepEqual(new Set(history.repair_loops[0].attempt_ids),new Set(['defect_attempt_a','defect_attempt_b']));
 });
 
 test('structured and legacy notes survive telemetry updates with exact source identity and filtering',async t=>{

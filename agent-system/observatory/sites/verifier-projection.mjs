@@ -101,11 +101,15 @@ export function projectVerifierReview(row, events = [], detail = false) {
     spec_version:snapshot.spec_version,base_revision:snapshot.base_revision,branch:snapshot.branch ?? null,
     tree:report?.tree ?? events.findLast(item=>item.kind==='candidate_validated')?.payload?.tree ?? null,authority:'independent_assessment_only',report_digest:detail ? row.report_digest : undefined,
     state:row.display_state,current:Boolean(row.current),outcome:report?.outcome ?? null,trigger:row.trigger,
+    purpose:snapshot.purpose??'full',
     diagnostic:Boolean(row.diagnostic_request_id),can_cancel:row.display_state==='queued'&&Boolean(row.current),
     can_reverify:Boolean(row.can_reverify) && operationalStatus!=='worker-stopped-reporting',
     policy_mode:row.policy_id ? 'independent' : 'manual',
     repair_count:snapshot.repair_count??null,
     repair_limit:snapshot.policy?.max_repairs ?? null,
+    continuation_blocker:report?.outcome==='repair-required'&&snapshot.published_binding?
+      snapshot.repair_count>=snapshot.policy?.max_repairs?'Automatic continuation budget exhausted':
+      snapshot.continuation_scope==='not_configured'?'Protected PR continuation lacks an authorized file scope':null:null,
     worker_id:row.worker_id ?? null,heartbeat_at:row.heartbeat_at ?? null,
     worker_stale:stale,operational_status:operationalStatus,
     requested_at:row.requested_at ?? null,assigned_at:row.assigned_at ?? null,started_at:row.started_at ?? null,candidate_ready_at:snapshot.candidate_ready_at??null,

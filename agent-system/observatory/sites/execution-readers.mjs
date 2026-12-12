@@ -117,9 +117,10 @@ function extractScope(row) {
 }
 
 const eligibleStates=['admitted','scheduled','queued','running','pausing','verifying'];
+const fullReview = review => (review.snapshot?.purpose ?? 'full')==='full';
 function repairHistory(reviews,events) {
   const receipts=new Map(events.filter(event=>event.review_id).map(event=>[event.review_id,event]));
-  return reviews.filter(review=>review.state==='repair-required' && review.report?.criteria).map(review=>{
+  return reviews.filter(review=>fullReview(review) && review.state==='repair-required' && review.report?.criteria).map(review=>{
     const failed=review.report.criteria.filter(item=>item.status==='failed');
     const signature=failed.map(item=>item.id+': '+executionText(item.finding,160).toLowerCase().replace(/\b\d+\b/g,'#')).sort().join(' | ').slice(0,200);
     const receipt=receipts.get(review.id);
@@ -188,8 +189,8 @@ export async function readExecutionTask({db,scope,taskId,reviewId,now=Date.now()
   const history=repairHistory(reviews,events);
   const loop=detectRepairLoop(history).map(item=>({...item,evidence:history.filter(entry=>item.attempt_ids.includes(entry.id))
     .map(entry=>manifest('review-' + entry.review_id,'Independent Verifier report',reviewRef(entry.review_id)))}));
-  const exact=reviewId ? reviews.find(item=>item.id===reviewId) :
-    reviews.find(item=>item.state==='repair-required' && item.attempt_id===latest?.id && item.revision===latest?.candidate_revision);
+  const exact=reviewId ? reviews.find(item=>fullReview(item) && item.id===reviewId) :
+    reviews.find(item=>fullReview(item) && item.state==='repair-required' && item.attempt_id===latest?.id && item.revision===latest?.candidate_revision);
   const reviewedAttempt=exact && attempts.find(item=>item.id===exact.attempt_id);
   const lessons=(await searchEngineeringLessons({db,scope,query:history[0]?.signature ?? task.title,
     match:{project_id:row.project_id,task_type:task.classification?.primary},limit:4,now}).catch(()=>({lessons:[]}))).lessons;

@@ -1,3 +1,4 @@
+import {generationTransferOperations} from './delivery-generation-worker.mjs';
 import { githubAppRepositoryReader } from './github-app-reader.mjs';
 import { readBounded } from './github.mjs';
 import { MAX_SYNC_BYTES, validateProjection, storeProjection } from './sync.mjs';
@@ -5,7 +6,7 @@ import { isTaskWorkerKey, taskOperation } from './task-engine.mjs';
 import { ingestTaskTelemetry, telemetryBaseline, sha256 } from './task-telemetry.mjs';
 import { telemetryTaskId } from '../telemetry-delta.mjs';
 import { mcpOwnerCommands,taskEngineToolSchema } from './task-engine-tool-schema.mjs';
-import { integrationAccess, integrationOperation, integrationWorkerOps } from './integration-runs.mjs';
+import { integrationAccess, integrationOperation, integrationWorkerOps, reviewDeliveryAccess } from './integration-runs.mjs';
 import { githubIntegration } from './github-integration.mjs';
 import { integrationCIRerunner } from './ci-controls.mjs';
 import { verifierOperation } from './verifier.mjs';
@@ -94,9 +95,14 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
    if (!application||args.verification!==undefined||owner!==env.OBSERVATORY_TASK_ENGINE_OWNER_ID ||
        !isTaskWorkerKey(key)||[env.OBSERVATORY_TASK_WORKER_KEY,env.OBSERVATORY_VERIFIER_WORKER_KEY].includes(key)||
        !isTaskWorkerKey(args.delivery_key)||await sha256(args.delivery_key)!==await sha256(key) ||
-       !['delivery_tick','integration_claim','integration_begin','integration_report'].includes(args.request?.op)) return result({status:403,error:'Separate live delivery authorization required'},true);
+       !(['delivery_tick','integration_claim','integration_begin','integration_report'].includes(args.request?.op)||
+         generationTransferOperations.has(args.request?.op))) return result({status:403,error:'Separate live delivery authorization required'},true);
    const rerunJob=integrationCIRerunner({env,owner,verification:null,fetcher,repository});
    const access={...integrationAccess(env,owner,'live'),ci_enabled:Boolean(rerunJob)};
+   if(generationTransferOperations.has(args.request.op)&&!access.generations_enabled)
+     return result({status:403,error:'Scoped generation delivery is disabled'},true);
+   if(!access.automatic_delivery_enabled)
+     return result({status:403,error:'Autonomous delivery worker unavailable'},true);
    let readerStatus=null;
    const reader=githubAppRepositoryReader({issuer:env.ECC_GITHUB_CHECKS_APP_ID,installation:env.ECC_GITHUB_CHECKS_INSTALLATION_ID,
      secret:env.ECC_GITHUB_CHECKS_APP_PEM,repository,fetcher,diagnostic:status=>{readerStatus=status;}});
@@ -117,10 +123,12 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
    if(worker && (!isTaskWorkerKey(args.verifier_key) ||
       await sha256(args.verifier_key)!==await sha256(env.OBSERVATORY_VERIFIER_WORKER_KEY)))
      return result({status:403,error:'Verifier credential required'},true);
-   const response=await verifierOperation({db:env.DB,owner,namespace,repository,body:args.request,access:worker?'worker':'owner',taskValidate:validate});
+   const response=await verifierOperation({db:env.DB,owner,namespace,repository,body:args.request,access:worker?'worker':'owner',taskValidate:validate,
+     reviewDeliveryAccess:reviewDeliveryAccess(env,owner,namespace)});
    if (worker && ['claim','report'].includes(args.request.op) && response.status<400)
      await scheduleEngineeringKnowledge(context,env.DB,executionScope(application,owner,namespace), args.request.op==='report'?'verifier':undefined);
-   if (worker && args.request.op==='claim' && response.status===200 && response.body.claim) {
+   if (worker && args.request.op==='claim' && response.status===200 && response.body.claim &&
+       (response.body.claim.purpose??'full')==='full') {
      const claim=response.body.claim;
      const scope=executionScope(application,owner,namespace);
      const augmented=await withinContextBudget((async()=>{
