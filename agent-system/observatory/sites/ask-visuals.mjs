@@ -33,6 +33,26 @@ function row(source, record) {
   };
 }
 
+function distinguishRows(rows) {
+  const labels = new Map();
+  for (const [id, item] of rows) {
+    const label = [item.title, item.description].join(' ').trim().toLowerCase();
+    const matching = labels.get(label) ?? [];
+    matching.push({ id, item });
+    labels.set(label, matching);
+  }
+  for (const matching of labels.values()) {
+    if (matching.length < 2) continue;
+    for (const { id, item } of matching) {
+      item.title = item.fullTitle;
+      const sameTitle = matching.some(other => other.item !== item &&
+        other.item.fullTitle.toLowerCase() === item.fullTitle.toLowerCase());
+      item.description = sameTitle ? 'Record ' + id.replace(/^task_/, '') : undefined;
+    }
+  }
+  return [...rows.values()];
+}
+
 export function askVisual(kind, data, evidence, sources) {
   if (!data) return null;
   const records = new Map(evidence.map(entry => [entry.id,entry.record]));
@@ -44,7 +64,7 @@ export function askVisual(kind, data, evidence, sources) {
       if (item) items.set(source.canonicalId, item);
       if (items.size === 6) break;
     }
-    return [...items.values()];
+    return distinguishRows(items);
   };
   if (kind === 'running-work') {
     const groups = activityGroups.map(([label,key,collection,type,id]) => {
