@@ -253,8 +253,10 @@ test('Command Center navigation and owner Memory controls work through a real de
   await dialog.waitFor({state:'hidden'});
 
   await askTrigger.and(page.locator(':focus')).waitFor();
-  await page.clock.install();
-  await page.clock.pauseAt(new Date(Date.now()+100));
+  // Give a slow browser a deterministic interval in which to install its clock.
+  const pausedAt=new Date();
+  await page.clock.install({time:new Date(pausedAt.getTime()-60_000)});
+  await page.clock.pauseAt(pausedAt);
   await askTrigger.click();
   await outward.waitFor({state:'attached'});
   await observeClose();
