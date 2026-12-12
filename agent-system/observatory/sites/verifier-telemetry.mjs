@@ -7,7 +7,7 @@ const failure = (status, error) => ({ status, body: {error} });
 const verifierEventLimit = 400;
 export const verifierHeartbeatFreshMs = 120_000;
 const suites = new Set(['node_test','npm_test','vitest','playwright','pytest','cargo_test','go_test','dotnet_test']);
-const simpleStages = new Set(['worker_started','workspace_unavailable','investigation_started','report_prepared']);
+const simpleStages = new Set(['worker_started','workspace_preparing','workspace_unavailable','investigation_started','report_prepared']);
 const reasons = new Set(['execution_stopped','candidate_unavailable','lease_expired']);
 const scope = 'owner_id=? AND namespace=? AND repository=?';
 const testCountFields = ['total','suites','passed','failed','cancelled','skipped','todo'];
@@ -37,6 +37,9 @@ function safeEvent(event, criteria) {
   let category='lifecycle', payload={};
   if (simpleStages.has(kind) && !Object.keys(fields).length) {
     if (kind==='workspace_unavailable') payload={severity:'warning'};
+  } else if(kind==='workspace_storage_denied' && Object.keys(fields).length===1 &&
+      Number.isSafeInteger(fields.required_bytes) && fields.required_bytes>=0) {
+    payload={severity:'warning',required_bytes:fields.required_bytes};
   } else if (kind==='candidate_validated' && Object.keys(fields).length===1 && isRevision(fields.tree)) {
     payload={tree:fields.tree};
   } else if (kind==='objective_started' && Object.keys(fields).length===1 && criteria.has(fields.criterion_id)) {

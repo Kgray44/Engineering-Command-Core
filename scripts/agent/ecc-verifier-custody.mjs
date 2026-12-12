@@ -302,7 +302,7 @@ async function checkSealed({git,home,cwd,seal}) {
 
 /** Opt-in host trust: copy exact registered Git objects only; never execute candidate config, hooks or remotes. */
 export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim,application,repository,registryPath,
-  checkStorage=verifierStorageReady,systemDrive=process.env.SystemDrive,signal,run=runFile,remove=rm}) {
+  checkStorage=verifierStorageReady,systemDrive=process.env.SystemDrive,signal,run=runFile,remove=rm,onDeferred}) {
   if(!Object.hasOwn(defaultRepos,application)||repository!==defaultRepos[application]||claim?.repository!==repository||
       !task.test(claim.task_id??'')||!attempt.test(claim.attempt_id??'')||!sha.test(claim.revision??'')||
       !sha.test(claim.base_revision??'')||!isAbsolute(sourceRoot)||!isAbsolute(targetRoot)||!isAbsolute(gitBin)||
@@ -318,7 +318,12 @@ export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim
       samePath(parse(sourceRoot).root,sourceRoot)||samePath(parse(targetRoot).root,targetRoot)||
       within(sourceRoot,gitBin)||within(targetRoot,gitBin)) throw Error('Verifier custody roots are not isolated');
   let git=safeGit(gitBin,stageSignal,run);
-  const reserve=requiredBytes=>checkStorage({targetRoot,systemDrive,requiredBytes});
+  const reserve=async requiredBytes=>{
+    const ready=await checkStorage({targetRoot,systemDrive,requiredBytes});
+    if(!ready&&requiredBytes<=BigInt(Number.MAX_SAFE_INTEGER))
+      await onDeferred?.({kind:'workspace_storage_denied',required_bytes:Number(requiredBytes)});
+    return ready;
+  };
   if(!await reserve(0n))return null;
   const seal={application,repository,task_id:claim.task_id,attempt_id:claim.attempt_id,revision:claim.revision,
     base_revision:claim.base_revision,...custodyHistory(claim),tree:claim.tree??null};
