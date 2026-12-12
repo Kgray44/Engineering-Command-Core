@@ -5,7 +5,8 @@ import { commandReads } from './command-projections.mjs';
 import { answerDepth, briefingWindow, isWorkspaceOverview, phaseNumber, wantsBriefAnswer } from './command-facts.mjs';
 import { compileSchema } from './intelligence/schema.mjs';
 import { redactText } from './intelligence/security.mjs';
-import { acceptChat, chatHistory, chatMetrics, chatOutput, chatPrompt, isPlanningFollowup, needsFailureContext, presentChangedAnswer, presentChat, presentChatSources, pullChatHeading, safeChatHistory, selectChatReads, summarizeRecentPulls, uniqueChatSources, visibleChatText } from './ask-chat.mjs';
+import { acceptChat, chatHistory, chatMetrics, chatOutput, chatPrompt, failureFollowupScope, isPlanningFollowup, needsFailureContext, presentChangedAnswer, presentChat, presentChatSources, pullChatHeading, safeChatHistory, selectChatReads, summarizeRecentPulls, uniqueChatSources, visibleChatText } from './ask-chat.mjs';
+import { askVisual, visualReferences } from './ask-visuals.mjs';
 import { askRetrievalPlanner, clarificationOptions, plannedChatReads } from './ask-planner.mjs';
 import { sha256 } from './task-telemetry.mjs';
 
@@ -133,6 +134,10 @@ const sourceItems=(kind,data,subject)=> {
       firstObservedAt:group.firstObservedAt,lastObservedAt:group.lastObservedAt,coverage:group.coverage})));
   if (kind==='delivery') return data.map(entry=>item('delivery',entry.task_id,entry.id+':'+entry.version,entry));
   if (kind==='task-search') return data.map(task=>item('task',task.id,task.version,task));
+  if (kind==='task-failures') return [
+    item('failure-scope','tasks','current-failures',{title:'Task Control Center',total:data.total,fromConversation:data.fromConversation}),
+    ...data.tasks.map(task=>item('task',task.id,task.version,task)),
+  ];
   if (kind==='planning-docs') return data.map(({path,revision,title,heading,excerpt,commit,start,end,page,phase,authority,pullRequest})=>({
     ...item('planning-document',path,pullRequest?revision+':'+commit:revision,{title,heading,excerpt,path,
       ...(page?{page,authority,...(phase?{phase}:{})}:{}),...(pullRequest?{pullRequest}:{})}),
@@ -197,8 +202,11 @@ export async function prepareCommand({kind,reads,subject,fitsTextInput,retrieval
       if(named&&!isPlanningFollowup(conversation.question)) conversation.history=[];
     }
   }
-  const operations=retrievalPlan?await plannedChatReads(retrievalPlan,{...subject,...conversation},reads)
-    :chat?selectChatReads({...scopedSubject,...conversation}):[{kind,...subject}];
+  const failureScope=chat&&failureFollowupScope(scopedSubject);
+  const recoverFailure=failureScope&&(retrievalPlan?.clarification==='failure'||!retrievalPlan&&needsFailureContext(scopedSubject));
+  const operations=recoverFailure?[failureScope]
+    :retrievalPlan?await plannedChatReads(retrievalPlan,{...subject,...conversation},reads)
+      :chat?selectChatReads({...scopedSubject,...conversation}):[{kind,...subject}];
   if(chat&&planningUnavailable&&operations.some(({kind,detail})=>kind==='verifier-overview'||kind==='overview'&&!detail)) {
     operations.push({kind:'running-work'});
   }
@@ -210,6 +218,9 @@ export async function prepareCommand({kind,reads,subject,fitsTextInput,retrieval
     const data=await reads.read(kind,args);
     return {kind,data,selection,sources:data?sourceItems(kind,data,args):[]};
   }));
+  const primary=packets.find(packet=>packet.sources.length);
+  const primaryRecords=new Set(primary?.sources);
+  const primaryAliases=new Set();
   const sources=[];
   const evidence=[];
   const ids=new Set();
@@ -228,6 +239,7 @@ export async function prepareCommand({kind,reads,subject,fitsTextInput,retrieval
     if(ids.has(key)) continue;
     ids.add(key);
     const id='s'+(sources.length+1);
+    if(primaryRecords.has(record)) primaryAliases.add(id);
     sources.push({id,type,canonicalId,revision:contentRevision});
     evidence.push({id,type,record:JSON.parse(message)});
     if(record.location) documentLocations[id]=record.location;
@@ -246,12 +258,24 @@ export async function prepareCommand({kind,reads,subject,fitsTextInput,retrieval
   }
   const recentPulls=packets.find(packet=>packet.kind==='recent-pulls'&&packet.sources.length>0);
   const blockers=packets.find(packet=>packet.kind==='blockers')?.data;
-  const recordedReply=blockers?blockerReply(blockers):null;
+  const failures=packets.find(packet=>packet.kind==='task-failures')?.data;
+  const failedTask=failures?.total===1?failures.tasks[0]:null;
+  const failureReply=failures?{
+    heading:failedTask?'Task failure':failures.total?'Which failed Task?':'No matching Task failure',
+    reply:{answer:failedTask
+      ? (failedTask.title??'The Task')+' is marked failed. '+(failedTask.failureReason??'The Task record has no failure reason.')
+      : failures.total?'I found '+failures.total+' failed Tasks '+(failures.fromConversation?'from the previous answer':'in this scope')+'. Which one did you mean?'
+        :failures.fromConversation?'None of the Tasks from the previous answer are currently marked failed.':'No Tasks in this scope are currently marked failed.'},
+  }:null;
+  const recordedReply=failureReply??(blockers?blockerReply(blockers):null);
   let pullSummary;
+  let visual;
   const makeInput=(evidenceTruncated=false)=>{
     pullSummary=recentPulls&&(!retrievalPlan||retrievalPlan.cards)
       ?summarizeRecentPulls(conversation.question,evidence,recentPulls.selection.pullMode):null;
+    visual=chat&&askVisual(primary?.kind,primary?.data,evidence,sources.filter(source=>primaryAliases.has(source.id)));
     return { ...(chat?{...conversation,responseDepth,metrics:chatMetrics(evidence)}:{}), evidence, missing,
+      ...(visual?{visualEvidence:visual.kind}:{}),
       ...(retrievalPlan?{allowCards:retrievalPlan.cards}:{}),
       ...(blockers?{blockerScope:blockers.project?'selected project and its subprojects':'workspace, no project selected'}:{}),
       ...(pullSummary?{pullRequestCounts:pullSummary.counts}:{}),
@@ -270,6 +294,9 @@ export async function prepareCommand({kind,reads,subject,fitsTextInput,retrieval
   const hasPlanningDocs=Object.keys(documentLocations).length>0;
   const summary=pullSummary??(workspaceOverview?workspaceSummary(evidence):null);
   return {input,
+    ...(visual?{visual,activityOnly:packets.filter(packet=>packet.sources.length).length===1}:{}),
+    ...(failures?{failureChoice:failures.total!==1,failureRefs:sources.filter(source=>source.type==='task'&&
+      failures.tasks.some(task=>task.id===source.canonicalId)).map(source=>source.id)}:{}),
     ...(chat?{exactVerifierIds:operations.filter(operation=>operation.kind==='verifier-run').map(operation=>operation.id)}:{}),
     ...(planningUnavailable?{planningUnavailable}:{}),
     ...(recordedReply?{heading:recordedReply.heading,recordedReply}:{}),
@@ -290,7 +317,7 @@ export function registerCommandIntelligence(registry,{readOptions=()=>({})}={}) 
   const planningByRequest=new WeakMap();
   for(const [id,[label,tier,kind,subjectSchema,prompt]] of Object.entries(definitions)) {
     const chat=id==='INT-08';
-    registry.register({id,label,tier,group:'command',promptVersion:chat?18:id==='INT-09'?2:1,schemaVersion:chat?5:1,subjectSchema,
+    registry.register({id,label,tier,group:'command',promptVersion:chat?19:id==='INT-09'?2:1,schemaVersion:chat?6:1,subjectSchema,
       ...(chat?{inputTokens:40_000,planner:askRetrievalPlanner}:{}),
       prompt:factsPrompt+' '+prompt,outputSchema:chat?chatOutput:id==='INT-17'?changelog:advice,
       acceptOutput(value,prepared,refs) {
@@ -298,12 +325,14 @@ export function registerCommandIntelligence(registry,{readOptions=()=>({})}={}) 
       },
       ...(chat?{present:presentChat,presentChangedAnswer,presentSources:uniqueChatSources,referenceIds:(_value,prepared)=>[
         ...(prepared.summary?.refs??[]),
+        ...visualReferences(prepared.visual),
+        ...(prepared.failureRefs??[]),
         ...prepared.input.evidence.filter(({type,record})=>type==='planning-document'&&record.pullRequest).map(({id})=>id),
       ]}:{}),
       ...(id==='INT-09'?{present:presentAttention}:{}),
       async prepare(context) {
         const {db,scope,subject,signal}=context;
-        if (chat&&(!subject.question.trim()||!context.retrievalPlan&&needsFailureContext(subject))) return null;
+        if (chat&&(!subject.question.trim()||!context.retrievalPlan&&needsFailureContext(subject)&&!failureFollowupScope(subject))) return null;
         if (kind==='briefing') {
           try {briefingWindow(subject);} catch {return null;}
         }
@@ -352,7 +381,8 @@ export async function commandReadRoute({request,url,db,scope,fetcher,readToken,m
     const reads=commandReads({db,scope,readToken,memorySearch,changes:createChangeReader({db,scope,fetcher,token:readToken,signal:request.signal})});
     const result=await prepareCommand({kind:'ask',reads,subject:ask});
     return {status:200,body:result?{state:'READY',sources:uniqueChatSources(result.sources,result,true),coverage:result.coverage,
-      ...(result.recordedReply||result.documentLocations?{presentation:{...result.recordedReply,sources:presentChatSources(result)}}:{}),
+      ...(result.recordedReply||result.documentLocations||result.visual?{presentation:{...result.recordedReply,
+        ...(result.visual&&{visual:result.visual}),sources:presentChatSources(result)}}:{}),
       input:{evidence:result.input.evidence,metrics:result.input.metrics}}:{state:'SOURCE_UNAVAILABLE'}};
   }
   if(request.method!=='GET') return {status:405,body:{state:'INVALID_REQUEST'}};

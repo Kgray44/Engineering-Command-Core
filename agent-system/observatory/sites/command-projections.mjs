@@ -5,6 +5,7 @@ import { peekGitHub } from './github-cache.mjs';
 import { activityHref } from '../src/github-activity.mjs';
 import { planningRepository } from '../src/planning-source.mjs';
 import { AUTH_REASON, capture, githubReader, isRevision, runItems } from './github.mjs';
+import { redactText } from './intelligence/security.mjs';
 import { verifierQuery } from './verifier-queries.mjs';
 import { executionText } from './execution-ci-evidence.mjs';
 import { activeRepair } from './source-repair.mjs';
@@ -126,6 +127,10 @@ export function commandReads({db,scope,changes,fetcher,readToken,signal,memorySe
       };
     });
   });
+  const failureDetails=(task,row)=>{
+    const attempt=safeJson(row?.engine)?.attempts?.at(-1);
+    return {...task, failureReason:typeof attempt?.failure==='string'?redactText(attempt.failure).slice(0,320):null};
+  };
   const githubCache=()=>readOnce('github-cache',async()=>{
     if (namespace!=='live') return null;
     const {snapshot}=await peekGitHub(db,readToken,now,repository);
@@ -405,7 +410,17 @@ export function commandReads({db,scope,changes,fetcher,readToken,signal,memorySe
         coverage:'Current application only. Subproject totals are shown with their parent, and do not represent additional work.'};
     },
     project:({id,question})=>projectSummary(id,Boolean(question)),
-    task:async({id})=>(await listTasks()).find(item=>item.id===id)??null,
+    task:async({id})=>{
+      const task=(await listTasks()).find(item=>item.id===id);
+      return task?failureDetails(task,(await taskRows()).find(row=>row.task_id===id)):null;
+    },
+    'task-failures':async({taskIds=[],projectId})=>{
+      const tasks=(await listTasks()).filter(task=>task.state==='failed'&&(!projectId||task.projectId===projectId)&&
+        (!taskIds.length||taskIds.includes(task.id)));
+      const rows=new Map((await taskRows()).map(row=>[row.task_id,row]));
+      return {total:tasks.length,fromConversation:taskIds.length>0,
+        tasks:tasks.slice(0,6).map(task=>failureDetails(task,rows.get(task.id)))};
+    },
     'task-search':async({question,taskId,projectId})=>{
       const tasks=await listTasks();
       const target=tasks.find(task=>task.id===taskId);

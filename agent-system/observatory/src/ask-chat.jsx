@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from 're
 import { ArrowDown, ArrowUp, AudioLines, Plus, Square, X } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { ChatShader, useChatReducedMotion } from './chat-shader.jsx';
+import { EvidenceView, visualText } from './ask-evidence.jsx';
 import './ask-chat.css';
 
 const loadClouds=()=>import('./react-bits/cloud-atlas');
@@ -15,6 +16,13 @@ const cloudBase='#20192d';
 const enter={duration:.21,ease:[.2,.75,.25,1]};
 
 const cards=new Intl.NumberFormat(undefined,{maximumFractionDigits:1});
+function latestPosition(thread) {
+  const reply=thread.lastElementChild?.querySelector('.ecc-chat-turn-reply');
+  const response=reply?.querySelector('.ecc-chat-response');
+  return response?.offsetHeight>thread.clientHeight-32
+    ? thread.scrollTop+reply.getBoundingClientRect().top-thread.getBoundingClientRect().top-12
+    : thread.scrollHeight;
+}
 const panelVariants={
   folded:{opacity:0,scaleX:.07,scaleY:.055,borderRadius:46,transition:{duration:.27,ease:[.42,0,.22,1]}},
   spread:{opacity:1,scaleX:1,scaleY:1,borderRadius:20,transition:{duration:.38,ease:[.18,.78,.18,1]}},
@@ -44,7 +52,7 @@ function Thinking() {
   </div>;
 }
 
-function Answer({turn,renderSources,onRetry,onHelpful}) {
+function Answer({turn,renderSources,linkFor,onNavigate,onRetry,onHelpful}) {
   const {analysis,projection}=turn;
   const [feedback,setFeedback]=useState('');
   const live=analysis.state==='READY';
@@ -58,9 +66,12 @@ function Answer({turn,renderSources,onRetry,onHelpful}) {
   const {answer,keyPoints=[],sections=[],nextStep,limitation}=result.presentation?.reply??result.value;
   const title=result.presentation?.heading??result.value?.title;
   const metrics=result.presentation?.metrics??[];
+  const visual=result.presentation?.visual;
   return <article className="ecc-chat-reply" aria-label={live?(analysis.synthetic?'Synthetic answer':'OpenAI answer'):'Recorded answer'}>
     {title&&<h3 className="ecc-chat-answer-title">{title}</h3>}
-    <p className="ecc-chat-answer-copy">{answer}</p>
+    {visual?.kind==='activity'&&limitation&&<p className="ecc-chat-limit">{limitation}</p>}
+    <EvidenceView visual={visual} result={result} linkFor={linkFor} onNavigate={onNavigate}/>
+    {answer&&<p className="ecc-chat-answer-copy">{answer}</p>}
     {metrics.length>0&&<dl className="ecc-chat-metrics">
       {metrics.map(({id,label,value,unit})=><div key={id}><dt>{label}</dt>
         <dd>{cards.format(value)}{unit==='minutes'&&<small> min</small>}</dd></div>)}
@@ -72,14 +83,14 @@ function Answer({turn,renderSources,onRetry,onHelpful}) {
       {points.length>0&&<ul className="ecc-chat-points">{points.map((point,i)=><li key={i}>{point}</li>)}</ul>}
     </section>)}</div>}
     {nextStep&&<p className="ecc-chat-next"><strong>Next step</strong> {nextStep}</p>}
-    {limitation&&<p className="ecc-chat-limit">{limitation}</p>}
+    {visual?.kind!=='activity'&&limitation&&<p className="ecc-chat-limit">{limitation}</p>}
     <footer className="ecc-chat-response-footer">
       {renderSources(analysis,live?null:projection)}
       <div className="ecc-chat-answer-actions">
         <button type="button" className="ecc-chat-action" onClick={()=>{
           const values=metrics.map(item=>item.label+': '+cards.format(item.value)+(item.unit==='minutes'?' min':''));
           const details=sections.map(({heading,body,points})=>[heading,body,...points].filter(Boolean).join('\n'));
-          const report=[title,answer,...values,...keyPoints,...details,nextStep,limitation].filter(Boolean).join('\n\n');
+          const report=[title,...visualText(visual),answer,...values,...keyPoints,...details,nextStep,limitation].filter(Boolean).join('\n\n');
           navigator.clipboard.writeText(report).then(()=>setFeedback('Copied.'),()=>setFeedback('Copy unavailable.'));
         }}>Copy answer</button>
         {analysis.id&&<button type="button" className="ecc-chat-action" onClick={async()=>{
@@ -92,7 +103,7 @@ function Answer({turn,renderSources,onRetry,onHelpful}) {
 }
 
 export function AskChatPanel({id,dialog,input,phase,onClose,close,onTravelEnd,demo,question,onChange,onSubmit,
-  onPreset,onNew,onStop,onRetry,onHelpful,renderSources,starters,turns,busy}) {
+  onPreset,onNew,onStop,onRetry,onHelpful,renderSources,linkFor,onNavigate,starters,turns,busy}) {
   const reduced=useChatReducedMotion();
   const expanded=phase!=='closed';
   const surface=useRef(null);
@@ -141,7 +152,7 @@ export function AskChatPanel({id,dialog,input,phase,onClose,close,onTravelEnd,de
     if(!el) return;
     scrollLatest.current=true;
     setAway(false);
-    scrollTo(el,el.scrollHeight,reduced?'instant':'smooth');
+    scrollTo(el,latestPosition(el),reduced?'instant':'smooth');
   }
   useLayoutEffect(()=>{
     const el=log.current;
@@ -150,19 +161,18 @@ export function AskChatPanel({id,dialog,input,phase,onClose,close,onTravelEnd,de
     const response=reply?.querySelector('.ecc-chat-response');
     const follow=behavior=>{
       if(!scrollLatest.current) return;
-      const overflows=response&&response.offsetHeight>el.clientHeight-32;
-      const top=overflows?el.scrollTop+reply.getBoundingClientRect().top-el.getBoundingClientRect().top-12:el.scrollHeight;
-      scrollTo(el,top,behavior);
+      scrollTo(el,latestPosition(el),behavior);
     };
+    const observer=new ResizeObserver(()=>follow('instant'));
+    observer.observe(el);
     if(!response||reduced||phase==='opening'){
       follow(reduced||phase==='opening'?'instant':'smooth');
-      return;
+      return ()=>observer.disconnect();
     }
     // Follow the expanding card without queuing a second scroll animation.
     const viewport=reply.querySelector('.ecc-chat-reply-viewport');
-    const observer=new ResizeObserver(()=>follow('instant'));
     const settled=event=>{
-      if(event.target===viewport&&event.propertyName==='grid-template-rows') observer.disconnect();
+      if(event.target===viewport&&event.propertyName==='grid-template-rows') observer.unobserve(reply);
     };
     observer.observe(reply);
     viewport.addEventListener('transitionend',settled);
@@ -219,7 +229,7 @@ export function AskChatPanel({id,dialog,input,phase,onClose,close,onTravelEnd,de
           onScroll={event=>{
             if(scrolling.current) return;
             const el=event.currentTarget;
-            scrollLatest.current=el.scrollHeight-el.scrollTop-el.clientHeight<72;
+            scrollLatest.current=el.scrollHeight-el.scrollTop-el.clientHeight<72||Math.abs(el.scrollTop-latestPosition(el))<4;
             setAway(!scrollLatest.current);
           }}>
           {!turns.length&&<div className="ecc-chat-welcome">
@@ -233,7 +243,8 @@ export function AskChatPanel({id,dialog,input,phase,onClose,close,onTravelEnd,de
             <div className="ecc-chat-turn-reply" data-reply={turn.analysis?'answer':'thinking'}>
               <div className="ecc-chat-reply-viewport"><div className="ecc-chat-reply-body">
                 {turn.analysis&&<div className="ecc-chat-response">
-                  <Answer turn={turn} renderSources={renderSources} onRetry={!busy&&index===turns.length-1?onRetry:null} onHelpful={onHelpful}/>
+                  <Answer turn={turn} renderSources={renderSources} linkFor={linkFor} onNavigate={onNavigate}
+                    onRetry={!busy&&index===turns.length-1?onRetry:null} onHelpful={onHelpful}/>
                 </div>}
               </div></div>
               <AnimatePresence>
