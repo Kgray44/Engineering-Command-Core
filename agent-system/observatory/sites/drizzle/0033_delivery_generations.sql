@@ -102,3 +102,38 @@ CREATE TABLE delivery_generation_transfer_leases(
   PRIMARY KEY(owner_id,namespace,repository,integration_id,generation_id,reservation_event),
   UNIQUE(owner_id,namespace,repository,send_event)
 );
+--> statement-breakpoint
+CREATE TABLE delivery_generation_proofs(
+  owner_id TEXT NOT NULL,
+  namespace TEXT NOT NULL,
+  repository TEXT NOT NULL,
+  integration_id TEXT NOT NULL,
+  generation_id TEXT NOT NULL,
+  opening_event TEXT NOT NULL,
+  claim_id TEXT NOT NULL,
+  worker_id TEXT NOT NULL,
+  expires_at INTEGER NOT NULL,
+  proof_branch TEXT NOT NULL,
+  candidate TEXT NOT NULL,
+  tree TEXT NOT NULL,
+  review_id TEXT NOT NULL,
+  report_digest TEXT NOT NULL,
+  send_event TEXT,
+  verified_at INTEGER,
+  PRIMARY KEY(owner_id,namespace,repository,integration_id,generation_id),
+  UNIQUE(owner_id,namespace,repository,claim_id),
+  UNIQUE(owner_id,namespace,repository,send_event)
+);
+--> statement-breakpoint
+CREATE TRIGGER preserve_generation_proof_identity BEFORE UPDATE ON delivery_generation_proofs
+WHEN NEW.owner_id IS NOT OLD.owner_id OR NEW.namespace IS NOT OLD.namespace OR NEW.repository IS NOT OLD.repository
+ OR NEW.integration_id IS NOT OLD.integration_id OR NEW.generation_id IS NOT OLD.generation_id
+ OR NEW.opening_event IS NOT OLD.opening_event OR NEW.claim_id IS NOT OLD.claim_id OR NEW.worker_id IS NOT OLD.worker_id
+ OR NEW.expires_at IS NOT OLD.expires_at OR NEW.proof_branch IS NOT OLD.proof_branch OR NEW.candidate IS NOT OLD.candidate
+ OR NEW.tree IS NOT OLD.tree OR NEW.review_id IS NOT OLD.review_id OR NEW.report_digest IS NOT OLD.report_digest
+ OR (OLD.send_event IS NOT NULL AND NEW.send_event IS NOT OLD.send_event)
+ OR (OLD.verified_at IS NOT NULL AND NEW.verified_at IS NOT OLD.verified_at)
+BEGIN SELECT RAISE(ABORT,'Generation proof receipt is immutable'); END;
+--> statement-breakpoint
+CREATE TRIGGER no_generation_proof_delete BEFORE DELETE ON delivery_generation_proofs
+BEGIN SELECT RAISE(ABORT,'Generation proof receipt is immutable'); END;

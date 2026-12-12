@@ -1,11 +1,11 @@
 import {integrationOperation} from './integration-runs.mjs';
-import {transferGenerationAdvance} from '../../../scripts/agent/ecc-generation-delivery.mjs';
+import {freezeGenerationProof,transferGenerationAdvance} from '../../../scripts/agent/ecc-generation-delivery.mjs';
 import {githubExactRefPublisher} from '../../../scripts/agent/github-exact-ref.mjs';
 import {verifierOperation} from './verifier.mjs';
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
 import {applyMigrations,openPartition} from './sqlite-runtime.mjs';
-import {bootstrapObservedGeneration,reserveCurrentGeneration} from './delivery-generation-store.mjs';
+import {assessGenerationForMerge,bootstrapObservedGeneration,reserveCurrentGeneration} from './delivery-generation-store.mjs';
 import {taskOperation} from './task-engine.mjs';
 
 test('current native CI generation enqueues the original Task and appends once in its SQLite CAS',async t=>{
@@ -146,10 +146,13 @@ test('current native CI generation enqueues the original Task and appends once i
   sqlite.prepare('UPDATE verifier_reviews SET cancelled_at=1000 WHERE id=?').run(successor_review_id);
   assert.equal(await reserve(),null);
   sqlite.prepare('UPDATE verifier_reviews SET cancelled_at=NULL WHERE id=?').run(successor_review_id);
-  let providerHead=head,writes=0,graphqlRequests=0;
+  let providerHead=head,writes=0,graphqlRequests=0,providerProofVisible=false,uploads=0;
   const opts={...delivery,transfer_enabled:true,automatic_delivery_since:new Date(0).toISOString()};
   const compare={
-    samePullSource:async input=>observation(input,providerHead,providerHead===head?tree:successor_tree),
+    samePullSource:async input=>input.candidate===head||providerProofVisible?
+      observation(input,providerHead,providerHead===head?tree:successor_tree):null,
+    publicationSource:async()=>providerProofVisible?{available:true,branch_exists:true,tree_sha:successor_tree}:{transfer_required:true},
+    transferAnchor:async input=>input===main,
     repairDiffAllowed:github.repairDiffAllowed,
   };
   const request=(body,overrides={})=>integrationOperation({db,owner,namespace,repository,access:opts,worker:true,deliveryWorker:true,
@@ -160,6 +163,46 @@ test('current native CI generation enqueues the original Task and appends once i
   assert.equal((await request(baseClaim,{deliveryWorker:false})).status,403);
   assert.equal((await request({...baseClaim,supports_delivery_generations:false})).status,400);
   assert.equal((await request(baseClaim,{access:{...opts,automatic_delivery_tasks:[]}})).status,403);
+  assert.equal((await request(baseClaim)).status,409,'no advance before the generation proof is frozen');
+  let uploadLease;
+  const proofRPC=async(op,values)=>{
+    if(op==='generation_proof_begin') {
+      uploadLease=values;
+      assert.equal((await request({op,...values,tree})).status,409);
+      assert.equal((await request({op,...values,shallow_base:tree})).status,409);
+      assert.equal((await request({op,...values,worker_id:uuid()})).status,409);
+      assert.equal((await request({op,...values},{github:{...compare,samePullSource:async input=>observation(input,parent,tree)}})).status,409);
+    }
+    if(op==='generation_proof_readback')throw Error('The proof upload worker exited before readback');
+    const result=await request({op,...values});
+    if(result.status>=400)throw Error('Protected proof unavailable');
+    return result.body;
+  };
+  const freeze=()=>freezeGenerationProof({rpc:proofRPC,reference:scope,worker_id:scope.worker_id,repository,
+    token:'ghs_'+'x'.repeat(30),storageReady:async()=>true,root:'D:/fixture',gitBin:'D:/fixture/git.exe',
+    application:'aetherwake',transfer:async({job,authorize})=>{
+      assert.equal(job.kind,'repair_proof');
+      assert.equal(job.proof.attempt_id,successor_id);
+      assert.equal(job.task.parent_sha,head);
+      assert.equal(job.task.head_sha,successor);
+      assert.deepEqual(job.repair_paths,['src/item.mjs']);
+      assert.equal(await authorize(successor_tree,main),true);
+      uploads++;
+      providerProofVisible=true;
+      throw Error('Lost proof upload response');
+    }});
+  const frozen=await Promise.all([freeze(),freeze()]);
+  assert.deepEqual(frozen.map(x=>x.status).sort(),['awaiting_proof','unavailable']);
+  assert.equal(uploads,1);
+  assert.equal((await request({op:'generation_proof_begin',...uploadLease})).status,409);
+  assert.equal((await request(baseClaim)).status,409,'visible proof alone does not replace independent readback');
+  const discovery={op:'generation_pending_readback',worker_id:uuid(),supports_delivery_generations:true};
+  assert.equal((await request(discovery,{github:{...compare,samePullSource:async input=>({...observation(input,head,tree),proof_head:head})}})).body.observed,false);
+  assert.equal((await request(discovery)).body.state,'proof_verified','a restarted worker reconciles without a send lease');
+  assert.equal((await request(discovery)).body.state,'idle');
+  assert.equal(uploads,1);
+  assert.throws(()=>sqlite.prepare('UPDATE delivery_generation_proofs SET candidate=?').run(head),/immutable/u);
+  assert.throws(()=>sqlite.prepare('DELETE FROM delivery_generation_proofs').run(),/immutable/u);
   assert.equal((await request(baseClaim,{github:{...compare,samePullSource:async input=>observation(input,parent,tree)}})).status,409);
   assert.equal((await request(baseClaim,{github:{...compare,samePullSource:async input=>({...observation(input,head,tree),proof_head:parent})}})).status,409);
   assert.equal((await request(baseClaim,{github:{...compare,samePullSource:async input=>({...observation(input,head,tree),base_sha:parent})}})).status,409);
@@ -209,7 +252,7 @@ test('current native CI generation enqueues the original Task and appends once i
   assert.equal((await request({op:'generation_advance_readback',...lease},{github:{...compare,samePullSource:async input=>observation(input,successor,tree)}})).body.observed,false);
   assert.equal((await request({op:'generation_advance_readback',...lease},{github:{...compare,samePullSource:async input=>({...observation(input),proof_head:head})}})).body.observed,false);
   assert.equal(ledger().length,3);
-  const readback=()=>request({op:'generation_advance_readback',...lease});
+  const readback=()=>request({op:'generation_pending_readback',worker_id:uuid(),supports_delivery_generations:true});
   const pair=await Promise.all([readback(),readback()]);
   assert.equal(pair.filter(x=>x.body.observed===true).length,1);
   const observedNew=JSON.parse(sqlite.prepare('SELECT record FROM integration_runs WHERE id=?').get(run.id).record);
@@ -219,6 +262,27 @@ test('current native CI generation enqueues the original Task and appends once i
   assert.deepEqual(observedNew.same_pull_advance,observed,'prior immutable proof survives');
   assert.equal(ledger().length,4);
   assert.deepEqual(ledger()[0],seed);
-  assert.equal((await readback()).status,409);
+  assert.equal((await request({op:'generation_advance_readback',...lease})).status,409);
+  assert.equal((await readback()).body.state,'idle');
   assert.equal(writes,1,'late or ambiguous response must never replay the provider write');
+  const green={state:'merge_ready',policy_observed:true,strict_base:true,check_source:'github_authenticated_check_runs',
+    pr_number:32,observed_head:successor,tree_sha:successor_tree,base_sha:main,checks:[{context:'verification',state:'passed'}],
+    workflows:[{same_repository:true,head_sha:successor,status:'completed',conclusion:'success'}]};
+  const inspect=evidence=>assessGenerationForMerge({db,owner,namespace,run:observedNew,grant,now,
+    github:{inspect:async next=>{
+      assert.equal(next.reviewed_source.parent_sha,head);
+      assert.equal(next.reviewed_source.tree_sha,successor_tree);
+      assert.equal(next.expected_base,main);
+      return evidence;
+    }}});
+  for(const invalid of [{...green,observed_head:head},{...green,tree_sha:tree},{...green,base_sha:head},
+    {...green,check_source:'github_public_check_runs'},{...green,checks:[{context:'verification',state:'failed'}]},
+    {...green,workflows:[{...green.workflows[0],head_sha:head}]}])assert.equal(await inspect(invalid),null);
+  assert.deepEqual(await inspect(green),{read_only:true,generation_id:active.generation_id,review_id:successor_review_id,
+    head_sha:successor,tree_sha:successor_tree,base_sha:main,checks:green.checks});
+  assert.equal(await assessGenerationForMerge({db,owner,namespace,run:observedNew,grant,now,
+    github:{inspect:async()=>{
+      sqlite.prepare('UPDATE verifier_policies SET expires_at=1000 WHERE id=?').run(policy_id);
+      return green;
+    }}}),null,'a policy revoked during CI lookup cannot qualify');
 });

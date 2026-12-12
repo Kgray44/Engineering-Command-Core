@@ -184,3 +184,59 @@ export async function reconcileCurrentGeneration({db,owner,namespace,run,expecte
     throw error;
   }
 }
+
+// Read-only check. This does not reserve or request a merge. Green evidence
+// for a prior generation is never a substitute for green checks on this head.
+export async function assessGenerationForMerge({db,owner,namespace,run,grant,github,now}) {
+  const observed=run?.delivery_generation_advance;
+  if(namespace!=='live'||!observed||observed.kind!=='advance_observed'||run.stopped||run.merge_attempt||
+    observed.head!==run.head_sha||observed.pr_number!==run.pr_number||observed.branch!==run.published_branch||
+    observed.repository!==run.repository||observed.integration_id!==run.id||observed.policy_id!==run.policy?.verifier_policy_id||
+    observed.task_id!==run.task?.id||grant?.task_id!==run.task?.id||grant.repository!==run.repository||
+    grant.lane_ruleset_id!==observed.lane_ruleset_id||grant.expires_at<=now||!github?.inspect)return null;
+  const query=(sql,...args)=>db.prepare(sql).bind(...args);
+  const matched=await query(`SELECT p.engine,v.report,v.snapshot FROM delivery_generation_events h
+    JOIN proposals p ON p.owner_id=h.owner_id AND p.namespace=h.namespace AND p.task_id=h.task_id
+    JOIN verifier_reviews v ON v.owner_id=p.owner_id AND v.namespace=p.namespace AND v.repository=h.repository
+      AND v.task_id=p.task_id AND v.task_version=p.version
+    JOIN verifier_policies k ON k.owner_id=v.owner_id AND k.namespace=v.namespace AND k.repository=v.repository
+      AND k.task_id=v.task_id AND k.id=v.policy_id
+    WHERE h.owner_id=? AND h.namespace=? AND h.repository=? AND h.integration_id=? AND h.event_id=? AND h.kind='advance_observed'
+      AND h.generation_id=? AND v.id=? AND v.attempt_id=? AND v.revision=? AND v.task_version=? AND v.report_digest=?
+      AND v.state='passed' AND v.cancelled_at IS NULL AND v.diagnostic_request_id IS NULL AND k.id=? AND k.expires_at>?
+      AND json_extract(p.engine,'$.delivery_generation_id')=h.generation_id
+      AND json_extract(p.engine,'$.attempts[#-1].id')=v.attempt_id
+      AND json_extract(p.engine,'$.attempts[#-1].candidate_revision')=v.revision
+      AND NOT EXISTS(SELECT 1 FROM delivery_generation_events n WHERE n.owner_id=h.owner_id AND n.namespace=h.namespace
+        AND n.repository=h.repository AND n.integration_id=h.integration_id AND n.ordinal>h.ordinal)`,
+    owner,namespace,run.repository,run.id,observed.event_id,observed.generation_id,observed.review_id,observed.attempt_id,
+    observed.head,observed.task_version,observed.report_digest,observed.policy_id,now).first();
+  if(!matched)return null;
+  const report=JSON.parse(matched.report), snapshot=JSON.parse(matched.snapshot), attempt=JSON.parse(matched.engine).attempts.at(-1);
+  if(report.outcome!=='passed'||report.tree!==observed.tree||report.session_id===attempt.session_id||
+    snapshot.purpose!=='full'||snapshot.delivery_generation_id!==observed.generation_id||
+    snapshot.spec_version!==grant.spec_version||snapshot.implementation_session!==attempt.session_id||
+    attempt.revision!==observed.previous_head||snapshot.base_revision!==observed.previous_head||
+    !same(snapshot.published_binding,{integration_id:run.id,pr_number:run.pr_number,head_sha:observed.previous_head,
+      base_sha:observed.base_stop,lane_ruleset_id:grant.lane_ruleset_id},['integration_id','pr_number','head_sha','base_sha','lane_ruleset_id']))return null;
+  const evidence=await github.inspect({...run,reviewed_source:{id:run.task.id,branch:attempt.branch,
+    head_sha:observed.head,parent_sha:observed.previous_head,tree_sha:observed.tree},expected_base:observed.base_stop,preview:true});
+  if(evidence?.state!=='merge_ready'||evidence.policy_observed!==true||!evidence.queue_required&&!evidence.strict_base||
+    evidence.check_source!=='github_authenticated_check_runs'||evidence.pr_number!==run.pr_number||
+    evidence.observed_head!==observed.head||evidence.tree_sha!==observed.tree||evidence.base_sha!==observed.base_stop||
+    !Array.isArray(evidence.checks)||!evidence.checks.length||evidence.checks.some(check=>check.state!=='passed')||
+    !evidence.workflows?.some(work=>work.same_repository===true&&work.head_sha===observed.head&&work.status==='completed'&&work.conclusion==='success'))return null;
+  const unchanged=await query(`SELECT 1 AS ok FROM integration_runs WHERE owner_id=? AND namespace=? AND id=? AND version=?
+    AND head_sha=? AND json_extract(record,'$.delivery_generation_advance.event_id')=? AND COALESCE(json_extract(record,'$.stopped'),0)=0
+    AND EXISTS(SELECT 1 FROM proposals p JOIN verifier_reviews v ON v.owner_id=p.owner_id AND v.namespace=p.namespace
+      AND v.task_id=p.task_id AND v.task_version=p.version
+      JOIN verifier_policies k ON k.owner_id=v.owner_id AND k.namespace=v.namespace AND k.repository=v.repository
+        AND k.task_id=v.task_id AND k.id=v.policy_id
+      WHERE p.owner_id=integration_runs.owner_id AND p.namespace=integration_runs.namespace AND p.task_id=integration_runs.task_id
+        AND v.repository=? AND v.id=? AND v.report_digest=? AND v.state='passed' AND v.cancelled_at IS NULL
+        AND v.diagnostic_request_id IS NULL AND k.id=? AND k.expires_at>?)`,
+    owner,namespace,run.id,run.version,observed.head,observed.event_id,run.repository,observed.review_id,
+    observed.report_digest,observed.policy_id,now).first();
+  return unchanged?{read_only:true,generation_id:observed.generation_id,review_id:observed.review_id,
+    head_sha:observed.head,tree_sha:observed.tree,base_sha:observed.base_stop,checks:evidence.checks}:null;
+}
