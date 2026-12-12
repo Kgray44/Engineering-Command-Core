@@ -166,21 +166,27 @@ async function sourceIdentity({sourceRoot,claim,repository,git,registryPath}) {
   return {objects,revision,partial};
 }
 
-function repairHistory(claim) {
-  if(claim.ci_source_repair===undefined) return {};
+function custodyHistory(claim) {
   const {task_base_revision:original}=claim;
-  const failed=claim.ci_source_repair?.revision;
-  if(![original,failed].every(value=>sha.test(value??'')) || failed===claim.revision)
-    throw Error('Verifier native repair ancestry is invalid');
-  return {history_base_revision:original,ci_failed_revision:failed};
+  const exact=value=>typeof value==='string' && sha.test(value);
+  if(original!==undefined && (!exact(original)||original===claim.revision))
+    throw Error('Verifier Task baseline ancestry is invalid');
+  if(claim.ci_source_repair!==undefined) {
+    const failed=claim.ci_source_repair?.revision;
+    if(!exact(original)||!exact(failed)||failed===claim.revision)
+      throw Error('Verifier native repair ancestry is invalid');
+    return {history_base_revision:original,ci_failed_revision:failed};
+  }
+  return original!==undefined && original!==claim.base_revision ? {history_base_revision:original} : {};
 }
 
 async function verifyHistory(git,cwd,identity) {
-  await git(cwd,['merge-base','--is-ancestor',identity.base_revision,identity.revision]);
-  if(identity.history_base_revision) {
-    await git(cwd,['merge-base','--is-ancestor',identity.history_base_revision,identity.ci_failed_revision]);
-    await git(cwd,['merge-base','--is-ancestor',identity.ci_failed_revision,identity.base_revision]);
+  const {base_revision:base,revision,history_base_revision:original,ci_failed_revision:failed}=identity;
+  if(original!==undefined) {
+    await git(cwd,['merge-base','--is-ancestor',original,failed??base]);
+    if(failed!==undefined) await git(cwd,['merge-base','--is-ancestor',failed,base]);
   }
+  await git(cwd,['merge-base','--is-ancestor',base,revision]);
 }
 
 async function planSnapshot(git,capsule,claim,seal) {
@@ -248,8 +254,9 @@ export async function readVerifierDeliveryObjects({targetRoot,application,reposi
   const cwd=await safeDir(join(home,'checkout'));
   const gitDir=await safeDir(join(cwd,'.git'));
   const boundary=prior.history_base_revision??claim.base_revision;
-  if(!sha.test(boundary) || (prior.history_base_revision!==undefined && !sha.test(prior.ci_failed_revision??'')) ||
-      (prior.history_base_revision===undefined && prior.ci_failed_revision!==undefined) ||
+  if(!sha.test(boundary) || (prior.history_base_revision!==undefined && (typeof prior.history_base_revision!=='string'||boundary===claim.revision)) ||
+      (prior.ci_failed_revision!==undefined && (prior.history_base_revision===undefined ||
+        typeof prior.ci_failed_revision!=='string'||!sha.test(prior.ci_failed_revision)||prior.ci_failed_revision===claim.revision)) ||
       await metadata(join(gitDir,'HEAD'),1024)!==claim.revision||
       await metadata(join(gitDir,'shallow'),4096)!==boundary||
       !await standaloneObjects(gitDir)) throw Error('Verifier delivery requires independent exact Git objects');
@@ -306,7 +313,7 @@ export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim
   const reserve=requiredBytes=>checkStorage({targetRoot,systemDrive,requiredBytes});
   if(!await reserve(0n))return null;
   const seal={application,repository,task_id:claim.task_id,attempt_id:claim.attempt_id,revision:claim.revision,
-    base_revision:claim.base_revision,...repairHistory(claim),tree:claim.tree??null};
+    base_revision:claim.base_revision,...custodyHistory(claim),tree:claim.tree??null};
   const appPath=await makeDir(join(targetRoot,application));
   // A full stack of long identifiers breaks valid Windows Git paths.
   const home=join(appPath,custodyKey(claim));
@@ -316,7 +323,8 @@ export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim
   if(!identity||!enoughTime()) return null;
 
   // Fresh capsule reads only the exact source's object directory, not its config or refs.
-  // Intentionally declare the base shallow in the capsule to bound unrelated history.
+  // Keep one exact shallow boundary: the authorized original Task base when
+  // continuing an earlier candidate, otherwise the immediate patch base.
   const capsule=await mkdtemp(join(appPath,'.transport-'));
   let ownsHome=false,complete=false,interrupted=false;
   try {
