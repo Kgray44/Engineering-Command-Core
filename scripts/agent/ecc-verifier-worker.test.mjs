@@ -337,3 +337,20 @@ test('a slow custody checkout continues heartbeating and reports its phase befor
   assert.deepEqual(seen,['workspace_preparing','workspace_unavailable']);
   assert.equal(record.phase,'admitted');
 });
+
+test('explicit Verifier storage denial reports the required write budget, not a generic wait',async()=>{
+  const {runVerifierCycle}=await import('./ecc-verifier-worker.mjs');
+  let record={phase:'admitted',receipt:'receipt',claim:{id:'review',lease_until:new Date(Date.now()+60_000).toISOString()}};
+  let executes=0;
+  const result=await runVerifierCycle({
+    workerId:'worker',
+    store:{load:async()=>record,save:async value=>{record=structuredClone(value);}},
+    transport:async()=>({accepted:true}),
+    resolveWorkspace:async(_claim,observe)=>{if(observe)await observe({kind:'workspace_storage_denied',required_bytes:28359906427});return null;},
+    execute:async()=>{executes++;},
+  });
+  assert.equal(result.status,'workspace_storage_denied');
+  assert.equal(executes,0);
+  assert.deepEqual(record.observations.map(({kind,required_bytes})=>({kind,required_bytes})),[
+    {kind:'workspace_preparing',required_bytes:undefined},{kind:'workspace_storage_denied',required_bytes:28359906427}]);
+});

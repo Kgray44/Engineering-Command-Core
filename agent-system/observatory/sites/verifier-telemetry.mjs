@@ -37,6 +37,9 @@ function safeEvent(event, criteria) {
   let category='lifecycle', payload={};
   if (simpleStages.has(kind) && !Object.keys(fields).length) {
     if (kind==='workspace_unavailable') payload={severity:'warning'};
+  } else if(kind==='workspace_storage_denied' && Object.keys(fields).length===1 &&
+      Number.isSafeInteger(fields.required_bytes) && fields.required_bytes>=0) {
+    payload={severity:'warning',required_bytes:fields.required_bytes};
   } else if (kind==='candidate_validated' && Object.keys(fields).length===1 && isRevision(fields.tree)) {
     payload={tree:fields.tree};
   } else if (kind==='objective_started' && Object.keys(fields).length===1 && criteria.has(fields.criterion_id)) {

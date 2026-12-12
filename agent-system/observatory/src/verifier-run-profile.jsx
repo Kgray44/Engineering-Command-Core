@@ -38,6 +38,7 @@ const eventLabels = {
   report_prepared:'Independent report prepared', finalized:'Verification finalized',
   execution_interrupted:'Execution interrupted', repair_requested:'Repair requested',
   workspace_preparing:'Preparing isolated verification checkout',
+  workspace_storage_denied:'Storage reserve prevented independent verification',
   workspace_unavailable:'Verification workspace unavailable',
 };
 const suites = {node_test:'Node.js test runner', npm_test:'npm test', vitest:'Vitest',
@@ -327,6 +328,8 @@ function EventContent({event, isLog}) {
       ...(payload.status ? [['Recorded status', <Status value={payload.status}/>]] : []),
       ...(payload.suite ? [['Test suite', suiteLabel(payload.suite)]] : []),
       ...(payload.tree ? [['Candidate tree', <CopyValue value={payload.tree}/>]] : []),
+      ...(event.kind==='workspace_storage_denied'&&Number.isSafeInteger(payload.required_bytes)
+        ? [['Required above the reserve', (payload.required_bytes/(1024**3)).toFixed(2)+' GiB']] : []),
       ...(Number.isInteger(payload.exit_code) ? [['Exit code', payload.exit_code]] : []),
       ...(Number.isFinite(payload.duration_ms) ? [['Recorded duration', duration(payload.duration_ms)]] : []),
     ]}/>

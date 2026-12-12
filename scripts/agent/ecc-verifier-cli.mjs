@@ -79,7 +79,7 @@ export async function runOnce(env=process.env) {
       supportsCustody:Boolean(implementationRoot&&gitBin),
       store,
       transport:request=>connector.call({request},'verifier_v1'),
-      resolveWorkspace:async claim=>{
+      resolveWorkspace:async (claim,onDeferred)=>{
         if(claim.repository!==repos[app]||!taskPattern.test(claim.task_id??'')) throw Error('Verifier claim scope mismatch');
         if(claim.purpose==='custody'&&(!implementationRoot||!gitBin)) throw Error('Custody-only claim requires a trusted checkout origin');
         let cwd, custodyTree;
@@ -90,7 +90,7 @@ export async function runOnce(env=process.env) {
           if(budget<=0) return null;
           const snapshot=await prepareVerifierCustody({sourceRoot:implementationRoot,targetRoot:workspaceRoot,
             gitBin,claim,application:app,repository:repos[app],registryPath,systemDrive:env.SystemDrive,
-            signal:AbortSignal.timeout(budget)});
+            signal:AbortSignal.timeout(budget),onDeferred});
           if(!snapshot) return null;
           cwd=snapshot.cwd;
           custodyTree=snapshot.tree;

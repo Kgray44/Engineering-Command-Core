@@ -388,11 +388,18 @@ export async function runVerifierCycle({store,transport,resolveWorkspace,execute
     preparationPump?.unref();
     try {
       if (!record.observations?.some(event=>event.kind==='workspace_preparing')) await onEvent({kind:'workspace_preparing'});
-      options=await resolveWorkspace(record.claim);
+      let storageDenied=false;
+      options=await resolveWorkspace(record.claim,async event=>{
+        if(event?.kind!=='workspace_storage_denied'||!Number.isSafeInteger(event.required_bytes)||event.required_bytes<0) return;
+        storageDenied=true;
+        if (!record.observations?.some(prior=>prior.kind===event.kind&&prior.required_bytes===event.required_bytes))
+          await onEvent({kind:event.kind,required_bytes:event.required_bytes});
+      });
       if(!options) {
-        if (!record.observations?.some(event=>event.kind==='workspace_unavailable')) await onEvent({kind:'workspace_unavailable'});
+        if (!storageDenied&&!record.observations?.some(event=>event.kind==='workspace_unavailable'))
+          await onEvent({kind:'workspace_unavailable'});
         await flush();
-        return {status:'workspace_unavailable',claim_id:record.claim.id};
+        return {status:storageDenied?'workspace_storage_denied':'workspace_unavailable',claim_id:record.claim.id};
       }
     } finally {
       if (preparationPump) clearInterval(preparationPump);
