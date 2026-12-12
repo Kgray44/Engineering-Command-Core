@@ -11,7 +11,8 @@ const attempt_id = 'attempt_10000000-0000-4000-8000-000000000002';
 const session_id = '10000000-0000-4000-8000-000000000003';
 const revision = 'a'.repeat(40), base = 'b'.repeat(40), tree = 'c'.repeat(40);
 const repository = 'Kgray44/treasurehuntSoT';
-const stagedWorker={worker_id:crypto.randomUUID(),supports_staged_reviews:true};
+const completionWorker={worker_id:crypto.randomUUID(),supports_completion_review:true};
+const stagedWorker={...completionWorker,supports_staged_reviews:true};
 const stagedAccess={automatic_delivery_enabled:true,publish_enabled:true,automatic_delivery_tasks:[task_id],
   automatic_delivery_verifier_grant:{task_id,repository,spec_version:2,lane_ruleset_id:73,expires_at:99_999}};
 function fixture(t) {
@@ -378,7 +379,7 @@ test('completion-first policy pins purpose, then separately assesses the exact p
   assert.equal(first.body.review.purpose,'completion');
   const receipt=crypto.randomUUID();
   assert.equal((await run({op:'claim',receipt:crypto.randomUUID()},'worker',now)).body.claim,null);
-  const claim=await run({op:'claim',receipt,...stagedWorker},'worker',now);
+  const claim=await run({op:'claim',receipt,...completionWorker},'worker',now);
   assert.equal(claim.body.claim.purpose,'completion');
   await run({op:'report',receipt,id:claim.body.claim.id,report:successful()},'worker',now+1);
   const staged=await run({op:'enroll',task_id,attempt_id,revision},'scheduler',now+2);
@@ -394,6 +395,7 @@ test('completion-first policy pins purpose, then separately assesses the exact p
   sqlite.prepare("UPDATE integration_runs SET record=?,version=version+1,event=? WHERE id=?")
     .run(JSON.stringify(integration),JSON.stringify({operation_id:crypto.randomUUID()}),runId);
   assert.equal((await run({op:'claim',receipt:crypto.randomUUID()},'worker',now+4)).body.claim,null);
+  assert.equal((await run({op:'claim',receipt:crypto.randomUUID(),...completionWorker},'worker',now+4)).body.claim,null);
   const second=await run({op:'claim',receipt:crypto.randomUUID(),...stagedWorker},'worker',now+4);
   assert.equal(second.body.claim.purpose,'full');
   assert.notEqual(second.body.claim.id,first.body.review.id);

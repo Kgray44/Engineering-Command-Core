@@ -364,7 +364,7 @@ export async function runVerifierCycle({store,transport,resolveWorkspace,execute
   }
   if(record.phase==='claim') {
     await ping(false);
-    const {claim}=await retryVerifierPoll('claim',()=>transport({op:'claim',receipt:record.receipt,...worker,
+    const {claim}=await retryVerifierPoll('claim',()=>transport({op:'claim',receipt:record.receipt,...worker,supports_completion_review:true,
       ...(supportsCustody?{supports_custody:true,supports_staged_reviews:true,supports_delivery_generations:true}:{})}));
     if(!claim) {
       await save({...record,phase:'idle'});

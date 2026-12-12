@@ -1,6 +1,6 @@
 import { planningDocumentHref } from '../src/planning-source.mjs';
 import { answerDepth } from './command-facts.mjs';
-import { needsFailureContext, selectChatReads, summarizeRecentPulls } from './ask-chat.mjs';
+import { needsFailureContext, presentChangedAnswer, selectChatReads, summarizeRecentPulls } from './ask-chat.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import PdfPrinter from 'pdfmake';
@@ -186,22 +186,35 @@ test('source fingerprints revalidate state while ignoring clocks for the same ex
 });
 
 
-test('Ask ignores refreshed heartbeats but rejects changed worker state', async t=>{
+test('Ask pairs running Task assignments with worker pulses and keeps the answer if state changes', async t=>{
   const part=openPartition(':memory:');
   t.after(()=>part.sqlite.close());
   applyMigrations(part.sqlite);
   part.sqlite.prepare('INSERT INTO application_partition VALUES (1,?,?,?)').run('aetherwake','synthetic/observatory','engineering');
   const now=Date.now();
+  const taskId='task_'+crypto.randomUUID();
   part.sqlite.prepare('INSERT INTO task_worker_liveness (owner_id,namespace,worker_id,seen_at,state) VALUES (?,?,?,?,?)')
-    .run('synthetic-staging-owner','live','fixture-worker',now-500,'idle');
+    .run('synthetic-staging-owner','live','fixture-worker',now-500,'available');
+  part.sqlite.prepare('INSERT INTO proposals (owner_id,namespace,task_id,created_at,record,engine) VALUES (?,?,?,?,?,?)')
+    .run('synthetic-staging-owner','live',taskId,new Date(now).toISOString(),
+      JSON.stringify({title:'Build timing report',repository:'synthetic/observatory',state:'running'}),
+      JSON.stringify({state:'running',attempts:[{id:'attempt-live',state:'running',worker_id:'fixture-worker',lease_until:now+60000}],
+        event:{operation_id:crypto.randomUUID(),at:new Date(now).toISOString(),kind:'started',state:'running'}}));
   let changed=false;
   const provider=createAnswerMock(({input,sources})=>{
     const metric=input.metrics.find(value=>value.label==='Workers with a recent heartbeat');
     assert.equal(metric.value,1);
+    const overview=input.evidence.find(item=>item.type==='overview').record;
+    assert.deepEqual(overview.workers,[{id:'fixture-worker',heartbeatState:'available',fresh:true}]);
+    assert.equal(overview.assignedWorkers,1);
+    assert.equal(overview.unidentifiedTasks,0);
+    assert.deepEqual(overview.executingTasks,[{id:taskId,title:'Build timing report',workerId:'fixture-worker'}]);
+    const task=input.evidence.find(item=>item.type==='task');
+    assert.equal(task.record.id,taskId);
     part.sqlite.prepare('UPDATE task_worker_liveness SET seen_at=?,state=? WHERE worker_id=?')
-      .run(now+(changed?100:50),changed?'running':'idle','fixture-worker');
-    return {output:{data:{title:'Worker heartbeat',answer:'One worker reported a recent heartbeat.',
-      keyPoints:[],sections:[],metricIds:[metric.id],nextStep:'',limitation:''},refs:[sources[0]]}};
+      .run(now+(changed?100:50),changed?'busy':'available','fixture-worker');
+    return {output:{data:{title:'Worker activity',answer:'One worker reported a recent heartbeat and is assigned Build timing report.',
+      keyPoints:[],sections:[],metricIds:[metric.id],nextStep:'',limitation:''},refs:[sources[0],task.id]}};
   });
   const stage=await startStage(part,{intelligenceProvider:provider});
   t.after(()=>stage.close());
@@ -213,9 +226,11 @@ test('Ask ignores refreshed heartbeats but rejects changed worker state', async 
   const refreshed=(await ask('Which workers have a recent heartbeat?')).body;
   assert.equal(refreshed.state,'READY');
   assert.equal(refreshed.presentation.metrics[0].value,1);
+  assert.doesNotMatch(refreshed.presentation.reply.limitation,/Records updated/);
   changed=true;
   const updated=(await ask('Which workers currently have a recent heartbeat?')).body;
-  assert.equal(updated.state,'STALE');
+  assert.equal(updated.state,'READY');
+  assert.match(updated.presentation.reply.limitation,/Records updated while this answer was being generated/);
 });
 
 test('workspace activity reads task execution, active Verifier runs, PR publication and live GitHub CI',async t=>{
@@ -288,7 +303,7 @@ test('workspace activity reads task execution, active Verifier runs, PR publicat
   assert.ok(example.input.evidence.some(packet=>packet.type==='running-work'));
 });
 
-test('latest pull request answers survive unrelated GitHub refreshes and revalidate actual PR changes', async t=>{
+test('Ask preserves a pull request answer with a note when its records change during generation', async t=>{
   const part=openPartition(':memory:');
   t.after(()=>part.sqlite.close());
   applyMigrations(part.sqlite);
@@ -379,8 +394,28 @@ test('latest pull request answers survive unrelated GitHub refreshes and revalid
   assert.equal(explanation.state,'READY');
   assert.deepEqual(explanation.presentation.metrics,[]);
   amended=true;
-  assert.equal((await ask()).body.state,'STALE');
+  const updated=(await ask()).body;
+  assert.equal(updated.state,'READY',JSON.stringify(updated));
+  assert.equal(updated.presentation.reply.answer,result.presentation.reply.answer);
+  assert.match(updated.presentation.reply.limitation,/Records updated while this answer was being generated\./);
+  assert.deepEqual(updated.sources.map(({canonicalId})=>canonicalId),['48','47']);
+  const fetched=(await stage.run(path,{op:'get_result',capability:'INT-08',subject:{question},resultId:updated.id})).body;
+  assert.equal(fetched.state,'STALE');
   assert.equal(generated,6);
+});
+
+test('Ask does not preserve an update notice answer whose exact evidence became unavailable',()=>{
+  const input={evidence:[],missing:[]};
+  const overview={type:'overview',canonicalId:'overview',revision:'one'};
+  const draft={type:'planning-document',canonicalId:'phase.md',revision:'draft-revision'};
+  const run={type:'verifier',canonicalId:'requested-run',revision:'report-revision'};
+  const presentation={reply:{answer:'The records support this answer.',limitation:''}};
+  const after={input,sources:[overview]};
+  assert.equal(presentChangedAnswer(presentation,{input,sources:[overview,draft]},after),null);
+  const beforeRun={input,sources:[overview,run],exactVerifierIds:[run.canonicalId]};
+  assert.equal(presentChangedAnswer(presentation,beforeRun,after),null);
+  const sameRun={...after,sources:[overview,{...run,revision:'new-report-revision'}]};
+  assert.match(presentChangedAnswer(presentation,beforeRun,sameRun).reply.limitation,/Records updated/);
 });
 
 test('Attention analysis tracks actual issues and ignores unrelated heartbeat refreshes',async t=>{

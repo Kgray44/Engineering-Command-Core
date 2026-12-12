@@ -1523,9 +1523,15 @@ test('PR-first never transfers or creates a protected candidate branch without t
   assert.equal(writes,0);
   assert.equal((await worker('integration_claim',452_015,{supports_initial_scope:true})).body.job,null,
     'a transfer that may have written is never re-leased');
-  assert.equal((await tick(452_016)).body.step,null);
+  const pending=await tick(452_016);
+  assert.equal(pending.body.step,'reconcile_transfer');
+  assert.equal(pending.body.run.transfer.reason,'exact_readback_unavailable');
+  assert.equal(writes,0);
   branchExists=true;
-  const published=(await tick(452_017)).body.run;
+  const confirmed=await tick(482_017);
+  assert.equal(confirmed.body.run.transfer.status,'verified');
+  assert.equal(confirmed.body.run.transfer.reason,undefined);
+  const published=(await tick(512_018)).body.run;
   assert.equal(published.pr_number,17);
   assert.equal(published.transfer.status,'verified');
   assert.deepEqual(published.initial_scope_receipt,begun.transfer.initial_receipt);

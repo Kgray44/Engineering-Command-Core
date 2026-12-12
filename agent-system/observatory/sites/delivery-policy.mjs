@@ -55,7 +55,9 @@ export function nextDeliveryAction({run,settings,capabilities,review,publication
         !(Date.parse(run.transfer.expires_at)<=now))) return null;
     const qualified=sequence==='pr_first'?custody:sequence==='completion_first'?
       custody&&completion&&publication.tree===review.tree:fullReview;
-    return qualified&&settings.auto_pr&&capabilities.pr?step('publish',{head_sha:run.head_sha}):null;
+    if (!qualified||!settings.auto_pr||!capabilities.pr) return null;
+    if (['sending','unknown'].includes(run.transfer?.status)) return step('reconcile_transfer');
+    return step('publish',{head_sha:run.head_sha});
   }
   if (run.merge_attempt && !['failed','rejected','unavailable'].includes(run.merge_attempt.status))
     return step('refresh'); // reconcile any sent request even after switches change

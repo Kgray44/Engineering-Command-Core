@@ -236,7 +236,8 @@ function actionFor(body) {
   }
   if (op === 'attach' && positive(body.pr_number)) return { ...action, pr_number: body.pr_number };
   if (op === 'publish' && isRevision(body.head_sha)) return { ...action, head_sha: body.head_sha };
-  if (['refresh','stop','inspect_logs','disarm_ci_reruns','verify_landed','queue_repair_proof','queue_repair_advance','reconcile_repair_proof'].includes(op)) return action;
+  if (['refresh','stop','inspect_logs','disarm_ci_reruns','verify_landed','queue_repair_proof','queue_repair_advance',
+    'reconcile_repair_proof','reconcile_transfer'].includes(op)) return action;
   if (op === 'arm_ci_reruns' && isRevision(body.head_sha) && isRevision(body.base_sha)) {
     return { ...action, head_sha:body.head_sha, base_sha:body.base_sha };
   }
@@ -456,7 +457,7 @@ async function tickDelivery(context) {
       if(response.status===409) continue;
       return response.status<300?success({step:'queue_ci_source_repair',run}):response;
     }
-    if(action.op==='publish'&&run.policy.sequence==='pr_first') {
+    if(['publish','reconcile_transfer'].includes(action.op)&&run.policy.sequence==='pr_first') {
       const allowed=initialPathsFor(access,repository,task,now);
       if(!allowed || (run.transfer?.reason==='initial_inventory_not_verified' &&
           samePaths(run.transfer.initial_scope??[],allowed))) continue;
@@ -1166,6 +1167,25 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
         ...(verified ? { verified_at: at } : {}) };
       return await update(next, current.version, action.operation_id, 'transfer_report')
         ? success({ run: next }) : conflict();
+    }
+    if (action.op==='reconcile_transfer') {
+      const transfer=current.transfer;
+      if (!automation || current.pr_number || current.stopped ||
+        !(transfer?.status==='unknown'||(transfer?.status==='sending'&&Date.parse(transfer.expires_at)<=now)))
+        return errors(409,'No uncertain candidate transfer is ready for readback');
+      if (scopedInitial&&!await validatedInitial()) return errors(409,'The authorized initial file inventory changed');
+      const source=await github.publicationSource(sourceFor(current),transfer.branch);
+      const verified=source?.available&&source.branch_exists&&source.tree_sha===transfer.tree_sha&&
+        (!sourceFor(current).tree_sha||sourceFor(current).tree_sha===source.tree_sha);
+      if (!await sameCandidate() || (scopedInitial&&!await validatedInitial()) ||
+        (!verified&&transfer.reason==='exact_readback_unavailable'))
+        return errors(409,'The exact candidate destination still requires confirmation');
+      const {reason,...original}=transfer;
+      next.transfer=verified ? {...original,status:'verified',verified_at:at} :
+        {...original,status:'unknown',reason:'exact_readback_unavailable'};
+      return await update(next,current.version,action.operation_id,
+        verified?'transfer_reconciled':'transfer_readback_unavailable','github-readback')
+        ? success({access,run:next}) : conflict();
     }
     if (action.op === 'publish') {
       if (!sourceFor(current) || current.pr_number || current.stopped || current.head_sha !== action.head_sha) {
