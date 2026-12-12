@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import {createHash} from 'node:crypto';
 import {mkdir,open,readFile,realpath,rm,stat} from 'node:fs/promises';
 import {join,isAbsolute,relative,sep,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -77,9 +78,10 @@ export async function runOnce(env=process.env) {
     const result=await runVerifierCycle({
       workerId,
       supportsCustody:Boolean(implementationRoot&&gitBin),
+      storageScope:createHash('sha256').update(JSON.stringify([workspaceRoot,implementationRoot,registryPath,env.SystemDrive])).digest('hex'),
       store,
       transport:request=>connector.call({request},'verifier_v1'),
-      resolveWorkspace:async (claim,onDeferred)=>{
+      resolveWorkspace:async (claim,onDeferred,priorRequiredBytes)=>{
         if(claim.repository!==repos[app]||!taskPattern.test(claim.task_id??'')) throw Error('Verifier claim scope mismatch');
         if(claim.purpose==='custody'&&(!implementationRoot||!gitBin)) throw Error('Custody-only claim requires a trusted checkout origin');
         let cwd, custodyTree;
@@ -90,7 +92,7 @@ export async function runOnce(env=process.env) {
           if(budget<=0) return null;
           const snapshot=await prepareVerifierCustody({sourceRoot:implementationRoot,targetRoot:workspaceRoot,
             gitBin,claim,application:app,repository:repos[app],registryPath,systemDrive:env.SystemDrive,
-            signal:AbortSignal.timeout(budget),onDeferred});
+            signal:AbortSignal.timeout(budget),onDeferred,priorRequiredBytes});
           if(!snapshot) return null;
           cwd=snapshot.cwd;
           custodyTree=snapshot.tree;

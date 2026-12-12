@@ -302,7 +302,7 @@ async function checkSealed({git,home,cwd,seal}) {
 
 /** Opt-in host trust: copy exact registered Git objects only; never execute candidate config, hooks or remotes. */
 export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim,application,repository,registryPath,
-  checkStorage=verifierStorageReady,systemDrive=process.env.SystemDrive,signal,run=runFile,remove=rm,onDeferred}) {
+  checkStorage=verifierStorageReady,systemDrive=process.env.SystemDrive,signal,run=runFile,remove=rm,onDeferred,priorRequiredBytes}) {
   if(!Object.hasOwn(defaultRepos,application)||repository!==defaultRepos[application]||claim?.repository!==repository||
       !task.test(claim.task_id??'')||!attempt.test(claim.attempt_id??'')||!sha.test(claim.revision??'')||
       !sha.test(claim.base_revision??'')||!isAbsolute(sourceRoot)||!isAbsolute(targetRoot)||!isAbsolute(gitBin)||
@@ -332,6 +332,10 @@ export async function prepareVerifierCustody({sourceRoot,targetRoot,gitBin,claim
   const home=join(appPath,custodyKey(claim));
   const cwd=join(home,'checkout');
   if(await safeDir(home,{optional:true})) return checkSealed({git,home,cwd,seal});
+  // This same-lease negative hint is only a statfs precheck. Once sufficient,
+  // compute and verify the exact source plan again before allocating anything.
+  if(Number.isSafeInteger(priorRequiredBytes)&&priorRequiredBytes>0&&!await reserve(BigInt(priorRequiredBytes)))return null;
+
   const identity=await sourceIdentity({sourceRoot,claim,repository,git,registryPath});
   if(!identity||!enoughTime()) return null;
 
