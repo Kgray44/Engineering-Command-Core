@@ -154,6 +154,8 @@ CREATE TABLE delivery_generation_merges(
   reservation_id TEXT NOT NULL,
   record TEXT NOT NULL CHECK(json_valid(record)),
   send_event TEXT,
+  terminal_observation TEXT CHECK(terminal_observation IS NULL OR
+    (json_valid(terminal_observation) AND json_extract(terminal_observation,'$.state') IN ('merge_not_sent','merge_rejected'))),
   landed_sha TEXT,
   landed_receipt TEXT CHECK(landed_receipt IS NULL OR json_valid(landed_receipt)),
   PRIMARY KEY(owner_id,namespace,repository,integration_id,generation_id),
@@ -166,9 +168,26 @@ WHEN NEW.owner_id IS NOT OLD.owner_id OR NEW.namespace IS NOT OLD.namespace OR N
  OR NEW.integration_id IS NOT OLD.integration_id OR NEW.generation_id IS NOT OLD.generation_id
  OR NEW.reservation_id IS NOT OLD.reservation_id OR NEW.record IS NOT OLD.record
  OR (OLD.send_event IS NOT NULL AND NEW.send_event IS NOT OLD.send_event)
+ OR (OLD.terminal_observation IS NOT NULL AND NEW.terminal_observation IS NOT OLD.terminal_observation)
+ OR (NEW.terminal_observation IS NOT NULL AND (NEW.send_event IS NULL OR NEW.landed_sha IS NOT NULL OR NEW.landed_receipt IS NOT NULL))
  OR (OLD.landed_sha IS NOT NULL AND NEW.landed_sha IS NOT OLD.landed_sha)
  OR (OLD.landed_receipt IS NOT NULL AND NEW.landed_receipt IS NOT OLD.landed_receipt)
 BEGIN SELECT RAISE(ABORT,'Generation merge receipt is immutable'); END;
+--> statement-breakpoint
+CREATE TRIGGER project_delivery_generation_merge_terminal AFTER UPDATE OF terminal_observation ON delivery_generation_merges
+WHEN OLD.terminal_observation IS NULL AND NEW.terminal_observation IS NOT NULL
+BEGIN
+  UPDATE integration_runs SET state='blocked',version=version+1,
+    record=json_set(record,'$.state','blocked','$.version',version+1,'$.delivery_generation_merge',json(NEW.terminal_observation)),
+    updated_at=json_extract(NEW.terminal_observation,'$.at'),event=json_object(
+      'operation_id',NEW.send_event,'kind',json_extract(NEW.terminal_observation,'$.state'),'source','github-merge-result')
+  WHERE owner_id=NEW.owner_id AND namespace=NEW.namespace AND id=NEW.integration_id
+    AND json_extract(record,'$.repository')=NEW.repository
+    AND json_extract(record,'$.delivery_generation_advance.generation_id')=NEW.generation_id
+    AND json_extract(record,'$.delivery_generation_advance.event_id')=json_extract(NEW.record,'$.source_event')
+    AND head_sha=json_extract(NEW.record,'$.head_sha') AND pr_number=json_extract(NEW.record,'$.pr_number')
+    AND state IN ('checking','blocked','merge_ready');
+END;
 --> statement-breakpoint
 CREATE TRIGGER no_delivery_generation_merge_delete BEFORE DELETE ON delivery_generation_merges
 BEGIN SELECT RAISE(ABORT,'Generation merge receipt is immutable'); END;
@@ -185,6 +204,7 @@ BEGIN
     AND m.generation_id=json_extract(NEW.record,'$.delivery_generation_landed.generation_id')
     AND m.reservation_id=json_extract(NEW.record,'$.delivery_generation_landed.reservation_id')
     AND m.send_event=json_extract(NEW.record,'$.delivery_generation_landed.send_event') AND m.landed_sha IS NULL
+    AND m.terminal_observation IS NULL
     AND NEW.state='merged' AND NEW.version=OLD.version+1 AND NEW.head_sha=OLD.head_sha AND NEW.pr_number=OLD.pr_number
     AND OLD.head_sha=json_extract(m.record,'$.head_sha')
     AND json_extract(NEW.record,'$.landed_ci.state')='passed'

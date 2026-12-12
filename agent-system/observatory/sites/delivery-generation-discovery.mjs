@@ -25,6 +25,7 @@ export async function discoverGenerationWork({db,owner,namespace,repository,acce
   if(results.length!==1)return null;
   const run=JSON.parse(results[0].record), task_version=results[0].task_version;
   if(run.merge_attempt)return null;
+  if(run.delivery_generation_disposition?.state==='repair_budget_exhausted')return {step:'repair_budget_exhausted'};
   const scope=[owner,namespace,repository,run.id];
   const row=await query(`SELECT record FROM delivery_generation_events WHERE owner_id=? AND namespace=? AND repository=?
     AND integration_id=? ORDER BY ordinal DESC LIMIT 1`,...scope).first();
@@ -75,6 +76,27 @@ export async function discoverGenerationWork({db,owner,namespace,repository,acce
       return {step:sent?.state??null};
     }
     if(pending)return {step:null};
+    const limit=await query(`SELECT json_extract(configuration,'$.max_repairs') AS maximum FROM verifier_policies
+      WHERE owner_id=? AND namespace=? AND repository=? AND task_id=? AND id=? AND expires_at>?`,
+      owner,namespace,repository,grant.task_id,receipt.policy_id,now).first();
+    if(Number.isSafeInteger(limit?.maximum)&&limit.maximum>=1&&limit.maximum<=3&&receipt.spent>=limit.maximum) {
+      if(!await active())return {step:null};
+      const at=new Date(now).toISOString(), terminal={state:'repair_budget_exhausted',disposition:'no_further_automatic_write',
+        generation_id:receipt.generation_id,source_event:receipt.event_id,head:receipt.head,spent:receipt.spent,maximum:limit.maximum,at};
+      const next={...run,state:'blocked',version:run.version+1,evidence,delivery_generation_disposition:terminal};
+      const changed=await query(`UPDATE integration_runs SET state='blocked',version=version+1,record=?,updated_at=?,event=?
+        WHERE owner_id=? AND namespace=? AND id=? AND version=? AND state IN ('blocked','checking','merge_ready')
+          AND head_sha=? AND json_extract(record,'$.delivery_generation_advance.event_id')=?
+          AND EXISTS(SELECT 1 FROM verifier_policies k WHERE k.owner_id=integration_runs.owner_id AND k.namespace=integration_runs.namespace
+            AND k.repository=? AND k.task_id=integration_runs.task_id AND k.id=? AND k.expires_at>?
+            AND json_extract(k.configuration,'$.max_repairs')=?)
+          AND NOT EXISTS(SELECT 1 FROM delivery_generation_merges m WHERE m.owner_id=integration_runs.owner_id
+            AND m.namespace=integration_runs.namespace AND m.repository=? AND m.integration_id=integration_runs.id
+            AND m.generation_id=?) RETURNING id`,JSON.stringify(next),at,JSON.stringify({operation_id,kind:terminal.state,
+        source:'github-readback',at,head_sha:receipt.head,pr_number:run.pr_number}),owner,namespace,run.id,run.version,run.head_sha,
+        receipt.event_id,repository,receipt.policy_id,now,limit.maximum,repository,receipt.generation_id).first();
+      return {step:changed?terminal.state:null};
+    }
     if(run.state!=='blocked') {
       if(!await active())return {step:null};
       const next={...run,state:'blocked',version:run.version+1,evidence};

@@ -360,9 +360,16 @@ for(const repeat of [false,true])test('current native CI generation: '+(repeat?'
   assert.equal((await tick(later,{}, {supports_delivery_generations:false})).body.step,null);
   assert.equal((await tick(later,{}, {task_ids:[task_id,'task_'+uuid()]})).body.step,null);
   assert.equal((await tick({...later,preview:async()=>evidence})).body.step,null);
-  assert.equal((await tick(later)).body.step,'generation_native_failure_observed');
+  assert.equal((await tick(later)).body.step,repeat?'repair_budget_exhausted':'generation_native_failure_observed');
   const latest=(await tick(later)).body;
-  if(repeat)assert.equal(latest.step,null,'further native failure cannot exceed the shared budget spent on Verifier work');
+  if(repeat) {
+    assert.equal(latest.step,'repair_budget_exhausted','further native failure cannot exceed shared budget');
+    const parked=JSON.parse(sqlite.prepare('SELECT record FROM integration_runs WHERE id=?').get(integration_id).record);
+    assert.equal(parked.delivery_generation_disposition.disposition,'no_further_automatic_write');
+    assert.equal(parked.delivery_generation_disposition.head,successor);
+    assert.equal(parked.delivery_generation_disposition.spent,3);
+    assert.equal((await tick({preview:()=>assert.fail('A parked generation cannot re-enter eligibility')})).body.step,'repair_budget_exhausted');
+  }
   else {
     assert.equal(latest.step,'generation_task_queued');
     assert.equal(ledger().at(-1).number,3);
@@ -416,6 +423,36 @@ for(const repeat of [false,true])test('current native CI generation: '+(repeat?'
       return {state:'passed',head:landedCorrect?head:parent,tree,runs:[812]};
     },
   };
+  for(const [response,expected,noSend] of [
+    [{status:'rejected',http_status:403},'merge_rejected',false],
+    [{status:'unavailable'},'merge_not_sent',false],
+    [{status:'rejected',reason:'authorization_expired'},'merge_not_sent',false],
+    [undefined,'merge_not_sent',true],
+    [{status:'rejected',http_status:'403'},'awaiting_merge_readback',false],
+  ]) {
+    sqlite.exec('SAVEPOINT terminalmerge');
+    let requests=0,checks=0;
+    const fixture={...githubMerge,requestMerge:async()=>{requests++;return response;}};
+    const inputs={db,owner,namespace,run:observedNew,grant,github:fixture,now,active:async()=>true};
+    const reservation=await reserveLatestGenerationMerge({...inputs,operation_id:uuid()});
+    const send=()=>sendLatestGenerationMerge({...inputs,operation_id:uuid(),reservation_id:reservation.reservation_id,
+      active:async()=>!noSend||++checks<=2});
+    assert.equal((await send()).state,expected);
+    assert.equal(requests,noSend?0:1);
+    assert.equal(await send(),null);
+    const row=sqlite.prepare('SELECT terminal_observation FROM delivery_generation_merges').get();
+    if(expected==='awaiting_merge_readback')assert.equal(row.terminal_observation,null);
+    else {
+      assert.equal(JSON.parse(row.terminal_observation).state,expected);
+      assert.throws(()=>sqlite.exec("UPDATE delivery_generation_merges SET terminal_observation=NULL"),/immutable/);
+      assert.equal((await tick({...fixture,preview:()=>assert.fail('terminal merge must not re-enter eligibility'),
+        inspect:()=>assert.fail('terminal merge must not be mistaken for ambiguous readback')})).body.step,expected);
+      const blocked=JSON.parse(sqlite.prepare('SELECT record FROM integration_runs WHERE id=?').get(integration_id).record);
+      assert.equal(blocked.state,'blocked');
+      assert.equal(blocked.delivery_generation_merge.state,expected);
+    }
+    sqlite.exec('ROLLBACK TO terminalmerge; RELEASE terminalmerge');
+  }
   // Run the same dispatcher used by the dedicated site's worker, including
   // duplicate polls and a lost provider response. No dry-run merge is accepted.
   sqlite.exec('SAVEPOINT dispatchedmerge');

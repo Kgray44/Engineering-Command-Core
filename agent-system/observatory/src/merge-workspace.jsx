@@ -169,7 +169,7 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
     </section>
     <section className="panel integration-runs" aria-labelledby="integration-runs-title">
       <h2 id="integration-runs-title">Integration runs</h2>
-      {loading && <p role="status">Loading integration runs…</p>}
+      {loading && <p role="status">Loading integration runsâ€¦</p>}
       {!loading && !runs.length && <p className="muted">No integration runs recorded.</p>}
       <ul>{runs.map(item => <li key={item.id}><button className="quiet-button" aria-pressed={selected === item.id} onClick={() => {
         setConfirm(false);
@@ -193,7 +193,7 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
       </div>
       <Revisions run={run}/>
       {run.evidence?.policy_observed && <p>{run.evidence.queue_required ? 'GitHub merge queue required' : 'GitHub branch protections observed'}
-        {run.evidence.required_approvals > 0 && ' · ' + run.evidence.required_approvals + ' required approvals'}</p>}
+        {run.evidence.required_approvals > 0 && ' Â· ' + run.evidence.required_approvals + ' required approvals'}</p>}
       {run.evidence?.detail && <p className="notice">{run.evidence.detail}</p>}
       {run.publication && <p>PR publication <strong>{run.publication.status}</strong></p>}
       {run.transfer && <p>Candidate transfer <strong>{run.transfer.status}</strong>
@@ -203,7 +203,7 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
       {autoCI && <p>Automatic CI reruns <strong>{autoCI.status}</strong>
         {autoCI.reason && <small> {autoCI.reason.replaceAll('_',' ')}</small>}
         {autoCI.status==='armed' && !access.ci_enabled && <small> CI write authorization is unavailable.</small>}</p>}
-      {run.merge_attempt && <p>Merge request <strong>{run.merge_attempt.status}</strong> · {run.merge_attempt.method.replaceAll('_', ' ')}</p>}
+      {run.merge_attempt && <p>Merge request <strong>{run.merge_attempt.status}</strong> Â· {run.merge_attempt.method.replaceAll('_', ' ')}</p>}
       {!!run.evidence?.checks?.length && <section><h3>Required checks</h3><ul className="integration-evidence">
         {run.evidence.checks.map(check => <li key={JSON.stringify([check.context, check.app, check.source])}>
           <span>{check.context}</span><strong>{check.state}</strong>
@@ -211,7 +211,7 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
       </ul></section>}
       {!!(run.workflow_history ?? run.evidence?.workflows)?.length && <section><h3>GitHub Actions</h3><ul className="integration-evidence">
         {integrationWorkflowTiming(run).map(workflow => <li key={workflow.run_id + ':' + workflow.attempt}>
-          <span><a href={workflow.url}>{workflow.name ?? 'Workflow ' + workflow.workflow_id} · attempt {workflow.attempt}</a>
+          <span><a href={workflow.url}>{workflow.name ?? 'Workflow ' + workflow.workflow_id} Â· attempt {workflow.attempt}</a>
             {workflow.queueMs !== null && <small>Queue {Math.round(workflow.queueMs / 1000)} s</small>}
             {workflow.wallMs !== null && <small>Start to GitHub update {Math.round(workflow.wallMs / 1000)} s</small>}</span>
           <strong>{workflow.conclusion ?? workflow.status}</strong>
@@ -220,21 +220,21 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
       {!!run.evidence?.jobs?.length && <section><h3>Failed jobs</h3><ul className="integration-evidence">
         {run.evidence.jobs.map(job => <li key={job.job_id}>
           <span><a href={job.url}>{job.name ?? 'Job ' + job.job_id}</a>
-            {job.failed_steps.map(step => <small key={step.number}>Step {step.number} · {step.name}</small>)}</span>
+            {job.failed_steps.map(step => <small key={step.number}>Step {step.number} Â· {step.name}</small>)}</span>
           <strong>{job.conclusion}</strong>
         </li>)}
       </ul></section>}
       {!!run.repair_attempts?.length && <section><h3>CI rerun history</h3><ol className="integration-evidence">
-        {run.repair_attempts.map(repair => <li key={repair.id}><span>Job {repair.job_id} · workflow attempt {repair.run_attempt}</span>
-          <strong>{repair.authorization_id ? 'Automatic · ' : ''}{repair.status}</strong></li>)}
+        {run.repair_attempts.map(repair => <li key={repair.id}><span>Job {repair.job_id} Â· workflow attempt {repair.run_attempt}</span>
+          <strong>{repair.authorization_id ? 'Automatic Â· ' : ''}{repair.status}</strong></li>)}
       </ol></section>}
       {run.log_diagnostics && <section><h3>Sanitized failed-step diagnostics</h3>
         <p>Observed for head <code className="integration-sha">{run.log_diagnostics.head_sha}</code>.</p>
         {!run.log_diagnostics.jobs.some(job=>job.steps.some(step=>step.log)) &&
           <p>No failed-step log was linked to a confirmed required check.</p>}
         <ul className="integration-evidence">{run.log_diagnostics.jobs.flatMap(job=>job.steps.filter(step=>step.log).map(step=>
-          <li key={job.job_id+':'+step.number}><div><strong>Workflow {job.workflow_id} · run {job.run_id} · attempt {job.run_attempt}</strong>
-            <small>Job {job.job_id} · step {step.number}</small>
+          <li key={job.job_id+':'+step.number}><div><strong>Workflow {job.workflow_id} Â· run {job.run_id} Â· attempt {job.run_attempt}</strong>
+            <small>Job {job.job_id} Â· step {step.number}</small>
             {step.log.status==='observed' ? step.log.facts.length ? step.log.facts.map((fact,index)=><small key={index}>
               {integrationLogFact(fact)}
             </small>) : <small>No supported diagnostic facts were found in the sample.</small> :
@@ -250,11 +250,21 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
           {repair.tree_sha && <small>Tree <code>{repair.tree_sha}</code></small>}
           {repair.changed_paths?.map(path => <small key={path}>{path}</small>)}
           {repair.session_id && <small><a href={codexThreadHref({ executor:'codex', session_id:repair.session_id })}>Open Codex repair conversation</a></small>}
-          {repair.usage && <small>{repair.usage.input_tokens - repair.usage.cached_input_tokens} uncached input · {repair.usage.cached_input_tokens} cached input · {repair.usage.output_tokens} output tokens
-            {!repair.usage.complete && ' · observed lower bound'}</small>}
+          {repair.usage && <small>{repair.usage.input_tokens - repair.usage.cached_input_tokens} uncached input Â· {repair.usage.cached_input_tokens} cached input Â· {repair.usage.output_tokens} output tokens
+            {!repair.usage.complete && ' Â· observed lower bound'}</small>}
         </span></li>)}
       </ol></section>}
-      {!['merged', 'deployed'].includes(run.state) && <div className="integration-controls">
+      {run.delivery_generation_merge && <p role="status">
+        {run.delivery_generation_merge.state==='merge_rejected'
+          ? `GitHub rejected the exact merge request (HTTP ${run.delivery_generation_merge.http_status}).`
+          : 'ECC stopped before sending the merge request because its authorization or GitHub preflight no longer passed.'}
+        {' '}No second request will be sent automatically. The original PR and candidate are preserved.
+      </p>}
+      {run.delivery_generation_disposition?.state==='repair_budget_exhausted' && <p role="status">
+        Required CI failed on this exact PR revision after all authorized continuation attempts were used.
+        No further automatic write will occur. The original PR and candidate are preserved.
+      </p>}
+      {!run.delivery_generation_merge && !run.delivery_generation_disposition && !['merged', 'deployed'].includes(run.state) && <div className="integration-controls">
         {!run.pr_number && !run.stopped && (run.task || run.reviewed_source) && access.publish_enabled && <form onSubmit={event => {
           event.preventDefault();
           change('publish', { head_sha: run.head_sha });
@@ -357,7 +367,7 @@ export function MergeWorkspace({ headers, acceptedTasks, pulls, initialTask, dem
       </div>}
       {!!detail?.events?.length && detail.run.id === run.id && <section><h3>Audit history</h3>
         <ol className="integration-evidence">{detail.events.map(event => <li key={event.version}>
-          <span>{event.kind.replaceAll('_', ' ')} · {labels[event.state]}{event.feedback && <small>{event.feedback}</small>}</span>
+          <span>{event.kind.replaceAll('_', ' ')} Â· {labels[event.state]}{event.feedback && <small>{event.feedback}</small>}</span>
           <time dateTime={event.at}>{new Date(event.at).toLocaleString()}</time>
         </li>)}</ol></section>}
     </motion.section>}

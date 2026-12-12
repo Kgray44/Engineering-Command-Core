@@ -62,9 +62,28 @@ export async function sendLatestGenerationMerge({db,owner,namespace,run,grant,gi
       current.review_id===stored.review_id&&current.base_sha===stored.base_sha&&current.queue_required===stored.queue_required&&
       JSON.stringify(checks)===JSON.stringify(stored.checks));
   };
+  let terminal;
   try {
-    if(await sameCurrent())await github.requestMerge(run.pr_number,stored.head_sha,'squash',stored.queue_required,stored.base_sha,sameCurrent);
+    if(!await sameCurrent())terminal={state:'merge_not_sent',reason:'authorization_changed'};
+    else {
+      const response=await github.requestMerge(run.pr_number,stored.head_sha,'squash',stored.queue_required,stored.base_sha,sameCurrent);
+      if(response?.status==='unavailable')terminal={state:'merge_not_sent',reason:'merge_unavailable'};
+      else if(response?.status==='rejected') {
+        if(['authorization_expired','head_or_base_drift','target_read_unavailable'].includes(response.reason))
+          terminal={state:'merge_not_sent',reason:response.reason};
+        else if([400,401,403,404,405,422].includes(response.http_status))
+          terminal={state:'merge_rejected',reason:'github_rejected',http_status:response.http_status};
+      }
+    }
   }catch { /* A durable send is never retried; independently reconcile it. */ }
+  if(terminal) {
+    const snapshot={...terminal,generation_id:stored.generation_id,reservation_id,at:new Date(now).toISOString()};
+    const written=await db.prepare(`UPDATE delivery_generation_merges SET terminal_observation=?
+      WHERE owner_id=? AND namespace=? AND repository=? AND integration_id=? AND generation_id=? AND reservation_id=?
+        AND send_event=? AND terminal_observation IS NULL AND landed_sha IS NULL RETURNING terminal_observation`)
+      .bind(JSON.stringify(snapshot),...scopeValues,reservation_id,operation_id).first();
+    if(written)return snapshot;
+  }
   return {state:'awaiting_merge_readback',generation_id:stored.generation_id,reservation_id};
 }
 
@@ -79,6 +98,7 @@ export async function reconcileGenerationLanding({db,owner,namespace,run,github,
   if(reservation.source_event!==observed.event_id||reservation.head_sha!==observed.head||reservation.base_sha!==observed.base_stop||
     reservation.tree_sha!==observed.tree||reservation.review_id!==observed.review_id||reservation.pr_number!==run.pr_number||
     !Array.isArray(reservation.checks)||!reservation.checks.length)return null;
+  if(row.terminal_observation)return JSON.parse(row.terminal_observation);
   const evidence=await github.inspect({...run,reviewed_source:{id:run.task.id,branch:run.published_branch,
     head_sha:observed.head,parent_sha:observed.chain?.at(-2)??observed.previous_head,tree_sha:observed.tree},expected_base:observed.base_stop});
   if(evidence?.state!=='merged'||evidence.pr_number!==run.pr_number||evidence.observed_head!==observed.head||

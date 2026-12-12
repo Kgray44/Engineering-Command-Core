@@ -37,6 +37,20 @@ test('the final GitHub merge write rechecks scoped authorization after provider 
   assert.equal(writes,0);
 });
 
+test('malformed GitHub merge bodies preserve the distinction between rejection and uncertainty',async()=>{
+  for(const [status,expected] of [[403,{status:'rejected',http_status:403}],[202,{status:'unknown'}],[503,{status:'unknown'}]]) {
+    let writes=0;
+    const github=githubIntegration(async (url,init)=>{
+      if(init?.method==='PUT'){writes++;return new Response('<not-json>',{status});}
+      return Response.json(String(url).endsWith('/pulls/5') ?
+        {number:5,state:'open',draft:false,head:{sha:head},base:{ref:'main',sha:base,repo}} :
+        {ref:'refs/heads/main',object:{type:'commit',sha:base}});
+    },'fixture-read','fixture-write',null,repo.full_name);
+    assert.deepEqual(await github.requestMerge(5,head,'squash',false,base,async()=>true),expected);
+    assert.equal(writes,1);
+  }
+});
+
 function policyPreviewFixture(overrides = {}) {
   const repository = overrides.repository ?? repo.full_name;
   const repoData = { ...repo, full_name: repository, private: overrides.private ?? false };
