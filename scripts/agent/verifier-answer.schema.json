@@ -42,7 +42,7 @@
       "properties":{
         "type":{"type":"string","enum":["source","test","native","artifact"]},
         "detail":{"type":"string"},
-        "path":{"type":"string","description":"Use a checkout-relative file path, optionally with a :line suffix. Use . only with source or artifact evidence that describes the whole pinned checkout, such as a Git change inventory. Never use absolute paths or traversal."}
+        "path":{"type":"string","description":"Use a checkout-relative file path, optionally with a :line suffix. For source or artifact evidence, you may also use a checkout-relative directory without a trailing slash. Use . only with source or artifact evidence that describes the whole pinned checkout, such as a Git change inventory. Never use absolute paths or traversal."}
       }
     }
   }

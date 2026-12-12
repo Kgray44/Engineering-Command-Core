@@ -309,6 +309,27 @@ test('retains actual native reviewer root-tree evidence without reopening execut
   assert.equal((await run({op:'report',...key,report},'worker')).status,200);
 });
 
+test('accepts native source evidence for a missing file with a canonical directory path',async t=>{
+  const {run}=fixture(t);
+  const key=await claim(run);
+  const report={...successful(),outcome:'repair-required',criteria:[{
+    id:'proof-1',status:'failed',category:'missing-functionality',
+    finding:'The pinned receipts directory has no secondary receipt.',
+    repair:'Add receipts/secondary.txt.',
+    evidence:[{type:'source',path:'receipts/',detail:'Git lists only the primary receipt in this directory.'}],
+  }]};
+  for(const path of ['/receipts/','../receipts/','receipts/../','C:/receipts/','receipts//','./']){
+    const invalid=structuredClone(report);
+    invalid.criteria[0].evidence[0].path=path;
+    assert.equal((await run({op:'report',...key,report:invalid},'worker')).status,400,path);
+  }
+  const saved=await run({op:'report',...key,report},'worker');
+  assert.equal(saved.status,200);
+  assert.equal(saved.body.review.criteria[0].evidence[0].path,'receipts');
+  report.criteria[0].evidence[0].path='receipts';
+  assert.equal((await run({op:'report',...key,report},'worker')).status,200);
+});
+
 
 test('repair review keeps the original Task baseline, immediate base and exact native CI evidence distinct',async t=>{
   const {run,sqlite,task,engine}=fixture(t);

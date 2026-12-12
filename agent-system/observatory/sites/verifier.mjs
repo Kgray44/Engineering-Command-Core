@@ -41,11 +41,14 @@ function validatedEvidence(items, required) {
   const evidence=[];
   for (const proof of items) {
     if (!proof || !['source','test','native','artifact'].includes(proof.type) || !bounded(proof.detail,700) ||
-        !bounded(proof.path,300) || !/^[A-Za-z0-9_./@+:-]+$/.test(proof.path) ||
-        (!(['source','artifact'].includes(proof.type)&&proof.path==='.') &&
-          !proof.path.split('/').every(s=>s.length&&s!=='.'&&s!=='..')) ||
-        proof.path.startsWith('/') || /^[A-Za-z]:(?!\d+(?::\d+)?$)/.test(proof.path)) return null;
-    evidence.push({type:proof.type,path:proof.path,detail:proof.detail});
+        !bounded(proof.path,300)) return null;
+    const sourceOrArtifact=['source','artifact'].includes(proof.type);
+    const directory=sourceOrArtifact&&proof.path.endsWith('/')&&proof.path!=='./'&&!proof.path.includes(':');
+    const path=directory?proof.path.slice(0,-1):proof.path;
+    if (!/^[A-Za-z0-9_./@+:-]+$/.test(path) ||
+        (!(sourceOrArtifact&&path==='.') && !path.split('/').every(s=>s.length&&s!=='.'&&s!=='..')) ||
+        path.startsWith('/') || /^[A-Za-z]:(?!\d+(?::\d+)?$)/.test(path)) return null;
+    evidence.push({type:proof.type,path,detail:proof.detail});
   }
   return evidence;
 }
