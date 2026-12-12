@@ -1,3 +1,6 @@
+import {operationId} from './proposal-controls.mjs';
+import {workerFreshMs} from './verifier-projection.mjs';
+
 const coreKeys = Object.freeze(['auto_ci','auto_pr','auto_merge']);
 export const deliveryKeys = Object.freeze([...coreKeys,'pre_pr_completion_check']);
 export const deliveryDefaults = Object.freeze({auto_ci:true,auto_pr:true,auto_merge:true,pre_pr_completion_check:false});
@@ -5,7 +8,61 @@ export const deliveryDefaults = Object.freeze({auto_ci:true,auto_pr:true,auto_me
 const result=(status,body)=>({status,body});
 const fail=(status,error)=>result(status,{error});
 
-export async function deliveryPolicy({db,owner,namespace,repository,access,worker,body}) {
+// Owner-only read projection, never evaluated by the delivery scheduler.
+async function deliveryReadiness({q,owner,namespace,repository,access,settings,taskId,now,verifierConfigured}) {
+  const scope=taskId===undefined?'repository':'task';
+  const status=(state,reason,extra={})=>({scope,state,reason,...extra});
+  let task,engine,taskVersion;
+  if(taskId!==undefined) {
+    if(typeof taskId!=='string'||!taskId.startsWith('task_')||!operationId.test(taskId.slice(5)))return {error:400};
+    const row=await q(`SELECT record,engine,version FROM proposals WHERE owner_id=? AND namespace=? AND task_id=?
+      AND json_extract(record,'$.repository')=?`,owner,namespace,taskId,repository);
+    if(!row)return {error:404};
+    task=JSON.parse(row.record); engine=row.engine?JSON.parse(row.engine):null; taskVersion=row.version;
+  }
+  if(!coreKeys.some(key=>settings[key]))return status('held','preferences_off');
+  const start=Date.parse(access.automatic_delivery_since);
+  if(access.automatic_delivery_enabled!==true||!Number.isFinite(start))return status('held','automatic_delivery_unconfigured');
+  if(start>now)return status('held','start_time_hold',{until:new Date(start).toISOString()});
+  const allowed=access.automatic_delivery_tasks;
+  if(allowed!==null&&(!Array.isArray(allowed)||!allowed.length))return status('held','no_task_scope');
+  if(task&&Array.isArray(allowed)&&!allowed.includes(taskId))return status('held','task_outside_scope');
+  if(!task)return status('conditional','candidate_gates_still_apply');
+  const attempt=engine?.attempts?.at(-1);
+  const eligibleAt=Date.parse(task.owner_acceptance==='accepted'?engine?.accepted_at:attempt?.finished_at);
+  if(Number.isFinite(eligibleAt)&&eligibleAt<start)return status('held','candidate_before_window',{until:new Date(start).toISOString()});
+  if(task.owner_acceptance!=='accepted') {
+    const grant=access.automatic_delivery_verifier_grant;
+    const spec=attempt?.spec_version??engine?.spec_version??1;
+    if(!Array.isArray(allowed)||grant?.repository!==repository||grant.task_id!==taskId||
+      grant.spec_version!==spec||!(grant.expires_at>now&&grant.expires_at<=now+86400_000))
+      return status('held','independent_grant_required');
+    if(engine?.state!=='verifying'||attempt?.state!=='verifying'||engine.pending_spec||
+      !/^[a-f0-9]{40}$/.test(attempt.candidate_revision??''))
+      return status('waiting','candidate_not_ready');
+    // A missing heartbeat is not a blocker once an exact full pass is saved.
+    const full=await q(`SELECT 1 AS passed FROM verifier_reviews WHERE owner_id=? AND namespace=? AND repository=?
+      AND task_id=? AND task_version=? AND attempt_id=? AND revision=? AND state='passed' AND cancelled_at IS NULL
+      AND diagnostic_request_id IS NULL AND COALESCE(json_extract(snapshot,'$.purpose'),'full')='full'
+      AND json_extract(snapshot,'$.base_revision')=? AND json_extract(snapshot,'$.spec_version')=?
+      AND json_extract(snapshot,'$.implementation_session')=? AND json_extract(report,'$.session_id')<>?
+      AND json_extract(report,'$.outcome')='passed' AND length(json_extract(report,'$.tree'))=40 LIMIT 1`,
+      owner,namespace,repository,taskId,taskVersion,attempt.id??null,attempt.candidate_revision,
+      attempt.revision??null,spec,attempt.session_id??null,attempt.session_id??null);
+    if(full)return status('conditional','candidate_gates_still_apply');
+    const policy=await q(`SELECT 1 AS active FROM verifier_policies WHERE owner_id=? AND namespace=? AND repository=?
+      AND task_id=? AND expires_at>?`,owner,namespace,repository,taskId,now);
+    if(!policy)return status('waiting','independent_policy_missing');
+    if(!verifierConfigured)return status('waiting','verifier_unconfigured');
+    const heartbeat=await q(`SELECT 1 AS fresh FROM verifier_workers WHERE owner_id=? AND namespace=? AND repository=?
+      AND last_seen_at BETWEEN ? AND ? LIMIT 1`,owner,namespace,repository,now-workerFreshMs,now);
+    if(!heartbeat)return status('waiting','verifier_unavailable');
+  }
+  return status('conditional','candidate_gates_still_apply');
+}
+
+export async function deliveryPolicy({db,owner,namespace,repository,access,worker,body,observeReadiness=false,
+  verifierConfigured=false,now=Date.now()}) {
   if (worker || namespace!=='live' || !owner || !repository) return fail(403,'Live delivery policy requires owner access');
   const capabilities={
     ci:access.ci_enabled===true,
@@ -15,8 +72,17 @@ export async function deliveryPolicy({db,owner,namespace,repository,access,worke
   const preferences=row=>row?{...deliveryDefaults,...JSON.parse(row.settings)}:deliveryDefaults;
   const respond=row=>result(200,{version:row?.version??0,settings:preferences(row),capabilities});
   const q=(sql,...args)=>db.prepare(sql).bind(...args).first();
-  if (body.op==='delivery_policy') return respond(await q(
-    'SELECT version,settings FROM integration_delivery_settings WHERE owner_id=? AND repository=?',owner,repository));
+  if (body.op==='delivery_policy') {
+    const row=await q('SELECT version,settings FROM integration_delivery_settings WHERE owner_id=? AND repository=?',owner,repository);
+    const response=respond(row);
+    if(observeReadiness) {
+      const readiness=await deliveryReadiness({q,owner,namespace,repository,access,settings:response.body.settings,
+        taskId:body.task_id,verifierConfigured,now});
+      if(readiness.error)return fail(readiness.error,readiness.error===404?'Task unavailable':'Invalid Task ID');
+      response.body.readiness=readiness;
+    }
+    return response;
+  }
   const {settings,expected_version:version}=body;
   if (!Number.isSafeInteger(version)||version<0||!settings||typeof settings!=='object'||Array.isArray(settings)||
       !Object.keys(settings).every(key=>deliveryKeys.includes(key)&&typeof settings[key]==='boolean')||

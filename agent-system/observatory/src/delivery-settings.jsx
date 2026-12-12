@@ -15,6 +15,27 @@ function checkedPolicy(data) {
   return data;
 }
 
+const reasonText={
+  preferences_off:'All three automatic delivery actions are off.',
+  automatic_delivery_unconfigured:'Automatic delivery is not configured for this repository. Saved switches do not grant permission.',
+  start_time_hold:'Automatic delivery is on hold until the configured start date. Saved switches do not release the hold.',
+  no_task_scope:'No Tasks are authorized for automatic delivery in this repository.',
+  task_outside_scope:'This Task is outside the current automatic delivery scope.',
+  candidate_before_window:'This candidate predates the automatic delivery window and will not enter it automatically.',
+  independent_grant_required:'This unaccepted Task needs a current delivery grant for this exact specification.',
+  candidate_not_ready:'Automatic delivery is waiting for an exact implementation candidate.',
+  independent_policy_missing:'No current automatic independent Verifier policy is enrolled for this Task.',
+  verifier_unconfigured:'The independent Verifier is not configured for this repository.',
+  verifier_unavailable:'No recent independent Verifier heartbeat is visible. Work requiring a fresh review must wait.',
+  candidate_gates_still_apply:'An exact eligible candidate, required review and protected repository checks still determine what proceeds.',
+};
+
+function DeliveryReadiness({readiness}) {
+  if(!reasonText[readiness?.reason])return null;
+  return <p className="delivery-readiness"><strong>{readiness.scope==='task'?'This Task:':'Repository delivery:'}</strong>
+    {' '}{reasonText[readiness.reason]}{readiness.until&&<> <time dateTime={readiness.until}>{new Date(readiness.until).toLocaleString()}</time>.</>}</p>;
+}
+
 export function DeliveryPolicyPreview({request}) {
   const [policy,setPolicy]=useState(null);
   const [unavailable,setUnavailable]=useState(false);
@@ -54,6 +75,7 @@ export function DeliveryPolicyPreview({request}) {
         {' '}{automaticPR ? (settings.pre_pr_completion_check?'Eligible Tasks with an active publication grant get a focused completion check before their pull request.':
           'Eligible Tasks with an active publication grant open their pull request before independent verification.'):
           'An automated pull request depends on the repository’s publication setting and authority.'}</p>
+      <DeliveryReadiness readiness={policy.readiness}/>
       <dl>{fields.map(([key,capability,label])=>{
         const available=key==='pre_pr_completion_check'?automaticPR:policy.capabilities[capability];
         return <div key={key}><dt>{label}</dt><dd>{settings[key]?'On':'Off'}
@@ -63,7 +85,8 @@ export function DeliveryPolicyPreview({request}) {
   </section>;
 }
 
-export function DeliverySettings({request}) {
+export function DeliverySettings({request,taskId}) {
+  const readQuery='?delivery_policy=1'+(taskId?'&task_id='+encodeURIComponent(taskId):'');
   const [data,setData]=useState(null);
   const [draft,setDraft]=useState(null);
   const [message,setMessage]=useState('');
@@ -71,20 +94,22 @@ export function DeliverySettings({request}) {
   async function load() {
     setBusy(true);
     try {
-      const result=checkedPolicy(await request('?delivery_policy=1'));
+      const result=checkedPolicy(await request(readQuery));
       setData(result);
       setDraft(result.settings);
       setMessage('');
     } catch(error) { setMessage(error.message); }
     finally { setBusy(false); }
   }
-  useEffect(()=>{load();},[request]);
+  useEffect(()=>{load();},[request,readQuery]);
   async function save(event) {
     event.preventDefault();
     setBusy(true);
     try {
       const result=checkedPolicy(await request('',{op:'save_delivery_policy',expected_version:data.version,settings:draft}));
-      setData(result);
+      // The independent readiness projection is read-only, not part of the settings mutation.
+      const observed=await request(readQuery).then(checkedPolicy).catch(()=>null);
+      setData(observed??result);
       setDraft(result.settings);
       setMessage('Delivery settings saved.');
       if(typeof BroadcastChannel==='function') {
@@ -102,6 +127,7 @@ export function DeliverySettings({request}) {
       <p>These settings apply to the whole repository, not just this Task. Required review and repository protections still apply.</p>
       <p role="status">{data?(data.version?'Showing saved repository settings.':'Showing defaults; no settings have been saved.'):
         (busy?'Loading delivery settings…':'Delivery settings unavailable.')}</p>
+      <DeliveryReadiness readiness={data?.readiness}/>
       {draft&&fields.map(([key,capability,label,description])=>
         <div key={key} className="delivery-setting">
           <label>
