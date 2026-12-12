@@ -4,11 +4,12 @@ import { createOpenAIProvider } from './intelligence/provider.mjs';
 import { intelligenceRoute } from './intelligence/routes.mjs';
 import { createIntelligenceService } from './intelligence/service.mjs';
 import { registerCommandIntelligence } from './command-intelligence.mjs';
+import { scheduleEngineeringKnowledge } from './engineering-knowledge.mjs';
 import { searchEngineeringLessons } from './engineering-memory.mjs';
 import { createIntelligenceStore } from './intelligence/store.mjs';
 import { registerExecutionCapabilities } from './intelligence/execution.mjs';
 import { createExecutionRuntime } from './execution-runtime.mjs';
-import { executionIntelligencePath } from './execution-routes.mjs';
+import { executionIntelligencePath, executionScope } from './execution-routes.mjs';
 import { registerTaskIntelligence } from './task-intelligence.mjs';
 import { registerVerifierIntelligence } from './verifier-intelligence-capabilities.mjs';
 import { applicationId, repositoryName, uuid } from './application-config.mjs';
@@ -337,6 +338,8 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
           const repository=originRuntime.application.repository;
           const result=await collectLandedObservation({db:scoped.DB,owner,namespace:'live',repository,body,enabled:true,
             read:()=>landedObservationReader({env,repository,fetcher:workerOptions.fetcher??fetch})});
+          if (result.status===200 && !result.body.replayed && ['passed','failed'].includes(result.body.state))
+            await scheduleEngineeringKnowledge(context,scoped.DB,executionScope(originRuntime.application,owner,'live'),'delivery_outcomes');
           return response(result.body,result.status);
         }
         if (url.pathname === '/api/intelligence') {

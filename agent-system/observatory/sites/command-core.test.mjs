@@ -650,7 +650,7 @@ test('Project and Category icon choices round-trip with independent color and le
   }
 });
 
-test('shared private collector has one tenant flag and only authenticated repo-scoped read authority',async t=>{
+for(const transport of ['MCP','HTTP']) test('shared private '+transport+' collector limits authority and automatically records outcome notes',async t=>{
   const now=Date.now(), at=new Date(now).toISOString();
   const [head,tree,parent,landed]=['1','2','3','4'].map(x=>x.repeat(40));
   const repository=actualRepos[0].repository;
@@ -716,8 +716,22 @@ test('shared private collector has one tenant flag and only authenticated repo-s
   assert.equal((await collect()).body.result.structuredContent.status,503);
   assert.equal(requests.length,0);
   env.ECC_GITHUB_CHECKS_APP_ID=appId;
-  const receipt=(await collect()).body.result.structuredContent;
-  assert.deepEqual(receipt,{status:200,state:'passed'});
+  const request=async ()=>{
+    if(transport==='MCP')return (await collect()).body.result.structuredContent;
+    const {integration_id,operation_id}=body;
+    const result=await call(0,'/api/landed-ci/v1',{integration_id,operation_id});
+    return {status:result.status,...result.body};
+  };
+  assert.deepEqual(await request(),{status:200,state:'passed'});
+  const notePath='/api/engineering-memory/v1?task_id='+task;
+  const {notes}= (await call(0,notePath)).body;
+  assert.equal(notes.length,2);
+  assert.equal(notes.find(note=>note.title==='Protected merge recorded')?.href,'https://github.com/'+repository+'/pull/42');
+  assert.equal(notes.find(note=>note.title==='Landed CI passed')?.href,'https://github.com/'+repository+'/actions/runs/123');
+  assert.ok(notes.every(note=>note.attempt_id===attempt&&note.revision===head));
+  assert.deepEqual((await call(1,notePath)).body.notes,[]);
+  assert.deepEqual(await request(),{status:200,state:'passed',replayed:true});
+  assert.equal((await call(0,notePath)).body.notes.length,2);
   assert.ok(requests.length>=6);
   const [token,...reads]=requests;
   assert.equal(token.method,'POST');

@@ -1,4 +1,6 @@
 import { taskDevelopmentNotes } from '../development-notes.mjs';
+import { repositoryName } from './application-config.mjs';
+import { landedCIReceipt, landedDeliveryIdentity } from './landed-ci-receipts.mjs';
 import { isRevision } from './github.mjs';
 import { executionText } from './execution-ci-evidence.mjs';
 import { captureEngineeringReview, proposeDevelopmentObservation } from './engineering-memory.mjs';
@@ -32,6 +34,30 @@ const sources = {
     sql: "SELECT e.rowid AS sequence,r.task_id,e.operation_id,e.event FROM integration_events e JOIN integration_runs r ON r.owner_id=e.owner_id AND r.namespace=e.namespace AND r.id=e.integration_id WHERE e.owner_id=? AND e.namespace=? AND json_extract(r.record,'$.repository')=? AND e.rowid>? ORDER BY e.rowid LIMIT ?",
     process: captureIntegrationEvent,
   },
+  delivery_outcomes: {
+    backfill: true,
+    sql: `SELECT e.rowid AS sequence,e.event,r.id,r.task_id,r.task_attempt_id,r.head_sha,r.pr_number,r.record,
+      (SELECT previous.operation_id FROM integration_events previous
+       WHERE previous.owner_id=r.owner_id AND previous.namespace=r.namespace AND previous.integration_id=r.id
+         AND json_extract(previous.event,'$.head_sha')=r.head_sha AND json_extract(previous.event,'$.pr_number')=r.pr_number
+         AND json_extract(previous.event,'$.kind')='merge_response' AND json_extract(previous.event,'$.state')='merged'
+       ORDER BY previous.version LIMIT 1) AS merge_operation_id,
+      CASE WHEN json_extract(e.event,'$.kind')='landed_ci_observed' THEN NOT EXISTS (
+        SELECT 1 FROM integration_events later
+        WHERE later.owner_id=r.owner_id AND later.namespace=r.namespace AND later.integration_id=r.id
+          AND later.version>e.version AND json_extract(later.event,'$.kind')='landed_ci_observed'
+          AND json_extract(later.event,'$.head_sha')=r.head_sha AND json_extract(later.event,'$.pr_number')=r.pr_number
+      ) ELSE 0 END AS latest_landed
+      FROM integration_events e JOIN integration_runs r
+        ON r.owner_id=e.owner_id AND r.namespace=e.namespace AND r.id=e.integration_id
+      WHERE e.owner_id=? AND e.namespace=? AND json_extract(r.record,'$.repository')=? AND e.rowid>?
+        AND r.task_id IS NOT NULL AND r.state IN ('merged','deployed')
+        AND json_extract(e.event,'$.head_sha')=r.head_sha AND json_extract(e.event,'$.pr_number')=r.pr_number
+        AND (json_extract(e.event,'$.kind')='landed_ci_observed' OR (
+          json_extract(e.event,'$.kind') IN ('merge_response','refresh') AND json_extract(e.event,'$.state')='merged'))
+      ORDER BY e.rowid LIMIT ?`,
+    process: captureDeliveryOutcome,
+  },
   notes_history: {
     history: true,
     pageSize: 1,
@@ -62,12 +88,15 @@ const integrationReasons = {
   acceptance_changed: 'Task acceptance changed during delivery',
 };
 
-async function saveNote(q, scope, note, now, propose = false) {
+async function saveNote(q, scope, note, now, {propose = false, enrich = false} = {}) {
   if (typeof note.id!=='string' || !safeID.test(note.id) || typeof note.task_id!=='string' ||
       !safeID.test(note.task_id) || !Number.isFinite(note.observed_at)) return;
   if (propose) note.lesson_id = await proposeDevelopmentObservation(q,scope,note,now);
   const document = { ...note, observed_at: iso(note.observed_at) };
-  await q('INSERT OR IGNORE INTO engineering_development_notes VALUES (?,?,?,?,?,?,?,?)',
+  const onConflict = enrich ? ` ON CONFLICT (application_id,owner_id,namespace,repository,id) DO UPDATE
+    SET observed_at=excluded.observed_at,payload=excluded.payload
+    WHERE json_extract(engineering_development_notes.payload,'$.detail') IS NULL` : '';
+  await q('INSERT OR IGNORE INTO engineering_development_notes VALUES (?,?,?,?,?,?,?,?)'+onConflict,
     ...scoped(scope),note.id,note.task_id,note.observed_at,JSON.stringify(document)).run();
 }
 
@@ -92,22 +121,52 @@ async function captureTaskEvent(q, scope, row, now) {
     revision:isRevision(event.candidate_revision)?event.candidate_revision:null,observed_at:Date.parse(event.at),
     category:kind[0],title:kind[1],source:'task',confidence:'recorded',
     detail: typeof event.failure_kind==='string' ? executionText(event.failure_kind,100) : null,
-  },now,['lease_expired','attempt_time_limit_reached'].includes(event.kind));
+  },now,{propose:['lease_expired','attempt_time_limit_reached'].includes(event.kind)});
 }
 
 async function captureIntegrationEvent(q, scope, row, now) {
   if (!row.task_id) return;
   const event = JSON.parse(row.event);
   const reason = Object.hasOwn(integrationReasons,event.reason) ? integrationReasons[event.reason] : null;
-  const title = event.kind==='merge_response' && event.state==='merged' ? 'Protected merge recorded' :
-    event.kind==='repair_response' && event.ci_repair?.status==='failed' ? 'CI repair attempt failed' :
+  const title = event.kind==='repair_response' && event.ci_repair?.status==='failed' ? 'CI repair attempt failed' :
     event.state==='blocked' ? reason : null;
   if (!title) return;
   await saveNote(q,scope,{
     id:'integration:'+row.operation_id,task_id:row.task_id,revision:isRevision(event.head_sha)?event.head_sha:null,
-    observed_at:Date.parse(event.at),category:event.state==='merged'?'decision':'warning',
+    observed_at:Date.parse(event.at),category:'warning',
     title,source:'integration',confidence:'recorded',detail:null,
-  },now,event.state==='blocked');
+  },now,{propose:event.state==='blocked'});
+}
+
+async function captureDeliveryOutcome(q, scope, row, now) {
+  if (!repositoryName.test(scope.repository) || !safeID.test(row.id)) return;
+  const event = JSON.parse(row.event);
+  const identity = landedDeliveryIdentity(row, scope.repository);
+  if (!identity) return;
+  const {run, attempt_id, landed, expectedTree} = identity;
+  if (run.evidence.pr_number!==row.pr_number || run.evidence.tree_sha!==expectedTree) return;
+  const note = {task_id:row.task_id,attempt_id,revision:row.head_sha,source:'integration',confidence:'recorded'};
+  const github = 'https://github.com/'+scope.repository;
+  const mergedAt = Date.parse(run.evidence.merged_at);
+  const recordedAt = Date.parse(event.at);
+  const pull = 'PR #'+row.pr_number;
+  await saveNote(q,scope,{...note,
+    id:row.merge_operation_id?'integration:'+row.merge_operation_id:'delivery:'+row.id+':merge',
+    observed_at:Number.isFinite(mergedAt)?mergedAt:recordedAt,
+    category:'decision',title:'Protected merge recorded',href:github+'/pull/'+row.pr_number,
+    detail:pull+' merged into main at '+landed+'.',
+  },now,{enrich:Boolean(row.merge_operation_id)});
+
+  // Legacy events carry no result, so only the latest exact CI event can date
+  // the saved CI receipt. Earlier pending events cannot produce a terminal note.
+  if (!row.latest_landed) return;
+  const receipt = landedCIReceipt({...row,observed_at:event.at},scope.repository,identity);
+  if (!['passed','failed'].includes(receipt?.state)) return;
+  const passed = receipt.state==='passed';
+  await saveNote(q,scope,{...note,id:'delivery:'+row.id+':ci:'+receipt.state,observed_at:recordedAt,
+    category:passed?'finding':'warning',title:passed?'Landed CI passed':'Landed CI failed',
+    href:github+'/actions/runs/'+receipt.runs[0],detail:pull+' · Landed commit '+landed+'.',
+  },now);
 }
 
 async function captureTelemetry(q, scope, row, now) {
@@ -194,12 +253,12 @@ export async function readEngineeringKnowledgeHealth(db, scope, now=Date.now()) 
     q('SELECT COUNT(*) AS count FROM engineering_development_notes WHERE '+scopeSQL,...args).first(),
     q('SELECT COUNT(*) AS count, COALESCE(SUM(bytes),0) AS bytes FROM engineering_context_receipts WHERE '+scopeSQL,...args).first(),
   ]);
-  const history = progress.results.filter(row=>sources[row.source]?.history && row.caught_up);
+  const history = progress.results.filter(row=>(sources[row.source]?.history || sources[row.source]?.backfill) && row.caught_up);
   const successes = progress.results.map(row=>row.last_success_at).filter(Boolean);
   return {
     state:progress.results.some(row=>row.failures) ? 'degraded' :
       successes.length && Math.max(...successes)<now-day ? 'inactive' :
-      history.length===Object.values(sources).filter(source=>source.history).length ? 'active' : 'backfill_pending',
+      history.length===Object.values(sources).filter(source=>source.history || source.backfill).length ? 'active' : 'backfill_pending',
     notes:notes.count,context,lessons:Object.fromEntries(lessons.results.map(row=>[row.status,row.count])),
     sources: Object.keys(sources).map(source=>{
       const row=progress.results.find(item=>item.source===source);
@@ -218,16 +277,16 @@ export async function readEngineeringNotes(db, scope, taskId) {
       ' AND task_id=? ORDER BY observed_at DESC,id LIMIT 101',...args,taskId).all(),
     q('SELECT consumer,subject_id,recorded_at,lesson_ids,bytes FROM engineering_context_receipts WHERE '+scopeSQL+
       ' AND task_id=? ORDER BY recorded_at DESC LIMIT 12',...args,taskId).all(),
-    q('SELECT failures,caught_up FROM engineering_knowledge_progress WHERE '+scopeSQL+
-      " AND source IN ('reviews','notes_history','tasks','verifier','notes','integration')",...args).all(),
+    q('SELECT source,failures,caught_up FROM engineering_knowledge_progress WHERE '+scopeSQL,...args).all(),
   ]);
   const receipts=context.results.map(row=>({...row,recorded_at:iso(row.recorded_at),lesson_ids:JSON.parse(row.lesson_ids)}));
   const ids=[...new Set(receipts.flatMap(row=>row.lesson_ids))];
   const titles=ids.length?(await q("SELECT id,json_extract(payload,'$.symptoms[0]') AS title FROM engineering_lessons WHERE "+
     scopeSQL+" AND status NOT IN ('deleted','revoked') AND id IN (SELECT value FROM json_each(?))",...args,JSON.stringify(ids)).all()).results:[];
+  const sourcesSeen=progress.results.filter(row=>Object.hasOwn(sources,row.source));
   return { notes:notes.results.slice(0,100).map(row=>JSON.parse(row.payload)), truncated:notes.results.length>100,
-    capture:progress.results.some(row=>row.failures)?'degraded':
-      progress.results.length<Object.keys(sources).length || progress.results.some(row=>!row.caught_up)?'pending':null,
+    capture:sourcesSeen.some(row=>row.failures)?'degraded':
+      sourcesSeen.length<Object.keys(sources).length || sourcesSeen.some(row=>!row.caught_up)?'pending':null,
     context:receipts,lesson_titles:Object.fromEntries(titles.map(row=>[row.id,row.title])) };
 }
 
