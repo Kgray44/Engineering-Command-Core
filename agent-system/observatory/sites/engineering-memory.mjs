@@ -44,6 +44,11 @@ function projectLesson(row, evidence, now) {
   const {id, version, repository, signature, project_id, superseded_by} = row;
   const status = stateOf(row,now);
   const payload=parse(row.payload);
+  if (payload.origin_review_id && !payload.supersedes && !Object.hasOwn(payload,'suggested_resolution')) {
+    payload.suggested_resolution=payload.resolution ?? null;
+    payload.resolution=null;
+  }
+  const sources = payload.source ? [...evidence,payload.source] : evidence;
   const applicability=parse(row.applicability);
   const contradictions = row.last_validated_at == null ? [] : evidence.filter(item =>
     item.kind === 'failure' && Date.parse(item.observed_at) > row.last_validated_at);
@@ -51,8 +56,8 @@ function projectLesson(row, evidence, now) {
     ...payload,...(row.status!=='deleted'?{component:payload.component ?? applicability.component ?? null}:{}),
     applicability,contraindications:parse(row.contraindications),
     created_at:iso(row.created_at),last_validated_at:iso(row.last_validated_at),expires_at:iso(row.expires_at),
-    superseded_by,evidence,contradictions,confidence:row.status==='deleted'?null:
-      contradictions.length?'conflicting_observation':row.last_validated_at!=null?'resolution_observed':'unverified'};
+    superseded_by,evidence:sources,contradictions,confidence:row.status==='deleted'?null:
+      contradictions.length?'conflicting_observation':row.last_validated_at!=null?'resolution_observed':payload.source?'reported':'unverified'};
 }
 
 const words = value => new Set(value.toLowerCase().match(/[a-z0-9_]{3,}/g) ?? []);
@@ -76,7 +81,7 @@ function applies(lesson, match) {
         match[condition.key] === condition.value);
 }
 
-export async function searchEngineeringLessons({db,scope,query = '',match = {},limit = 12,now = Date.now(),status,browse = false}) {
+export async function searchEngineeringLessons({db,scope,query = '',match = {},limit = 12,now = Date.now(),status,browse = false,projectOnly = false}) {
   if (!scopeOK(scope)) throw new Error('Engineering Memory scope required');
   const args = argsFor(scope);
   limit = Math.max(1,Math.min(Number.isSafeInteger(limit)?limit:12,40));
@@ -91,16 +96,18 @@ export async function searchEngineeringLessons({db,scope,query = '',match = {},l
   const states = !browse || status==='expired' ? [now] : status ? ['proposed','corroborated'].includes(status)?[status,now]:[status] : [];
   const filterSignature = typeof match.signature === 'string' && match.signature ? match.signature.slice(0,180) : '';
   const {results} = await queryDB(db)([
-    'SELECT * FROM engineering_lessons WHERE ' + boundedScope + ' AND ' + condition,
+    'SELECT * FROM engineering_lessons WHERE ' + boundedScope + ' AND ' + condition +
+      (projectOnly ? ' AND project_id IS ?' : ''),
     'ORDER BY CASE WHEN signature=? THEN 0 ELSE 1 END,',
     'CASE WHEN project_id=? THEN 0 ELSE 1 END, COALESCE(last_validated_at,created_at) DESC,id LIMIT 129',
-  ].join(' '), ...args,...states,filterSignature,match.project_id ?? null).all();
+  ].join(' '), ...args,...states,...(projectOnly?[match.project_id ?? null]:[]),filterSignature,match.project_id ?? null).all();
   const observations = await observationMap(db,args,results.slice(0,128).filter(row=>row.status!=='deleted').map(row=>row.id));
   const rows = results.slice(0,128).map(row=>projectLesson(row,observations.get(row.id) ?? [],now));
   const lessons = rows.flatMap(lesson => {
     if (!browse && !applies(lesson,match)) return [];
     const exact = filterSignature && filterSignature === lesson.signature;
-    const searchable = words([lesson.signature,lesson.component,...(lesson.symptoms ?? []),lesson.resolution].filter(Boolean).join(' '));
+    if (!browse && !exact && !terms.size) return [];
+    const searchable = words([lesson.signature,lesson.component,...(lesson.symptoms ?? []),lesson.resolution,lesson.suggested_resolution].filter(Boolean).join(' '));
     const overlap = [...terms].filter(term=>searchable.has(term)).length;
     const related=concepts.filter(group=>group.some(term=>searchable.has(term))).length;
     if (!exact && (terms.size > 0 || filterSignature) && !overlap && !related) return [];
@@ -133,11 +140,12 @@ function lessonSource(review) {
 
 function validRepairPair(failed, passed) {
   return passed?.state==='passed' && failed.state==='repair-required' &&
+    !failed.diagnostic_request_id && !passed.diagnostic_request_id &&
     passed.snapshot.previous_review_id===failed.id && passed.task_id===failed.task_id &&
     passed.snapshot.spec_version===failed.snapshot.spec_version &&
     passed.attempt_id!==failed.attempt_id && passed.revision!==failed.revision &&
     passed.report.tree!==failed.report.tree && passed.updated_at>=failed.updated_at &&
-    failed.report.criteria.filter(item=>item.status==='failed').every(item=>
+    failed.report.criteria.some(item=>item.status==='failed') && failed.report.criteria.filter(item=>item.status==='failed').every(item=>
       passed.report.criteria.some(verified=>verified.id===item.id && verified.status==='passed'));
 }
 
@@ -173,7 +181,7 @@ async function propose(db,scope,failed,passed,now) {
   const id = 'lesson_' + (await sha256(stringify([scope.repository,failed.project_id ?? failed.task_id,signature]))).slice(0,32);
   const findings = failed.report.criteria.filter(item=>item.status==='failed');
   const payload = stringify({component:null, symptoms:findings.slice(0,12).map(item=>clean(item.finding,360)),cause:null,
-    resolution:findings.map(item=>clean(item.repair,260)).filter(Boolean).join('\n').slice(0,1200) || null,
+    resolution:null,suggested_resolution:findings.map(item=>clean(item.repair,260)).filter(Boolean).join('\n').slice(0,1200) || null,
     origin_review_id:failed.id, retention:'proposed_90_days_or_until_owner_action'});
   const q = queryDB(db);
   await q([
@@ -188,16 +196,44 @@ async function propose(db,scope,failed,passed,now) {
   return detail(db,args,id,now);
 }
 
+// These sources can record an observation without supplying a proposed fix
+// or independent corroboration. Only the Verifier path can corroborate it.
+export async function proposeDevelopmentObservation(q,scope,note,now) {
+  const args=argsFor(scope);
+  const id='lesson_'+(await sha256(stringify([scope.repository,'development-note',note.id]))).slice(0,32);
+  const payload=stringify({knowledge_type:note.source==='agent'?'engineering_decision':note.source==='task'?'infrastructure':'delivery',
+    symptoms:[note.title],description:note.source==='agent'?note.detail:null,cause:null,resolution:null,
+    source:{id:note.id,kind:'Development note',task_id:note.task_id,href:'#tasks/'+encodeURIComponent(note.task_id),
+      revision:note.revision,observed_at:iso(note.observed_at)}});
+  await q('INSERT OR IGNORE INTO engineering_lessons (application_id,owner_id,namespace,repository,id,status,payload,created_at,expires_at) '+
+    "SELECT ?,?,?,?,?,'proposed',?,?,? WHERE (SELECT COUNT(*) FROM engineering_lessons WHERE "+boundedScope+')<2000',
+  ...args,id,payload,note.observed_at,now+90*day,...args).run();
+  const stored=await q("SELECT id FROM engineering_lessons WHERE "+boundedScope+" AND id=? AND status<>'deleted'",...args,id).first();
+  return stored?.id ?? null;
+}
+
+export async function captureEngineeringReview({db,scope,id,now}) {
+  const review=lessonSource(await sourceReview(db,scope,id));
+  if (!review) return null;
+  const failed=review.state==='repair-required' ? review :
+    lessonSource(await sourceReview(db,scope,review.snapshot.previous_review_id));
+  if (!failed || review.state==='passed' && !validRepairPair(failed,review)) return null;
+  const result=await propose(db,scope,failed,review.state==='passed'?review:null,now);
+  if (result.status===409 && signatureFor(failed.report.criteria)) throw Error('Engineering Memory retention limit');
+  const failedIds=new Set(failed.report.criteria.filter(item=>item.status==='failed').map(item=>item.id));
+  const findings=review.report.criteria.filter(item=>failedIds.has(item.id));
+  return {review,lessonId:result.body.lesson?.id ?? null,
+    detail:findings.map(item=>clean(item.finding,300)).filter(Boolean).join('\n').slice(0,1200)};
+}
+
 async function corroborate(db,scope,row,failed,passed,overrides) {
   const args=argsFor(scope);
   if (!validRepairPair(failed,passed) || row.last_validated_at!==null && passed.updated_at<=row.last_validated_at) return false;
   const q=queryDB(db);
   const payload = parse(row.payload);
-  const origin = payload.origin_review_id===failed.id ? failed : lessonSource(await sourceReview(db,scope,payload.origin_review_id));
-  const resolution = review=>review?.report.criteria.filter(item=>item.status==='failed')
-    .map(item=>clean(item.repair,260)).filter(Boolean).join('\n');
-  // A matching symptom and a new fix do not corroborate an older proposed resolution.
-  if (!resolution(origin) || resolution(origin)!==resolution(failed) || payload.supersedes && payload.resolution!==resolution(failed)) {
+  // Independent passing evidence establishes the change in behavior. It
+  // cannot establish an owner-authored explanation or proposed patch.
+  if (payload.supersedes) {
     await rememberReview(db,args,row.id,passed,'verification');
     return false;
   }

@@ -36,10 +36,16 @@
     "development_note": {
       "type": "object",
       "additionalProperties": false,
-      "required": ["category", "text"],
+      "required": ["category"],
+      "oneOf": [
+        { "required": ["text"], "not": { "anyOf": [{ "required": ["title"] }, { "required": ["detail"] }] } },
+        { "required": ["title"], "not": { "required": ["text"] } }
+      ],
       "properties": {
         "category": { "enum": ["finding", "warning", "follow_up", "decision"] },
-        "text": { "type": "string", "minLength": 1, "maxLength": 160 }
+        "text": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "detail": { "type": "string", "minLength": 1, "maxLength": 1200 }
       }
     },
     "activity": {

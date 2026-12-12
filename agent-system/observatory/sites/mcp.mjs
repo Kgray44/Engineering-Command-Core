@@ -9,9 +9,9 @@ import { integrationAccess, integrationOperation, integrationWorkerOps } from '.
 import { githubIntegration } from './github-integration.mjs';
 import { integrationCIRerunner } from './ci-controls.mjs';
 import { verifierOperation } from './verifier.mjs';
-import { augmentExecutionClaim } from './execution-claim.mjs';
+import { augmentExecutionClaim, findExecutionMemory } from './execution-claim.mjs';
 import { executionScope } from './execution-routes.mjs';
-import { reconcileEngineeringLessons } from './engineering-memory.mjs';
+import { recordEngineeringContext, scheduleEngineeringKnowledge } from './engineering-knowledge.mjs';
 const UUID=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const tools=[
  {name:'delivery_v1',description:'Advance one eligible independently reviewed Task using the live repository defaults. A dedicated delivery credential is required.',
@@ -40,6 +40,24 @@ async function receipt(projection){
  const bytes=new TextEncoder().encode(JSON.stringify(projection));
  const digest=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)),b=>b.toString(16).padStart(2,'0')).join('');
  return {generated_at:projection.generated_at,digest:'sha256:'+digest,records:projection.records.length,events:projection.events.length,authority:projection.authority,acceptance:'not-granted'};
+}
+
+async function withinContextBudget(work, claim) {
+  let timeout;
+  try {
+    return await Promise.race([work.catch(()=>({claim})),new Promise(resolve=>{
+      timeout=setTimeout(()=>resolve({claim}),250);
+    })]);
+  } finally { clearTimeout(timeout); }
+}
+
+async function saveContextReceipt(context, options, memory) {
+  if (!memory) return;
+  const processing=recordEngineeringContext({...options,...memory}).catch(()=>{
+    console.warn('Engineering context receipt storage unavailable');
+  });
+  if (context?.waitUntil) context.waitUntil(processing);
+  else await processing;
 }
 
 export async function mcp(request,env,{validate,validateEvent,taskRevision,fetcher = fetch,application,executionEnabled,executionInference,context}){
@@ -87,6 +105,7 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
    const response=await integrationOperation({db:env.DB,owner,namespace,repository,body:args.request,access,worker:true,deliveryWorker:true,rerunJob,taskValidate:validate,
      github:githubIntegration(fetcher,readToken,access.merge_enabled?env.GITHUB_INTEGRATION_MERGE_TOKEN:null,
        access.publish_enabled?env.GITHUB_INTEGRATION_PUBLISH_TOKEN:null,repository)});
+   if (response.status<400) await scheduleEngineeringKnowledge(context,env.DB,executionScope(application,owner,namespace),'integration');
    return result({status:response.status,...response.body},response.status>=400);
   }
   if(name==='verifier_v1'){
@@ -99,10 +118,21 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
       await sha256(args.verifier_key)!==await sha256(env.OBSERVATORY_VERIFIER_WORKER_KEY)))
      return result({status:403,error:'Verifier credential required'},true);
    const response=await verifierOperation({db:env.DB,owner,namespace,repository,body:args.request,access:worker?'worker':'owner',taskValidate:validate});
-   if (worker && args.request.op==='report' && response.status===200 && context?.waitUntil && typeof executionEnabled==='function') {
+   if (worker && ['claim','report'].includes(args.request.op) && response.status<400)
+     await scheduleEngineeringKnowledge(context,env.DB,executionScope(application,owner,namespace), args.request.op==='report'?'verifier':undefined);
+   if (worker && args.request.op==='claim' && response.status===200 && response.body.claim) {
+     const claim=response.body.claim;
      const scope=executionScope(application,owner,namespace);
-     context.waitUntil(Promise.resolve().then(()=>executionEnabled({db:env.DB,scope})).then(enabled=>enabled?.memory &&
-       reconcileEngineeringLessons({db:env.DB,scope,taskId:response.body.review?.task_id})).catch(()=>{}));
+     const augmented=await withinContextBudget((async()=>{
+       const task=await env.DB.prepare("SELECT project_id,json_extract(record,'$.classification.primary') AS task_type FROM proposals WHERE owner_id=? AND namespace=? AND task_id=? AND json_extract(record,'$.repository')=?")
+         .bind(owner,namespace,claim.task_id,repository).first();
+       if (!task) return {claim};
+       const found=await findExecutionMemory({db:env.DB,scope,projectId:task.project_id,taskType:task.task_type,
+         query:[claim.objective,...(claim.criteria??[]).slice(0,4).map(item=>item.description)].join(' ')});
+       return found?{claim:{...claim,engineering_context:found.text},memory:found.memory}:{claim};
+     })(),claim);
+     response.body.claim=augmented.claim;
+     await saveContextReceipt(context,{db:env.DB,scope,consumer:'verifier',subjectId:claim.id,taskId:claim.task_id},augmented.memory);
    }
    return result({status:response.status,...response.body},response.status>=400);
   }
@@ -125,17 +155,17 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
        access:{...integrationAccess(env,owner,namespace),ci_enabled:Boolean(rerunJob)},rerunJob,
        github:githubIntegration(fetcher,env.GITHUB_READ_TOKEN,undefined,undefined,repository),repository })
      : await taskOperation({ db: env.DB, owner, namespace, body: args.request, validate, access, revision: taskRevision, repository, projectAware:Boolean(application), cloudEnabled:env.OBSERVATORY_CODEX_CLOUD==='enabled', selectorsEnabled:env.OBSERVATORY_CODEX_SELECTORS==='enabled' });
-   if (application && access==='worker' && args.request?.op==='claim' && response.status===200 && response.body.claim && executionEnabled) {
+   if (application && response.status<400 && (access==='worker' && ['claim','report','ci_tick','recover_worker_candidate'].includes(args.request?.op) ||
+       access==='owner' && args.request?.op==='command'))
+     await scheduleEngineeringKnowledge(context,env.DB,executionScope(application,owner,namespace),
+       integrationWorkerOps.has(args.request.op)?'integration':args.request.op==='claim'?undefined:'tasks');
+   if (application && access==='worker' && args.request?.op==='claim' && response.status===200 && response.body.claim) {
      const claim=response.body.claim;
      const scope=executionScope(application,owner,namespace);
-     let fallback;
-     try {
-       response.body.claim=await Promise.race([
-         augmentExecutionClaim({db:env.DB,scope,claim,executionEnabled,infer:executionInference,
-           separateNotes:args.request.separate_execution_notes===true}).catch(()=>claim),
-         new Promise(resolve=>{ fallback=setTimeout(()=>resolve(claim),250); }),
-       ]);
-     } finally { clearTimeout(fallback); }
+     const augmented=await withinContextBudget(augmentExecutionClaim({db:env.DB,scope,claim,executionEnabled,
+       infer:executionInference,separateNotes:args.request.separate_execution_notes===true}),claim);
+     response.body.claim=augmented.claim;
+     await saveContextReceipt(context,{db:env.DB,scope,consumer:'implementation',subjectId:claim.attempt.id,taskId:claim.task.id},augmented.memory);
    }
    return result({status:response.status,...response.body},response.status>=400);
   }
@@ -143,6 +173,8 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
    if(typeof args.task_id!=='string'||!telemetryTaskId.test(args.task_id))return fail(-32602,'Invalid Task ID');
    if(args.change===undefined)return result({baseline:await telemetryBaseline(env.DB,owner,namespace,args.task_id)});
    const response=await ingestTaskTelemetry({db:env.DB,owner,namespace,id:args.task_id,body:args.change,validate,validateEvent,repository});
+   if (application && owner===env.OBSERVATORY_TASK_ENGINE_OWNER_ID && response.status<400)
+     await scheduleEngineeringKnowledge(context,env.DB,executionScope(application,owner,namespace),'notes');
    return result({status:response.status,...response.body},Boolean(application)&&response.status>=400);
   }
   if(name==='project_execution_snapshot'){

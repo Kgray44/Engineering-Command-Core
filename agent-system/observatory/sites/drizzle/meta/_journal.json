@@ -176,6 +176,13 @@
       "when": 1797000000000,
       "tag": "0030_verifier_recovery",
       "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1797033600000,
+      "tag": "0031_engineering_knowledge",
+      "breakpoints": true
     }
   ]
 }

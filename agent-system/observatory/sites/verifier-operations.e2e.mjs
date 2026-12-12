@@ -11,6 +11,7 @@ import {chromium} from 'playwright';
 import {runVerifierCycle, executeVerifier} from '../../../scripts/agent/ecc-verifier-worker.mjs';
 import {applyMigrations, openPartition} from './sqlite-runtime.mjs';
 import {startStage} from './staging-fixture.mjs';
+import {proposedTask} from '../intake.mjs';
 
 const runFile = promisify(execFile);
 const owner = 'synthetic-staging-owner';
@@ -18,8 +19,11 @@ const repository = 'synthetic/observatory';
 const verifierKey = 'v'.repeat(64);
 const endpoint = '/api/verifier/v1';
 const localFixtureTest = "import {test} from 'node:test'; import assert from 'node:assert/strict'; import {readFileSync} from 'node:fs';\ntest('candidate receipt', () => assert.equal(readFileSync(new URL('./receipt.txt',import.meta.url),'utf8').trim(),'ready'));\n";
+const timestampFixtureTest = "import {test} from 'node:test'; import assert from 'node:assert/strict';\nimport {ordered} from './ordering.mjs';\ntest('reject backwards movement before conversion to milliseconds',()=>{assert.equal(ordered(1000n,999n),false);assert.equal(ordered(999n,1000n),true);});\n";
+const timestampSources={base:'export const ordered = () => true;',broken:'export const ordered = (before, after) => (after - before) / 1000n >= 0n;',
+  repaired:'export const ordered = (before, after) => after >= before;'};
 
-async function candidate(t, value) {
+async function candidate(t, value, timestampBoundary = false) {
   const root = resolve(tmpdir());
   const cwd = await mkdtemp(join(root,'ecc-verifier-stage-'));
   t.after(async()=>{
@@ -30,26 +34,31 @@ async function candidate(t, value) {
   git('init','-b','main');
   git('config','user.name','Verifier Stage');
   git('config','user.email','stage@invalid.example');
-  await writeFile(join(cwd,'receipt.txt'),'base\n');
-  await writeFile(join(cwd,'candidate.test.mjs'),localFixtureTest);
+  const sourcePath=timestampBoundary?'ordering.mjs':'receipt.txt';
+  await writeFile(join(cwd,sourcePath),(timestampBoundary?timestampSources.base:'base')+'\n');
+  await writeFile(join(cwd,'candidate.test.mjs'),timestampBoundary?timestampFixtureTest:localFixtureTest);
   git('add','.');git('commit','-m','Stage base');
   const base=git('rev-parse','HEAD');
-  await writeFile(join(cwd,'receipt.txt'),value+'\n');
-  git('add','receipt.txt');git('commit','-m','Stage candidate');
-  const snapshot=base=>({cwd,base,head:git('rev-parse','HEAD'),tree:git('rev-parse','HEAD^{tree}')});
+  await writeFile(join(cwd,sourcePath),(timestampBoundary?timestampSources.broken:value)+'\n');
+  git('add',sourcePath);git('commit','-m','Stage candidate');
+  const snapshot=base=>({cwd,base,timestampBoundary,head:git('rev-parse','HEAD'),tree:git('rev-parse','HEAD^{tree}')});
   return {...snapshot(base),async repair() {
     const parent=git('rev-parse','HEAD');
-    await writeFile(join(cwd,'receipt.txt'),'ready\n');
-    git('add','receipt.txt');git('commit','-m','Repair staged receipt');
+    await writeFile(join(cwd,sourcePath),(timestampBoundary?timestampSources.repaired:'ready')+'\n');
+    git('add',sourcePath);git('commit','-m','Repair staged receipt');
     return snapshot(parent);
   }};
 }
 
 function insertTask(part, source, title, attempts) {
   const task_id='task_'+crypto.randomUUID(),attempt_id='attempt_'+crypto.randomUUID();
-  const record={id:task_id,repository,title,objective:'Verify that the candidate receipt is ready by running the exact checkout candidate.test.mjs.',
-    state:'running',acceptance:{criteria:[{id:'receipt',description:'The candidate receipt contains ready and the focused node:test check passes.'}]},
-    prerequisites:{task_ids:[],capabilities:[]},owner_acceptance:'not_reviewed'};
+  const objective=source.timestampBoundary?'Reject backwards timestamp movement even below one millisecond.':
+    'Verify that the candidate receipt is ready by running the exact checkout candidate.test.mjs.';
+  const record=proposedTask({title,objective,primary:'backend',profile_id:'backend',
+    criteria:[source.timestampBoundary?objective:'The candidate receipt contains ready and the focused node:test check passes.']},
+    source.base,()=>task_id.slice(5),repository);
+  record.state='running';
+  record.acceptance.criteria[0].id='receipt';
   const engine={state:'verifying',executor:'codex',spec_version:1,event:{operation_id:crypto.randomUUID()},
     attempts:attempts??[{id:attempt_id,state:'verifying',revision:source.base,candidate_revision:source.head,
       session_id:crypto.randomUUID(),spec_version:1,branch:'codex/synthetic',finished_at:new Date().toISOString()}]};
@@ -93,8 +102,11 @@ function fixtureExecutor(source, continued = Promise.resolve()) {
     await onEvent({kind:'report_prepared'});
     return {base:source.base,revision:source.head,tree:source.tree,session_id:crypto.randomUUID(),
       outcome:exit===0?'passed':'repair-required',criteria:[{id:'receipt',status:exit===0?'passed':'failed',
-        finding:exit===0?'The candidate receipt check exited successfully.':'The actual receipt differs from the required ready value.',
-        ...(exit===0?{}:{repair:'Set the fixture receipt to ready and run the receipt test.'}),
+        finding:source.timestampBoundary?
+          (exit===0?'The exact candidate rejected the backward timestamp.':'A backward timestamp below one millisecond was accepted after truncation rounded the duration to zero.') :
+          (exit===0?'The candidate receipt check exited successfully.':'The actual receipt differs from the required ready value.'),
+        ...(exit===0?{}:{repair:source.timestampBoundary?'Compare the original timestamps before converting units.':
+          'Set the fixture receipt to ready and run the receipt test.'}),
         evidence:[{type:'test',path:'candidate.test.mjs',detail:'Independent node:test exit code '+exit}]}]};
   };
 }
@@ -207,10 +219,10 @@ test('rendered Verifier dispatches through the persisted queue, workers, live in
   assert.deepEqual(pageErrors,[]);
 });
 
-test('automatic repair yields a distinct reverification and retains the original blocking evidence', {timeout:25_000}, async t=>{
-  const source=await candidate(t,'controlled-failure');
+test('timestamp boundary repair preserves and reuses source-linked engineering knowledge', {timeout:55_000}, async t=>{
+  const [source,assets]=await Promise.all([candidate(t,'controlled-failure',true),assetsFromBuild()]);
   const part=partition(t,'aetherwake');
-  const stage=await startStage(part,{verifierKey});
+  const stage=await startStage(part,{verifierKey,assets});
   t.after(()=>stage.close());
   const {task_id,attempt_id}=insertTask(part,source,'Automatic repair receipt');
   const policy=await stage.run(endpoint,{op:'policy',task_id,mode:'independent',model:'gpt-6.2-sol',thinking:'low',
@@ -219,6 +231,12 @@ test('automatic repair yields a distinct reverification and retains the original
   const first=await newWorker(stage,source,fixtureExecutor(source))();
   assert.equal(first.review.state,'repair-required');
   const firstId=first.review.id;
+  await stage.waitForBackground();
+  const memory='/api/engineering-memory/v1';
+  const initial=(await stage.run(memory)).body;
+  assert.equal(initial.lessons[0].status,'proposed');
+  assert.equal(initial.lessons[0].evidence[0].id,firstId);
+  assert.equal((await stage.run(memory+'?task_id='+task_id)).body.notes[0].href,'#verifier/run/'+firstId);
   await stage.verifier({op:'claim',receipt:crypto.randomUUID()});
   const repairing=await stage.run('/api/task-engine/v1',{op:'get',task_id});
   assert.equal(repairing.body.lifecycle.stored_state,'queued',JSON.stringify(repairing.body.lifecycle));
@@ -236,6 +254,12 @@ test('automatic repair yields a distinct reverification and retains the original
   assert.equal(submitted.status,200,JSON.stringify(submitted));
   const second=await newWorker(stage,repaired,fixtureExecutor(repaired))();
   assert.equal(second.review.state,'passed');
+  await stage.waitForBackground();
+  const lesson=(await stage.run(memory+'?id='+initial.lessons[0].id)).body.lesson;
+  assert.equal(lesson.status,'corroborated');
+  assert.equal(lesson.cause,null);
+  assert.equal(lesson.resolution,null);
+  assert.equal(lesson.evidence.find(item=>item.kind==='verification').revision,repaired.head);
   assert.notEqual(second.review.id,firstId);
   const old=(await stage.run(endpoint+'?run_id='+firstId)).body;
   const latest=(await stage.run(endpoint+'?run_id='+second.review.id)).body;
@@ -252,6 +276,50 @@ test('automatic repair yields a distinct reverification and retains the original
   assert.equal(analytics.first_pass_rate,0);
   assert.equal(analytics.eventual_pass_rate,1);
   assert.equal(analytics.repair_success_rate,1);
+  const next=await stage.run('/api/task-engine/v1',{op:'register',operation_id:crypto.randomUUID(),fields:{
+    title:'Timestamp ordering regression coverage',objective:'Test backward sub-millisecond timestamps in the input adapter.',
+    primary:'backend',profile_id:'backend',criteria:['The adapter rejects backward timestamps.'],
+  }});
+  assert.equal(next.status,201,JSON.stringify(next.body));
+  const nextId=next.body.task.id;
+  assert.equal((await stage.run('/api/task-engine/v1',{op:'command',task_id:nextId,
+    expected_version:next.body.version,operation_id:crypto.randomUUID(),action:{type:'admit',executor:'codex'}})).status,200);
+  const nextClaim=await stage.taskWorker({op:'claim',operation_id:crypto.randomUUID(),task_ids:[nextId],separate_execution_notes:true});
+  assert.match(nextClaim.claim.execution_notes.join('\n'),new RegExp(lesson.id));
+  await stage.waitForBackground();
+  assert.equal((await stage.run(memory+'?task_id='+nextId)).body.context[0].lesson_ids[0],lesson.id);
+
+  const browser=await chromium.launch({headless:true,executablePath:process.env.OBSERVATORY_BROWSER_EXECUTABLE});
+  t.after(()=>browser.close());
+  const page=await browser.newPage({viewport:{width:1440,height:1050},reducedMotion:'reduce',
+    extraHTTPHeaders:{authorization:'Bearer '+stage.proof}});
+  page.setDefaultTimeout(10_000);
+  await page.goto(stage.origin+'/#tasks/'+task_id);
+  const notes=page.locator('#task-development-notes');
+  const finding=notes.locator('summary').filter({hasText:'Independent Verifier found a failed requirement'});
+  await finding.click().catch(async error=>{
+    throw Error((await page.locator('main').innerText()).slice(0,2100),{cause:error});
+  });
+  await notes.getByText(/truncation rounded the duration to zero/).waitFor();
+  const screenshot=process.env.OBSERVATORY_KNOWLEDGE_NOTES_SCREENSHOT;
+  if(screenshot)await notes.screenshot({path:screenshot});
+  const directMemory=notes.locator('details[open]').getByRole('link',{name:'Open Engineering Memory record'});
+  await directMemory.click();
+  await page.getByRole('heading',{name:'Original Verifier suggestion'}).waitFor();
+  await page.goBack();
+  await finding.press('Enter');
+  await notes.locator('a[href="#verifier/run/'+firstId+'"]').click();
+  await page.waitForURL('**/#verifier/run/'+firstId);
+  await page.getByText(/truncation rounded the duration to zero/).filter({visible:true}).first().waitFor();
+  await page.goto(stage.origin+'/#memory');
+  await page.getByLabel('Search lessons').fill('timestamp');
+  await page.getByRole('button',{name:'Search',exact:true}).click();
+  await page.getByRole('link',{name:/backward timestamp below one millisecond/}).click();
+  await page.getByRole('heading',{name:'Original Verifier suggestion'}).waitFor();
+  await page.getByRole('heading',{name:'Supporting evidence'}).waitFor();
+  if(process.env.OBSERVATORY_KNOWLEDGE_MEMORY_SCREENSHOT)await page.screenshot({path:process.env.OBSERVATORY_KNOWLEDGE_MEMORY_SCREENSHOT});
+  await page.setViewportSize({width:390,height:844});
+  assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
 });
 
 test('native Windows Codex independently checks an exact staged candidate', {
