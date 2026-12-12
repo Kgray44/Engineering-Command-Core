@@ -25,6 +25,7 @@ test('Command Center navigation and owner Memory controls work through a real de
   t.after(()=>browser.close());
   let generated=0;
   let planned=0;
+  let activeCI=true;
   const blockedReview=crypto.randomUUID();
   const handoffGate=Promise.withResolvers();
   const provider=createMockProvider(async ({sources,input,schemaName})=>{
@@ -55,6 +56,10 @@ test('Command Center navigation and owner Memory controls work through a real de
     if(activity) {
       assert.ok(input.history.length>0);
       const title=activity.type==='verifier-overview'?'Verifier activity':'Work underway';
+      if(activity.type==='running-work') {
+        assert.equal(activity.record.github_ci,1);
+        activeCI=false;
+      }
       return {output:{data:{title,answer:'The current scoped activity is recorded.',
         keyPoints:[],sections:[],metricIds:[],nextStep:'',limitation:''},refs:[activity.id]}};
     }
@@ -105,6 +110,10 @@ test('Command Center navigation and owner Memory controls work through a real de
     if(path==='/pulls/45/files')return Response.json(commit.files);
     if(path==='/pulls/45/commits')return Response.json([commit]);
     if(path==='/pulls/45/reviews')return Response.json([]);
+    if(path==='/actions/runs'&&new URL(url).searchParams.get('status')==='in_progress') {
+      const workflow_runs=activeCI?[{id:100,name:'Fixture checks',status:'in_progress',head_sha:tip}]:[];
+      return Response.json({total_count:workflow_runs.length,workflow_runs});
+    }
     return new Response(null,{status:404});
   }});
   t.after(()=>stage.close());
@@ -543,4 +552,9 @@ test('Command Center navigation and owner Memory controls work through a real de
   await input.fill('Zoom out across engineering. What has work going through it?');
   await input.press('Enter');
   await dialog.getByRole('heading',{name:'Work underway',exact:true}).waitFor();
+  const updated=dialog.getByRole('article',{name:'Synthetic answer'}).last();
+  await updated.getByText('Records updated while this answer was being generated.',{exact:true}).waitFor();
+  await updated.getByText('Sources (1)',{exact:true}).click();
+  assert.equal(await updated.getByRole('link',{name:'Current workspace activity',exact:true}).getAttribute('href'),'#overview');
+  await capture('ask-answer-after-record-update');
 });

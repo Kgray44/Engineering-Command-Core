@@ -5,7 +5,7 @@ import { commandReads } from './command-projections.mjs';
 import { answerDepth, briefingWindow, isWorkspaceOverview, phaseNumber, wantsBriefAnswer } from './command-facts.mjs';
 import { compileSchema } from './intelligence/schema.mjs';
 import { redactText } from './intelligence/security.mjs';
-import { acceptChat, chatHistory, chatMetrics, chatOutput, chatPrompt, isPlanningFollowup, needsFailureContext, presentChat, presentChatSources, pullChatHeading, safeChatHistory, selectChatReads, summarizeRecentPulls, uniqueChatSources, visibleChatText } from './ask-chat.mjs';
+import { acceptChat, chatHistory, chatMetrics, chatOutput, chatPrompt, isPlanningFollowup, needsFailureContext, presentChangedAnswer, presentChat, presentChatSources, pullChatHeading, safeChatHistory, selectChatReads, summarizeRecentPulls, uniqueChatSources, visibleChatText } from './ask-chat.mjs';
 import { askRetrievalPlanner, clarificationOptions, plannedChatReads } from './ask-planner.mjs';
 import { sha256 } from './task-telemetry.mjs';
 
@@ -158,13 +158,17 @@ const sourceItems=(kind,data,subject)=> {
     const chat=Boolean(subject.question);
     const wantsWorkers=!chat||subject.detail==='workers'||!subject.planned&&/\b(workers?|heartbeats?)\b/i.test(subject.question);
     const wantsUsage=!chat||subject.detail==='usage'||!subject.planned&&/\b(tokens?|usage|spend|cost)\b/i.test(subject.question);
-    const workers=chat?data.workers.map(({id,state,fresh})=>({id,state,fresh})).sort((a,b)=>a.id.localeCompare(b.id)):data.workers;
+    const workers=chat?data.workers.map(({id,state,fresh})=>({id,heartbeatState:state,fresh})).sort((a,b)=>a.id.localeCompare(b.id)):data.workers;
+    const assignments=wantsWorkers?data.workerAssignments:null;
     const coverage=chat?{...data.coverage,githubAt:undefined}:data.coverage;
     const counts=chat?Object.fromEntries(Object.entries(data.counts).filter(([key])=>['completed','verified','merged','failed','interrupted','repairing','recovered'].includes(key))):data.counts;
     return [
       item('overview','overview',data.interval.start+'/'+data.interval.end,{counts,active:data.active,blocked:data.blocked,
         ...(wantsWorkers?{workers:workers.slice(0,6),freshWorkers:workers.filter(worker=>worker.fresh).length}:{}),
+        ...(assignments?{assignedWorkers:assignments.assignedWorkers,unidentifiedTasks:assignments.unidentifiedTasks,
+          executingTasks:assignments.tasks.map(({id,title,workerId})=>({id,title,workerId}))}:{}),
         coverage,interval:data.interval,...(wantsUsage?{usage:data.usage}:{})}),
+      ...(assignments?.tasks??[]).map(({id,title,version,workerId})=>item('task',id,version,{id,title,workerId,state:'running'})),
       ...data.events.slice(0,5).map(entry=>item('event',entry.id,entry.at,entry)),
     ];
   }
@@ -283,13 +287,13 @@ export function registerCommandIntelligence(registry,{readOptions=()=>({})}={}) 
   const planningByRequest=new WeakMap();
   for(const [id,[label,tier,kind,subjectSchema,prompt]] of Object.entries(definitions)) {
     const chat=id==='INT-08';
-    registry.register({id,label,tier,group:'command',promptVersion:chat?17:id==='INT-09'?2:1,schemaVersion:chat?5:1,subjectSchema,
+    registry.register({id,label,tier,group:'command',promptVersion:chat?18:id==='INT-09'?2:1,schemaVersion:chat?5:1,subjectSchema,
       ...(chat?{inputTokens:40_000,planner:askRetrievalPlanner}:{}),
       prompt:factsPrompt+' '+prompt,outputSchema:chat?chatOutput:id==='INT-17'?changelog:advice,
       acceptOutput(value,prepared,refs) {
         return prepared.notice?refs.length===0:refs.length>0&&(!chat||acceptChat(value,prepared,refs));
       },
-      ...(chat?{present:presentChat,presentSources:uniqueChatSources,referenceIds:(_value,prepared)=>[
+      ...(chat?{present:presentChat,presentChangedAnswer,presentSources:uniqueChatSources,referenceIds:(_value,prepared)=>[
         ...(prepared.summary?.refs??[]),
         ...prepared.input.evidence.filter(({type,record})=>type==='planning-document'&&record.pullRequest).map(({id})=>id),
       ]}:{}),
