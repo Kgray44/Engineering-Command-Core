@@ -35,7 +35,7 @@ test('Command Center navigation and owner Memory controls work through a real de
       const clarification=input.question==='Is that breakdown something we have seen before?'?'failure':'none';
       const depth=input.question==='Walk me through this initiative and the work it covers.'?'detailed':'brief';
       const view=input.context.verifierRun?'verifier-run'
-        :input.context.page==='verifier'?['workers','verifier-overview','running-work'][input.history.length]
+        :input.context.page==='verifier'?['workers','verifier-overview','running-work','task-failures'][input.history.length]
           :input.question==='Find memory about the replacement runner receipt'?'memory':input.context.project?'project':'projects';
       const reads=clarification==='none'?[{view,scope:'context',project:'',target:'',phase:0,query:''}]:[];
       return {output:{data:{depth,cards:false,clarification,clarificationOptions:[],reads},refs:[]}};
@@ -52,6 +52,9 @@ test('Command Center navigation and owner Memory controls work through a real de
       return {output:{data:{title:'Blocked assessment',answer:'The runner could not mount the qualification fixture.',
         keyPoints:[],sections:[],metricIds:[],nextStep:'',limitation:''},refs:[exactRun.id]}};
     }
+    const failure=input.evidence?.find(item=>item.type==='task'&&item.record.failureReason);
+    if(failure) return {output:{data:{title:'Recorded Task failure',answer:failure.record.failureReason,
+      keyPoints:[],sections:[],metricIds:[],nextStep:'',limitation:''},refs:[failure.id]}};
     const activity=input.evidence?.find(item=>['verifier-overview','running-work'].includes(item.type));
     if(activity) {
       assert.ok(input.history.length>0);
@@ -549,12 +552,40 @@ test('Command Center navigation and owner Memory controls work through a real de
   await overview.getByRole('heading',{name:'Verifier activity',exact:true}).waitFor();
   await overview.getByText('Sources (1)',{exact:true}).click();
   assert.equal(await overview.getByRole('link',{name:'Verifier dashboard',exact:true}).getAttribute('href'),'#verifier');
+  const fixtureTime=new Date().toISOString(), fixtureTaskIds=Array.from({length:4},()=> 'task_'+crypto.randomUUID());
+  const createRunning=part.sqlite.prepare('INSERT INTO proposals (owner_id,namespace,task_id,created_at,record,engine) VALUES (?,?,?,?,?,?)');
+  const fixtureTitles=['Sensor readiness: Hardware qualification','Capture workflow: Software qualification',
+    'Scene integration: Final checks','Crew logic: Test variations'];
+  const execution=(state,reason)=>JSON.stringify({state,attempts:[{id:'fixture-execution',state,lease_until:Date.now()+60000,
+    ...(reason&&{failure:reason,failure_kind:'checkout'})}],
+    event:{operation_id:crypto.randomUUID(),at:fixtureTime,kind:state==='failed'?'failed':'started',state}});
+  fixtureTaskIds.forEach((id,index)=>createRunning.run(owner,'live',id,fixtureTime,
+    JSON.stringify({repository,title:fixtureTitles[index]+' — continuation',state:'running'}),execution('running')));
   await input.fill('Zoom out across engineering. What has work going through it?');
   await input.press('Enter');
   await dialog.getByRole('heading',{name:'Work underway',exact:true}).waitFor();
   const updated=dialog.getByRole('article',{name:'Synthetic answer'}).last();
   await updated.getByText('Records updated while this answer was being generated.',{exact:true}).waitFor();
-  await updated.getByText('Sources (1)',{exact:true}).click();
+  const visual=updated.getByRole('group',{name:'Work in progress'});
+  await visual.getByRole('heading',{name:'In execution',exact:true}).waitFor();
+  assert.equal(await visual.getByRole('link',{name:/qualification|Final checks|Test variations/}).count(),4);
+  await updated.getByText(/^Sources \(\d+\)$/).click();
   assert.equal(await updated.getByRole('link',{name:'Current workspace activity',exact:true}).getAttribute('href'),'#overview');
-  await capture('ask-answer-after-record-update');
+  await updated.getByText(/^Sources \(\d+\)$/).click();
+  await capture('ask-activity-visual-desktop');
+  await page.setViewportSize({width:390,height:844});
+  assert.ok(await visual.evaluate(element=>element.scrollWidth<=element.clientWidth));
+  await capture('ask-activity-visual-mobile');
+  await page.setViewportSize({width:1330,height:950});
+  part.sqlite.prepare('UPDATE proposals SET version=version+1,engine=? WHERE owner_id=? AND namespace=? AND task_id=?')
+    .run(execution('failed','The isolated checkout could not resolve its recorded baseline.'),owner,'live',fixtureTaskIds[2]);
+  await input.fill('What knocked that item off track?');
+  await input.press('Enter');
+  const diagnosis=dialog.getByRole('article',{name:'Synthetic answer'}).last();
+  await diagnosis.getByText('The isolated checkout could not resolve its recorded baseline.',{exact:true}).waitFor();
+  await diagnosis.getByText(/^Sources \(\d+\)$/).click();
+  assert.equal(await diagnosis.getByRole('link',{name:fixtureTitles[2]+' — continuation',exact:true}).getAttribute('href'),'#tasks/'+fixtureTaskIds[2]);
+  await capture('ask-failure-follow-up');
+  await diagnosis.getByRole('link',{name:fixtureTitles[2]+' — continuation',exact:true}).click();
+  await page.waitForURL('**/#tasks/'+fixtureTaskIds[2]);
 });

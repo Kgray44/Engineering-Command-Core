@@ -303,6 +303,54 @@ test('workspace activity reads task execution, active Verifier runs, PR publicat
   assert.ok(example.input.evidence.some(packet=>packet.type==='running-work'));
 });
 
+test('Ask presents each active Task and follows a failure using refreshed Task references', async t=>{
+  const part=openPartition(':memory:');
+  t.after(()=>part.sqlite.close());
+  applyMigrations(part.sqlite);
+  const repository='synthetic/observatory',owner='synthetic-staging-owner',at=new Date().toISOString();
+  part.sqlite.prepare('INSERT INTO application_partition VALUES (1,?,?,?)').run('aetherwake',repository,'engineering');
+  const ids=Array.from({length:4},()=> 'task_'+crypto.randomUUID());
+  const names=['Device readiness: Hardware qualification','Media capture: Software qualification','Scene integration: Final checks','Crew logic: Test variations'];
+  const lifecycle=(state,reason)=>JSON.stringify({state,attempts:[{id:'attempt-test',state,lease_until:Date.now()+60000,
+    ...(reason&&{failure:reason,failure_kind:'checkout'})}],
+    event:{operation_id:crypto.randomUUID(),at,kind:state==='failed'?'failed':'started',state}});
+  const insert=part.sqlite.prepare('INSERT INTO proposals (owner_id,namespace,task_id,created_at,record,engine) VALUES (?,?,?,?,?,?)');
+  ids.forEach((id,i)=>insert.run(owner,'live',id,at,JSON.stringify({title:names[i]+' — continuation',repository,state:'running'}),lifecycle('running')));
+  const provider=createMockProvider(({schemaName,input,sources})=>{
+    if(schemaName==='INT_08_plan') return {output:{data:{depth:'brief',cards:false,
+      clarification:input.history.length?'failure':'none',clarificationOptions:[],
+      reads:input.history.length?[]:[{view:'running-work',scope:'workspace',project:'',target:'',phase:0,query:''}]},refs:[]}};
+    const failed=input.evidence.find(item=>item.record.failureReason);
+    return {output:{data:{title:failed?'Recorded failure':'Workspace activity',
+      answer:failed?failed.record.failureReason:'The workspace records show work in progress.',
+      keyPoints:[],sections:[],metricIds:[],nextStep:'',limitation:''},refs:[failed?.id??sources[0]]}};
+  });
+  const stage=await startStage(part,{intelligenceProvider:provider});
+  t.after(()=>stage.close());
+  const path='/api/intelligence';
+  assert.equal((await stage.run(path,{op:'update_settings',revision:0,settings:{...DEFAULT_SETTINGS,
+    enabled:true,consent:true,enabledGroups:{command:true},enabledCapabilities:{'INT-08':true}}})).status,200);
+  const ask=subject=>stage.run(path,{op:'analyze',capability:'INT-08',subject,operationId:crypto.randomUUID()});
+  const question='How are things moving through engineering?';
+  const first=(await ask({question,workspaceView:'tasks'})).body;
+  assert.equal(first.state,'READY',JSON.stringify(first));
+  const group=first.presentation.visual.groups[0];
+  assert.equal(group.count,4);
+  assert.deepEqual(group.items.map(item=>item.title).sort(),['Crew logic','Device readiness','Media capture','Scene integration']);
+  assert.ok(group.items.every(item=>first.sources.some(source=>source.id===item.source)));
+  const history=[{question,reply:first.presentation.reply.answer,taskIds:first.sources.filter(source=>source.type==='task').map(source=>source.canonicalId)}];
+  const fail=part.sqlite.prepare('UPDATE proposals SET engine=?,version=version+1 WHERE owner_id=? AND namespace=? AND task_id=?');
+  fail.run(lifecycle('failed','Checkout could not resolve the pinned baseline.'),owner,'live',ids[2]);
+  const follow=(await ask({question:'What knocked that item out?',history,workspaceView:'tasks'})).body;
+  assert.equal(follow.state,'READY',JSON.stringify(follow));
+  assert.equal(follow.presentation.reply.answer,'Checkout could not resolve the pinned baseline.');
+  assert.deepEqual(follow.sources.filter(source=>source.type==='task').map(source=>source.canonicalId),[ids[2]]);
+  fail.run(lifecycle('failed','The qualification fixture was unavailable.'),owner,'live',ids[1]);
+  const ambiguous=(await ask({question:'Which one got stopped by an error?',history,workspaceView:'tasks'})).body;
+  assert.equal(ambiguous.presentation.heading,'Which failed Task?');
+  assert.equal(ambiguous.presentation.visual.groups[0].items.length,2);
+});
+
 test('Ask preserves a pull request answer with a note when its records change during generation', async t=>{
   const part=openPartition(':memory:');
   t.after(()=>part.sqlite.close());

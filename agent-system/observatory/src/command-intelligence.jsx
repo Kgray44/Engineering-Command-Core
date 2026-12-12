@@ -50,6 +50,7 @@ function sourceLink({type,canonicalId},record) {
   if(type==='verifier') return verifierRunHref(canonicalId,record?.task_id);
   if(type==='verifier-overview') return '#verifier';
   if(type==='running-work') return '#overview';
+  if(type==='failure-scope') return '#tasks';
   if(type==='delivery'&&taskId.test(canonicalId)) return '#merge?task='+encodeURIComponent(canonicalId);
   if(type==='ci-run'&&/^\d+$/.test(canonicalId)) return activityHref('runs',canonicalId);
   if(type==='pull'&&/^\d+$/.test(canonicalId)) return activityHref('pulls',canonicalId);
@@ -89,6 +90,11 @@ function SourceList({result,projection,onNavigate,max=12,collapsed=false}) {
         {...(external?{target:'_blank',rel:'noreferrer'}:{onClick:onNavigate})}>{label}</a>:<strong>{label}</strong>}
         {detail&&<small>{detail}</small>}</li>;
     })}</ul></details>;
+}
+
+function visualSourceLink(result,id) {
+  const source=result.sources?.find(item=>item.id===id);
+  return source?sourceLink(source):null;
 }
 function AnalysisResult({result,projection,onNavigate,headers}) {
   const [message,setMessage]=useState('');
@@ -274,10 +280,14 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
     const prior=retry?turns.slice(0,turns.indexOf(retry)):turns;
     const history=prior.filter(turn=>turn.scope?.taskId===scope.taskId&&turn.scope?.projectId===scope.projectId&&
       turn.scope?.verifierRunId===scope.verifierRunId&&turn.scope?.workspaceView===scope.workspaceView&&
-      (turn.analysis?.state==='READY'||turn.projection?.state==='READY')).slice(-3).map(turn=>({
-      question:[...turn.question].slice(0,420).join(''),
-      reply:[...(turn.analysis?.presentation?.reply?.answer??turn.analysis?.value?.answer??turn.projection?.presentation?.reply?.answer??'')].slice(0,380).join(''),
-    }));
+      (turn.analysis?.state==='READY'||turn.projection?.state==='READY')).slice(-3).map(turn=>{
+      const result=turn.analysis?.state==='READY'?turn.analysis:turn.projection;
+      const ids=[...new Set((result.sources??[]).filter(source=>source.type==='task'&&taskId.test(source.canonicalId))
+        .map(source=>source.canonicalId))].slice(0,6);
+      return {question:[...turn.question].slice(0,420).join(''),
+        reply:[...(result.presentation?.reply?.answer??result.value?.answer??'')].slice(0,380).join(''),
+        ...(ids.length?{taskIds:ids}:{})};
+    });
     const subject={question:text,history,...scope};
     const turnId=retryId??crypto.randomUUID();
     const controller=new AbortController();
@@ -335,6 +345,7 @@ export function AskECC({headers,demo,projectId,currentTaskId,actions=[]}) {
       close={animateClose} onTravelEnd={onTravelEnd} demo={demo} question={question} onChange={setQuestion}
       onSubmit={()=>send(question.trim())} onPreset={preset} onNew={newChat} onStop={()=>pending.current?.abort()}
       onRetry={turn=>send(turn.question,turn.id)} onHelpful={helpful} renderSources={renderSources}
+      linkFor={visualSourceLink} onNavigate={followSource}
       starters={recentQuestions} turns={turns} busy={busy}/>
   </>;
 }
