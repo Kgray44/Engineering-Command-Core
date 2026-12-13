@@ -2,6 +2,7 @@ import { useEffect, useId, useRef, useState } from 'react';
 import { ArrowRight, ChevronRight, ExternalLink, GitBranch, Search } from 'lucide-react';
 import { motion } from 'motion/react';
 import { WorkspaceIcon } from './category-icon-picker.jsx';
+import { projectColorStyle } from './workspace-icon-manifest.mjs';
 import { taskEngineRequest } from './task-engine-client.mjs';
 import { taskHref } from './task-workspace.mjs';
 
@@ -35,7 +36,7 @@ export function useProjectPreference(key, initial, storage = 'sessionStorage') {
 
 export function ProjectCard({ item, Status, mode = 'grid', interaction, drag, grip, branch, label, depth }) {
   const progress = item.progress;
-  return <div className={'project-card ' + (mode === 'grid' ? 'project-root-card' : 'project-mode-card')}>
+  return <div className={'project-card ' + (mode === 'grid' ? 'project-root-card' : 'project-mode-card')} style={projectColorStyle(item.color)}>
     <motion.a className="project-card-link" href={projectHref(item.id)} aria-label={label ?? item.name}
       style={depth ? { '--project-depth': Math.min(depth, 6) } : undefined} {...interaction} {...drag}>
       <WorkspaceIcon id={item.icon}/>
@@ -58,7 +59,7 @@ export function ProjectRoadmap({ items, Status }) {
   const date = value => value ? <time dateTime={value}>{new Date(value + 'T00:00:00').toLocaleDateString()}</time> : 'Unspecified';
   const render = (title, rows) => rows.length > 0 && <section className="project-roadmap-phase">
     <h3>{title}</h3>
-    <ol className="project-record-list">{rows.map(item => <li key={item.id}>
+    <ol className="project-record-list">{rows.map(item => <li key={item.id} style={projectColorStyle(item.color)}>
       <WorkspaceIcon id={item.icon} size={18}/>
       <div className="project-record-description">
         <a href={projectHref(item.id)}>{item.name}</a>
