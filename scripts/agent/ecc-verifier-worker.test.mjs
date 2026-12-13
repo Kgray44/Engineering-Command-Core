@@ -525,3 +525,50 @@ test('native cleanup-only entry point does not dispatch or allocate a worker ide
   assert.equal(await readFile(join(state,'supervisor.lock'),'utf8'),'active');
   assert.deepEqual(await runOnce({...env,ECC_VERIFIER_CLEANUP_MODE:'off'}),{status:'cleanup_disabled'});
 });
+
+
+test('exact task worker fences cross-task provider responses and durable journals before checkout',async()=>{
+  const {runVerifierCycle}=await import('./ecc-verifier-worker.mjs');
+  const taskId='task_10000000-0000-4000-8000-000000000001', other='task_20000000-0000-4000-8000-000000000001';
+  let entry;
+  const options={taskId,store:{load:async()=>entry,save:async v=>{entry=v;}},
+    transport:async request=>{
+      assert.equal(request.op,'claim_task'); assert.equal(request.task_id,taskId);
+      return {claim:{id:'wrong',task_id:other}};
+    },resolveWorkspace:async()=>assert.fail('out-of-scope checkout must never start')};
+  const result=await runVerifierCycle(options);
+  assert.equal(result.status,'scope_mismatch');
+  assert.equal(entry.phase,'claim');
+  assert.equal(entry.scope_task_id,taskId);
+  const before=entry;
+  const blocked=await runVerifierCycle({...options,taskId:other,transport:async()=>assert.fail('mismatched journal must not reach network')});
+  assert.equal(blocked.status,'scope_mismatch');
+  assert.equal(entry,before);
+  const unscoped=await runVerifierCycle({...options,taskId:undefined,transport:async()=>assert.fail('scoped journal must not become unscoped')});
+  assert.equal(unscoped.status,'scope_mismatch');
+});
+
+test('scoped Windows Verifier rejects C: state or profile before native launch', {skip:process.platform!=='win32'}, async()=>{
+  const {runOnce}=await import('./ecc-verifier-cli.mjs');
+  const common={ECC_VERIFIER_TASK_ID:'task_10000000-0000-4000-8000-000000000001',ECC_VERIFIER_APPLICATION:'voyagewright',
+    ECC_VERIFIER_ENDPOINT:'https://fixture.chatgpt.site/worker/mcp',ECC_VERIFIER_WORKER_KEY:'x'.repeat(32),ECC_VERIFIER_SITE_TOKEN:'fixture',
+    ECC_VERIFIER_GIT_BIN:'D:\\fixture\\git.exe',ECC_VERIFIER_CODEX_BIN:'D:\\fixture\\codex.exe',
+    ECC_VERIFIER_STORAGE_GUARD:'D:\\fixture\\guard.ps1',ECC_VERIFIER_SCRATCH_ROOT:'D:\\fixture\\scratch',
+    ECC_VERIFIER_WORKSPACES:'D:\\fixture\\workspaces',ECC_VERIFIER_STATE:'D:\\fixture\\state',CODEX_HOME:'D:\\fixture\\codex-home'};
+  await assert.rejects(runOnce({...common,ECC_VERIFIER_STATE:'C:\\must-not-write'}),/requires D:/);
+  await assert.rejects(runOnce({...common,CODEX_HOME:'C:\\must-not-write'}),/requires D:/);
+  await assert.rejects(runOnce({...common,ECC_VERIFIER_CLEANUP_ONLY:'1'}),/Invalid exact/);
+});
+
+test('scoped worker never retries an older server as an unscoped claim',async()=>{
+  const {runVerifierCycle}=await import('./ecc-verifier-worker.mjs');
+  const taskId='task_10000000-0000-4000-8000-000000000001';
+  let record;
+  const requests=[];
+  await assert.rejects(runVerifierCycle({taskId,store:{load:async()=>record,save:async v=>{record=v;}},
+    transport:async request=>{requests.push(request.op);throw Object.assign(Error('Unknown Verifier operation'),{status:400});},
+    resolveWorkspace:async()=>assert.fail('older server must not start a review')}),/Unknown Verifier operation/);
+  assert.deepEqual(requests,['claim_task']);
+  assert.equal(record.scope_task_id,taskId);
+  assert.equal(record.phase,'claim');
+});

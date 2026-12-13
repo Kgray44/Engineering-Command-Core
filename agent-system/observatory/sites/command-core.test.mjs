@@ -105,7 +105,7 @@ test('staging routes verifier telemetry only to the scoped independent worker',a
   assert.equal(reply.body.result.structuredContent.accepted,true);
   assert.equal(one.sqlite.prepare('SELECT worker_id FROM verifier_workers').get().worker_id,worker_id);
   assert.equal(two.sqlite.prepare('SELECT COUNT(*) AS n FROM verifier_workers').get().n,0);
-  for(const op of ['storage_wait','storage_resume']){
+  for(const op of ['storage_wait','storage_resume','claim_task']){
     const request={op}; // Authorized transport reaches the normal fail-closed receipt validator.
     const call=(key,application_id='aetherwake')=>workerRPC(0,'verifier_v1',{application_id,request},key.repeat(64));
     assert.equal((await call('a')).status,403);

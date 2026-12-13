@@ -896,3 +896,76 @@ test('durable worker and real verifier scheduler survive a capacity stop and rec
   assert.equal(rows.length,1);assert.equal(rows[0].id,first.claim.id);assert.equal(rows[0].state,'passed');assert.ok(rows[0].report_digest);
   assert.equal(reportWrites,2);assert.equal(executed,1);assert.equal(prep,2);
 });
+
+
+test('a task-scoped worker never reserves an unrelated earlier queue entry or reuses its receipt',async t=>{
+  const {run,sqlite,task,engine}=fixture(t);
+  const unrelated='task_20000000-0000-4000-8000-000000000001';
+  const unrelatedAttempt='attempt_20000000-0000-4000-8000-000000000002';
+  sqlite.prepare('INSERT INTO proposals (owner_id,namespace,task_id,created_at,record,engine,version) VALUES (?,?,?,?,?,?,?)')
+    .run('owner','live',unrelated,'2026-12-09T00:00:00Z',JSON.stringify({...task,id:unrelated}),
+    JSON.stringify({...engine,attempts:[{...engine.attempts[0],id:unrelatedAttempt}],event:{operation_id:crypto.randomUUID()}}),1);
+  await run({op:'enroll',task_id:unrelated,attempt_id:unrelatedAttempt,revision},'owner',1000);
+  await run({op:'enroll',task_id,attempt_id,revision},'owner',1001);
+  const absent='task_30000000-0000-4000-8000-000000000001';
+  const different=await run({op:'claim_task',receipt:crypto.randomUUID(),worker_id:crypto.randomUUID(),task_id:absent},'worker',1002);
+  assert.equal(different.body.claim,null);
+  assert.equal(sqlite.prepare("SELECT count(*) AS n FROM verifier_reviews WHERE state='active'").get().n,0);
+  const worker_id=crypto.randomUUID(), receipt=crypto.randomUUID();
+  const request={op:'claim_task',receipt,worker_id,task_id};
+  assert.equal((await run({...request,op:'claim'},'worker',1002)).status,400);
+  assert.equal((await run({...request,worker_id:undefined},'worker',1002)).status,400);
+  const selected=await run(request,'worker',1003);
+  assert.equal(selected.body.claim.task_id,task_id);
+  assert.equal((await run(request,'worker',1004)).body.claim.id,selected.body.claim.id);
+  assert.equal((await run({...request,task_id:unrelated},'worker',1005)).body.claim,null);
+  assert.equal((await run({...request,task_id:'not-a-task'},'worker',1006)).status,400);
+  assert.equal(sqlite.prepare('SELECT state FROM verifier_reviews WHERE task_id=?').get(unrelated).state,'queued');
+});
+
+
+test('task-scoped sweep neither mutates nor dispatches unrelated expired recovery',async t=>{
+  const {run,sqlite}=fixture(t);
+  const worker_id=crypto.randomUUID();
+  const policy={op:'policy',task_id,mode:'independent',expires_at:4_000_000,model:'gpt-6.2-sol',thinking:'low'};
+  assert.equal((await run(policy)).status,200);
+  const {body:{claim:first}}=await run({op:'claim',receipt:crypto.randomUUID(),worker_id},'worker',1100);
+  const later=Date.parse(first.lease_until)+1;
+  const other='task_20000000-0000-4000-8000-000000000001';
+  const noMatch=await run({op:'claim_task',receipt:crypto.randomUUID(),worker_id,task_id:other},'worker',later);
+  assert.equal(noMatch.body.claim,null);
+  const rows=sqlite.prepare('SELECT interrupted_at FROM verifier_reviews').all();
+  assert.equal(rows.length,1);
+  assert.equal(rows[0].interrupted_at,null);
+  const exact=await run({op:'claim_task',receipt:crypto.randomUUID(),worker_id,task_id},'worker',later+1);
+  assert.equal(exact.body.claim.task_id,task_id);
+  assert.equal(exact.body.claim.recovery_of,first.id);
+  assert.equal(sqlite.prepare('SELECT count(*) AS n FROM verifier_reviews').get().n,2);
+});
+
+test('task-scoped poll cannot enroll or queue repair for another independently authorized task',async t=>{
+  const {run,sqlite,task,engine}=fixture(t);
+  task.prerequisites={task_ids:[],capabilities:[]}; engine.executor='codex';
+  Object.assign(engine.attempts[0],{branch:'codex/original',finished_at:'2026-12-10T00:00:01Z'});
+  engine.event={operation_id:crypto.randomUUID()};
+  sqlite.prepare('UPDATE proposals SET record=?,engine=?,version=2').run(JSON.stringify(task),JSON.stringify(engine));
+  assert.equal((await run({op:'policy',task_id,mode:'independent',max_repairs:1,expires_at:60_000})).status,200);
+  const worker_id=crypto.randomUUID(), other='task_20000000-0000-4000-8000-000000000001';
+  const transport=(body,now)=>run(body,'worker',now,{taskValidate:()=>true});
+  assert.equal((await transport({op:'claim_task',receipt:crypto.randomUUID(),worker_id,task_id:other},1100)).body.claim,null);
+  assert.equal(sqlite.prepare('SELECT count(*) AS n FROM verifier_reviews').get().n,0);
+  const receipt=crypto.randomUUID();
+  const {body:{claim:review}}=await transport({op:'claim_task',receipt,worker_id,task_id},1200);
+  assert.equal(review.task_id,task_id);
+  const report={...successful(),outcome:'repair-required',criteria:[{id:'proof-1',status:'failed',
+    finding:'Missing edge case',repair:'Add tested behavior for a zero input.',category:'incomplete-implementation',
+    evidence:[{type:'artifact',path:'.',detail:'Git inventory of the whole pinned checkout confirms the relevant change set.'}]}]};
+  assert.equal((await transport({op:'report',id:review.id,receipt,worker_id,report},1300)).status,200);
+  const poll=scope=>transport({op:'claim_task',receipt:crypto.randomUUID(),worker_id,task_id:scope},1400);
+  assert.equal((await poll(other)).body.claim,null);
+  assert.equal(JSON.parse(sqlite.prepare('SELECT engine FROM proposals').get().engine).state,'verifying');
+  assert.equal((await poll(task_id)).body.claim,null);
+  const continued=JSON.parse(sqlite.prepare('SELECT engine FROM proposals').get().engine);
+  assert.equal(continued.state,'queued');
+  assert.equal(continued.resume_attempt_id,attempt_id);
+});

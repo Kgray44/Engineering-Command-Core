@@ -5,7 +5,7 @@ import {join,isAbsolute,relative,sep,dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {openCommandCoreStageConnector} from './command-core-stage-connector.mjs';
 import {atomicWriteFile} from './ecc-cloud-worker-fs.mjs';
-import {runVerifierCycle,retryVerifierPoll,verifierDiscoveryAdmission,verifierFailureClass} from './ecc-verifier-worker.mjs';
+import {runVerifierCycle,retryVerifierPoll,verifierDiscoveryAdmission,verifierFailureClass,verifierJournalMatchesTask} from './ecc-verifier-worker.mjs';
 import {acquireVerifierCustodyUse,prepareVerifierCustody,sweepVerifierCustody,verifierCustodyBudget,verifierStorageReady} from './ecc-verifier-custody.mjs';
 import {isolatedVerifierScratch} from './ecc-verifier-scratch.mjs';
 
@@ -44,6 +44,8 @@ export async function runVerifierCleanupOnly({checkpoint,runCleanup}) {
 
 export async function runOnce(env=process.env) {
   const cleanupOnly=env.ECC_VERIFIER_CLEANUP_ONLY==='1';
+  const taskId=env.ECC_VERIFIER_TASK_ID;
+  if(!verifierJournalMatchesTask(null,taskId)||(taskId!==undefined&&cleanupOnly))throw Error('Invalid exact Verifier task scope');
   const app=env.ECC_VERIFIER_APPLICATION;
   const state=env.ECC_VERIFIER_STATE;
   const workspaces=env.ECC_VERIFIER_WORKSPACES;
@@ -66,6 +68,18 @@ export async function runOnce(env=process.env) {
   const key=env.ECC_VERIFIER_WORKER_KEY;
   const token=env.ECC_VERIFIER_SITE_TOKEN;
   if(!key||key.length<32||!token||key===token) throw Error('Separate Verifier credentials are required');
+  let scopedParentEnv;
+  if(taskId!==undefined&&process.platform==='win32') {
+    // Scoped runs opt into their own existing D:-managed review and Codex
+    // state. Validate the resolved targets before creating a lock or journal.
+    const paths=[state,workspaces,scratchRoot,env.CODEX_HOME];
+    if(!paths.every(path=>typeof path==='string'&&isAbsolute(path)&&/^D:[\\/]/i.test(path)))
+      throw Error('Scoped Windows Verifier requires D: state, workspaces, scratch and Codex home');
+    const actual=await Promise.all(paths.map(path=>realpath(path)));
+    if(actual.some(path=>!/^D:[\\/]/i.test(path)))throw Error('Scoped Windows Verifier paths must resolve to D:');
+    scopedParentEnv=Object.fromEntries(Object.entries(env).filter(([key])=>!['CODEX_HOME','TEMP','TMP','TMPDIR'].includes(key.toUpperCase())));
+    Object.assign(scopedParentEnv,{CODEX_HOME:actual[3],TEMP:actual[2],TMP:actual[2],TMPDIR:actual[2]});
+  }
   await mkdir(state,{recursive:true,mode:0o700});
   const directory=await realpath(state), workspaceRoot=await realpath(workspaces);
   if(scratchRoot&&!isolatedVerifierScratch(await realpath(scratchRoot),[directory,workspaceRoot,...(implementationRoot?[await realpath(implementationRoot)]:[])]))
@@ -74,7 +88,9 @@ export async function runOnce(env=process.env) {
   const cleanupSupported=Boolean(implementationRoot&&process.platform==='win32'&&
     /^D:[\\/]/i.test(workspaceRoot)&&/^D:[\\/]/i.test(directory)&&
     isolatedVerifierScratch(workspaceRoot,[directory,await realpath(implementationRoot)]));
-  const cleanupMode=resolveVerifierCleanupMode(env.ECC_VERIFIER_CLEANUP_MODE,cleanupSupported);
+  if(taskId!==undefined&&env.ECC_VERIFIER_CLEANUP_MODE&&env.ECC_VERIFIER_CLEANUP_MODE!=='off')
+    throw Error('Scoped Verifier workers cannot run repository-wide cleanup');
+  const cleanupMode=resolveVerifierCleanupMode(taskId===undefined?env.ECC_VERIFIER_CLEANUP_MODE:'off',cleanupSupported);
   if(cleanupOnly&&cleanupMode==='off') return {status:'cleanup_disabled'};
   const lockPath=join(directory,'supervisor.lock');
   let lock;
@@ -95,6 +111,7 @@ export async function runOnce(env=process.env) {
       save:value=>atomicWriteFile(dataPath,JSON.stringify(value)),
     };
     const checkpoint=await store.load();
+    if(!verifierJournalMatchesTask(checkpoint,taskId))return {status:'scope_mismatch'};
     // A durable capacity wait runs no checkout. It must not prevent a bounded
     // sweep of other eligible copies. Never sweep while this turn has custody.
     const auditPath=join(directory,app+'-checkout-cleanup.json');
@@ -132,13 +149,13 @@ export async function runOnce(env=process.env) {
     const result=await runVerifierCycle({
       ...(implementationRoot?{checkStorage:requiredBytes=>verifierStorageReady({targetRoot:workspaceRoot,
         systemDrive:env.SystemDrive,requiredBytes:BigInt(requiredBytes)})}:{}),
-      workerId,releaseWorkspace,
+      workerId,releaseWorkspace,taskId,
       supportsCustody:Boolean(implementationRoot&&gitBin),
       storageScope:createHash('sha256').update(JSON.stringify([workspaceRoot,implementationRoot,registryPath,env.SystemDrive])).digest('hex'),
       store,
       transport:request=>connector.call({request},'verifier_v1'),
       resolveWorkspace:async (claim,onDeferred,priorRequiredBytes)=>{
-        if(claim.repository!==repos[app]||!taskPattern.test(claim.task_id??'')) throw Error('Verifier claim scope mismatch');
+        if(claim.repository!==repos[app]||!taskPattern.test(claim.task_id??'')||(taskId!==undefined&&claim.task_id!==taskId)) throw Error('Verifier claim scope mismatch');
         if(claim.purpose==='custody'&&(!implementationRoot||!gitBin)) throw Error('Custody-only claim requires a trusted checkout origin');
         let cwd, custodyTree;
         if(implementationRoot) {
@@ -160,7 +177,7 @@ export async function runOnce(env=process.env) {
           const within=relative(workspaceRoot,cwd);
           if(!within||within==='..'||within.startsWith('..'+sep)||isAbsolute(within)) throw Error('Verifier workspace escaped its admitted root');
         }
-        return {cwd,...(custodyTree?{custodyTree}:{}),...(gitBin?{git:gitBin}:{}),...(codexBin?{codex:codexBin}:{}),...(process.platform==='win32'?
+        return {cwd,...(scopedParentEnv?{parentEnv:scopedParentEnv}:{}),...(custodyTree?{custodyTree}:{}),...(gitBin?{git:gitBin}:{}),...(codexBin?{codex:codexBin}:{}),...(process.platform==='win32'?
           {windowsIsolation:{gitRoot:dirname(dirname(gitBin)),nodeRoot:dirname(process.execPath),...(scratchRoot?{scratchRoot,storageGuard}:{})}}:{}),schema:fileURLToPath(new URL('./verifier-answer.schema.json',import.meta.url)),
           timeoutMs:Math.min(20*60_000,Math.max(1000,Date.parse(claim.lease_until)-Date.now()-2000))};
       },
