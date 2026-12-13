@@ -437,7 +437,33 @@ export async function prepareRetainedVoyagewrightCheckout({workspace,registry,ta
   return verifyLinkedGitCustody(workspace,task.id,refreshed,renewed[0],task.repository);
 }
 
-async function provisionVoyagewrightLifecycle(input) {
+async function verifyVoyagewrightBlobClosure(canonical,revision,{env,signal}) {
+  const incomplete=()=>Object.assign(
+    checkoutFailure('verify pinned commit',{checkoutCategory:'incomplete_cache'}),{
+      message:'VoyageWright local blob closure is incomplete. Verify or hydrate the pinned main with a separate storage budget; no checkout was reserved.',
+      recoveryRequired:false,
+    });
+  let result;
+  try {
+    result=await runFile('git',['--no-optional-locks','-C',canonical,'ls-tree','-r','-l','-z','--full-tree',revision],
+      {windowsHide:true,timeout:30_000,maxBuffer:16*1024*1024,signal,env});
+  } catch(error) {
+    signal?.throwIfAborted();
+    if(/missing blob|object .*missing|could not fetch|promisor remote|lazy fetching disabled|transport .* not allowed/i.test(error?.stderr??''))
+      throw incomplete();
+    throw checkoutFailure('verify pinned commit',error);
+  }
+  // The lifecycle manager currently computes sizes from the entire tree,
+  // including paths outside the sparse checkout. An unknown size must not
+  // become zero; both the check and the later CLI run prohibit Git transports.
+  const rows=result.stdout.split('\0');
+  if(rows.pop()!==''||!rows.length||rows.some(row=>
+    !/^\d+ blob [a-f0-9]{40} +\d+\t/.test(row)&&!/^[0-9]+ commit [a-f0-9]{40} +-\t/.test(row)))
+    throw incomplete();
+}
+
+
+export async function provisionVoyagewrightLifecycle(input) {
   const {root,registry,cli,task,attempt,signal,observe=(_name,action)=>action()}=input;
   const plan=planVoyagewrightLifecycle(input);
   const record=JSON.parse(await readFile(registry,'utf8'));
@@ -456,7 +482,9 @@ async function provisionVoyagewrightLifecycle(input) {
     }
     if ((await git(canonical,'rev-parse','refs/remotes/origin/main'))!==attempt.revision)
       throw Error('VoyageWright lifecycle requires the exact pinned main revision');
-    await observe('checkout_materialization',()=>createVoyagewrightCheckout(() => runFile(process.execPath,plan.args,{cwd:root,env,signal,
+    const localOnlyEnv={...env,GIT_NO_LAZY_FETCH:'1',GIT_ALLOW_PROTOCOL:''};
+    await observe('checkout_blob_closure',()=>verifyVoyagewrightBlobClosure(canonical,attempt.revision,{env:localOnlyEnv,signal}));
+    await observe('checkout_materialization',()=>createVoyagewrightCheckout(() => runFile(process.execPath,plan.args,{cwd:root,env:localOnlyEnv,signal,
       windowsHide:true,timeout:180_000,maxBuffer:128*1024}),{signal}));
   } else if (!existing.isDirectory() || existing.isSymbolicLink()) throw Error('Invalid retained VoyageWright lifecycle checkout');
   const renew=async id=>{
