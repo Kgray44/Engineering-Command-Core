@@ -83,9 +83,17 @@ async function checkoutLocation(read, fastReadback) {
 const ownershipMarker = '.voyagewright-workspace.json';
 const candidatePathspec = ['--', '.', ':(exclude,top)' + ownershipMarker];
 
+const matchingLinkedRecords = (registry, path, taskId) => (registry.records ?? []).filter(record =>
+  record.path === path && record.task === taskId && record.kind === 'worktree');
+
 export async function registeredGitCheckout(path, taskId, registryPath, repository) {
   const registry = JSON.parse(await readFile(registryPath, 'utf8'));
-  const entry = registry.records?.find(record => record.path === path && record.task === taskId && record.kind === 'worktree' && record.state === 'ACTIVE');
+  const matches=matchingLinkedRecords(registry,path,taskId);
+  const entry=matches.length===1&&matches[0].state==='ACTIVE' ? matches[0] : null;
+  return verifyLinkedGitCustody(path,taskId,registry,entry,repository);
+}
+
+async function verifyLinkedGitCustody(path, taskId, registry, entry, repository) {
   const markerPath = join(path, ownershipMarker);
   const markerInfo = await lstat(markerPath);
   if (!entry || registry.config?.repository !== repository || !markerInfo.isFile() || markerInfo.isSymbolicLink()) {
@@ -399,6 +407,36 @@ export function createLocalClaimDispatch({makeRequest,send,signal,pause=sleep}) 
   };
 }
 
+// Renew only the retained candidate of an admitted continuation. A held
+// checkout remains ineligible for all other consumers until trusted readback.
+export async function prepareRetainedVoyagewrightCheckout({workspace,registry,task,attempt,branch,renew,signal}) {
+  const demand=()=>signal?.throwIfAborted();
+  demand();
+  const snapshot=JSON.parse(await readFile(registry,'utf8'));
+  const matches=matchingLinkedRecords(snapshot,workspace,task.id);
+  const entry=matches.length===1?matches[0]:null;
+  const expired=Number.isSafeInteger(entry?.lease?.expiresAt)&&entry.lease.expiresAt<=Date.now();
+  if(entry?.state==='ACTIVE'&&!expired)return verifyLinkedGitCustody(workspace,task.id,snapshot,entry,task.repository);
+  const renewable=expired&&(entry?.state==='ACTIVE'&&!entry.outcome||entry?.state==='HELD'&&entry.outcome==='expired');
+  const deny=message=>Object.assign(checkoutFailure('validate retained checkout',{checkoutCategory:'reconciliation_required'}),{message});
+  if(!renewable||entry.retirement||entry.preserveRef||entry.custodyManifest||
+      !Array.isArray(entry.processOwners)||entry.processOwners.length||!attempt.resume_session_id||attempt.resume_requires_clean!==true||
+      entry.branch!==branch||entry.head!==attempt.revision||typeof renew!=='function')throw deny('Retained checkout lease requires reconciliation');
+  const clean=await verifyLinkedGitCustody(workspace,task.id,snapshot,entry,task.repository)
+    .then(held=>checkoutIdentity(workspace,attempt.revision,{repository:task.repository,linkedCheckout:held}))
+    .catch(()=>{throw deny('The retained checkout ownership, branch or pinned revision could not be confirmed.');});
+  if(clean.dirty||clean.revision!==attempt.revision||clean.branch!==branch)throw deny('Retained candidate changed before lease renewal');
+  demand();
+  await renew(entry.id);
+  demand();
+  const refreshed=JSON.parse(await readFile(registry,'utf8'));
+  const renewed=matchingLinkedRecords(refreshed,workspace,task.id);
+  if(renewed.length!==1||renewed[0].id!==entry.id||renewed[0].token!==entry.token||renewed[0].head!==entry.head||
+      renewed[0].state!=='ACTIVE'||!Number.isSafeInteger(renewed[0].lease?.expiresAt)||renewed[0].lease.expiresAt<=Date.now())
+    throw deny('The renewed checkout lease did not match the admitted continuation');
+  return verifyLinkedGitCustody(workspace,task.id,refreshed,renewed[0],task.repository);
+}
+
 async function provisionVoyagewrightLifecycle(input) {
   const {root,registry,cli,task,attempt,signal,observe=(_name,action)=>action()}=input;
   const plan=planVoyagewrightLifecycle(input);
@@ -421,7 +459,24 @@ async function provisionVoyagewrightLifecycle(input) {
     await observe('checkout_materialization',()=>createVoyagewrightCheckout(() => runFile(process.execPath,plan.args,{cwd:root,env,signal,
       windowsHide:true,timeout:180_000,maxBuffer:128*1024}),{signal}));
   } else if (!existing.isDirectory() || existing.isSymbolicLink()) throw Error('Invalid retained VoyageWright lifecycle checkout');
-  const linked=await registeredGitCheckout(plan.workspace,task.id,registry,task.repository);
+  const renew=async id=>{
+    // No cross-volume or C: writes are implied by an admitted Task. A Windows
+    // D-only worker can renew only a registry and Git store it owns on D:.
+    const checked=await Promise.all([registry,canonical,record.config.commonDir,plan.workspace,cli].map(p=>realpath(p)));
+    if(process.platform==='win32'&&checked.some(p=>!/^d:[\\/]/i.test(p))) {
+      const denial=checkoutFailure('validate retained checkout',{checkoutCategory:'reconciliation_required'});
+      denial.message='The expired checkout lease needs renewal on a workspace registry outside the approved D: volume.';
+      throw denial;
+    }
+    const env={...process.env,GIT_TERMINAL_PROMPT:'0'};
+    for(const key of Object.keys(env))if(/(?:TOKEN|SECRET|PASSWORD|_KEY)$/i.test(key))delete env[key];
+    await observe('checkout_lease_renewal',async()=>{
+      try { await runFile(process.execPath,[cli,'lease','--state',dirname(registry),'--id',id],
+        {cwd:root,env,signal,windowsHide:true,timeout:30_000,maxBuffer:128*1024}); }
+      catch(error){throw checkoutFailure('validate retained checkout',error);}
+    });
+  };
+  const linked=await prepareRetainedVoyagewrightCheckout({workspace:plan.workspace,registry,task,attempt,branch:plan.branch,renew,signal});
   const identity=await checkoutIdentity(plan.workspace,attempt.revision,{repository:task.repository,linkedCheckout:linked});
   if (identity.branch !== plan.branch || identity.revision !== attempt.revision ||
       (identity.dirty && !attempt.resume_session_id)) throw Error('VoyageWright lifecycle checkout identity drift');
