@@ -2,6 +2,7 @@ import { requiredRepairJobs } from './same-pull-ci.mjs';
 import { AUTH_REASON, githubReader, isRevision, RATE_REASON, readBounded, REPO } from './github.mjs';
 import { repairablePath, safeDiagnostic } from './source-repair.mjs';
 import { githubStepLog } from './github-step-logs.mjs';
+import {initialPublicationPaths} from './initial-publication-scope.mjs';
 
 const positive = value => Number.isSafeInteger(value) && value > 0;
 const apiVersion = '2026-03-10';
@@ -377,6 +378,37 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
     }
   }
 
+  // A named existing PR must already be on the exact frozen branch. This is
+  // read-only; it cannot update an existing ref or open a replacement PR.
+  async function existingPullSource(task, scope) {
+    if(!token||!positive(scope?.number)||!isRevision(scope?.head_sha)||!isRevision(scope?.base_sha)||
+        scope.head_sha!==task?.head_sha||!isRevision(task?.tree_sha)||
+        !/^codex\/aads-task-[0-9a-f-]{36}$/u.test(task?.branch??'')||!initialPublicationPaths(scope.paths))return null;
+    const frozen=await publicationSource(task,task.branch);
+    if(!frozen.available||!frozen.branch_exists||frozen.pr_number!==scope.number||frozen.tree_sha!==task.tree_sha)return null;
+    try {
+      const reader=githubReader((url,init)=>read(url,{...init,cache:'no-store'}),
+        AbortSignal.timeout(8000),token,Date.now,null,0,repository);
+      const result=await reader.get('/compare/'+scope.base_sha+'...'+scope.head_sha+'?per_page=12');
+      const diff=result.data, files=diff?.files, commits=diff?.commits;
+      const validFiles=list=>Array.isArray(list)&&list.length>0&&list.length<=scope.paths.length&&
+        new Set(list.map(file=>file.filename)).size===list.length&&
+        list.every(file=>['added','modified'].includes(file.status)&&scope.paths.includes(file.filename));
+      if(result.hasNext||diff?.status!=='ahead'||diff.behind_by!==0||diff.base_commit?.sha!==scope.base_sha||
+          diff.merge_base_commit?.sha!==scope.base_sha||!Array.isArray(commits)||!commits.length||commits.length>12||
+          diff.total_commits!==commits.length||diff.ahead_by!==commits.length||commits.at(-1)?.sha!==scope.head_sha||
+          !commits.every((commit,i)=>isRevision(commit.sha)&&commit.parents?.length===1&&
+            commit.parents[0].sha===(i?commits[i-1].sha:scope.base_sha))||!validFiles(files))return null;
+      // An aggregate compare can hide a file introduced and reverted in the chain.
+      if(commits.length>1) {
+        const edges=await Promise.all(commits.map(commit=>reader.get('/commits/'+commit.sha+'?per_page=100')));
+        if(edges.some((edge,i)=>edge.hasNext||edge.data?.sha!==commits[i].sha||edge.data.parents?.length!==1||
+            edge.data.parents[0].sha!==commits[i].parents[0].sha||!validFiles(edge.data.files)))return null;
+      }
+      return frozen;
+    } catch {return null;}
+  }
+
   // Read-only validation for the separate fast-forward PR lane; the
   // immutable publication path below keeps its original rules.
   async function samePullSource(input) {
@@ -592,5 +624,5 @@ export function githubIntegration(fetcher, token, mergeToken, publishToken, repo
     }
   }
   return { inspect, inspectLanded, preview: candidate => inspect(candidate, true), requestMerge, rerunTarget,
-    mergeStatus, publicationSource, samePullSource, repairDiffAllowed, initialRepairPullSource, openInitialRepairPull, openCandidatePull, repairSource, transferAnchor };
+    mergeStatus, publicationSource, existingPullSource, samePullSource, repairDiffAllowed, initialRepairPullSource, openInitialRepairPull, openCandidatePull, repairSource, transferAnchor };
 }
