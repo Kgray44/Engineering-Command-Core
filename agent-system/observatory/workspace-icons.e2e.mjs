@@ -12,21 +12,24 @@ test('The shared galleries select and reload exact icons on both rendered cards'
   const {outputFiles}=await build({
     stdin:{contents:`
       import {createRoot} from 'react-dom/client';
-      import {CategoryIconPicker,WorkspaceIconPicker,WorkspaceIcon} from './category-icon-picker.jsx';
+      import {CategoryIconPicker,ProjectColorPicker,WorkspaceIconPicker,WorkspaceIcon} from './category-icon-picker.jsx';
+      import {projectColorStyle} from './workspace-icon-manifest.mjs';
       const current=Object.fromEntries(new URLSearchParams(location.search));
       const workspaceIcons=[{type:'category',name:'Botany',icon:String.fromCodePoint(0x1fab8)}];
       function renderCard(kind) {
-        return <div aria-label={kind+' card'}><WorkspaceIcon id={current[kind]} type={kind}/></div>;
+        return <div aria-label={kind+' card'} style={kind==='project'?projectColorStyle(current.color):undefined}><WorkspaceIcon id={current[kind]} type={kind}/></div>;
       }
       function save(event,kind) {
         event.preventDefault();
-        const field=new FormData(event.currentTarget).get('icon');
-        if(field!==null) location.search=new URLSearchParams({...current,[kind]:field}).toString();
+        const data=new FormData(event.currentTarget), next={...current};
+        if(data.has('icon')) next[kind]=data.get('icon');
+        if(data.has('color')) next.color=data.get('color');
+        location.search=new URLSearchParams(next).toString();
       }
       createRoot(document.getElementById('root')).render(<>
         {renderCard('project')}{renderCard('category')}
         <form onSubmit={event=>save(event,'project')}><WorkspaceIconPicker type="project"
-          defaultValue={current.project} preserve workspaceIcons={workspaceIcons}/><button>Save project</button></form>
+          defaultValue={current.project} preserve workspaceIcons={workspaceIcons}/><ProjectColorPicker defaultValue={current.color}/><button>Save project</button></form>
         <form onSubmit={event=>save(event,'category')}><CategoryIconPicker defaultValue={current.category}
           preserve workspaceIcons={workspaceIcons}/><button>Save category</button></form>
       </>);`,resolveDir:fileURLToPath(new URL('./src/',import.meta.url)),loader:'jsx'},
@@ -83,4 +86,19 @@ test('The shared galleries select and reload exact icons on both rendered cards'
   await cg.getByRole('button',{name:'Project git branch',pressed:true,exact:true}).waitFor();
   assert.equal(await pg.getByRole('button',{name:'Icon used by Botany'}).textContent(),workspaceGlyph);
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth),true);
+
+  await page.goto(base+new URLSearchParams({project:'monitor',category:'monitor',color:'#AB12CD'}));
+  for(const gallery of [pg,cg]) await gallery.getByRole('button',{name:'Monitor line icon',pressed:true,exact:true}).waitFor();
+  assert.equal(await projectCard.locator('svg').count(),1);
+  assert.equal(await categoryCard.locator('svg').count(),1);
+  assert.equal(await projectCard.evaluate(el=>el.style.getPropertyValue('--project-color')),'#AB12CD');
+  assert.equal(await categoryCard.evaluate(el=>el.style.getPropertyValue('--project-color')),'');
+  await page.getByLabel('Project color',{exact:true}).fill('#e07644');
+  await page.getByRole('button',{name:'Save project'}).click();
+  await pg.getByRole('button',{name:'Monitor line icon',pressed:true,exact:true}).waitFor();
+  assert.equal(await projectCard.evaluate(el=>el.style.getPropertyValue('--project-color')),'#e07644');
+  await page.getByRole('button',{name:'Use default color',exact:true}).click();
+  await page.getByRole('button',{name:'Save project'}).click();
+  await pg.getByRole('button',{name:'Monitor line icon',pressed:true,exact:true}).waitFor();
+  assert.equal(await projectCard.evaluate(el=>el.style.getPropertyValue('--project-color')),'');
 });

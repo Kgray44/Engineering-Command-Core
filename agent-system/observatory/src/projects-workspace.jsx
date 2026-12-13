@@ -2,8 +2,8 @@ import { IconIntelligence } from './task-intelligence.jsx';
 import { projectTemplates } from './project-templates.mjs';
 import { defaultPreferences } from './workspace-preferences.mjs';
 import { ProjectInsight } from './command-intelligence.jsx';
-import { CategoryIconPicker, WorkspaceIcon, WorkspaceIconPicker } from './category-icon-picker.jsx';
-import { loadedWorkspaceIcons } from './workspace-icon-manifest.mjs';
+import { CategoryIconPicker, ProjectColorPicker, WorkspaceIcon, WorkspaceIconPicker } from './category-icon-picker.jsx';
+import { loadedWorkspaceIcons, projectColorStyle } from './workspace-icon-manifest.mjs';
 import { LandedCIEvidence } from './landed-ci-evidence.jsx';
 import { ScopedProjectOrder, projectOrderWithHidden } from './scoped-project-order.jsx';
 import { useEffect, useRef, useState } from 'react';
@@ -75,6 +75,7 @@ function ProjectForm({ project = {}, projects = [], categories = [], onSave, bus
       parent_project_id: parentId || null, category_id: parentId ? null : category || null });
   }}>
     <WorkspaceIconPicker type="project" defaultValue={project.icon ?? (project.id ? '' : 'boxes')} preserve={Boolean(project.id)} workspaceIcons={loadedWorkspaceIcons(projects,categories)} assist={onApply => <IconIntelligence type="project" headers={headers} onApply={onApply}/>}/>
+    <ProjectColorPicker defaultValue={project.color}/>
     <label>Name <input name="name" defaultValue={project.name} required maxLength={150}/></label>
     {fixedParent ? <p className="project-category-description">Under {fixedParent.name}</p> : <div className="form-grid">
       <label>Parent project <select aria-label="Parent project" value={parent} onChange={event => setParent(event.target.value)}>
@@ -515,7 +516,7 @@ export function ProjectsWorkspace({ projectId, projectSection, initialCategory, 
         {breadcrumbs.map(item => <a href={projectHref(item.id)} key={item.id}>{item.name}</a>)}
         <span aria-current="page">{project.name}</span>
       </nav>}
-      <section className="project-identity" aria-labelledby="project-name">
+      <section className="project-identity" aria-labelledby="project-name" style={projectColorStyle(project.color)}>
         <WorkspaceIcon id={project.icon} size={30}/>
         <div className="project-identity-text">
           <h2 id="project-name">{project.name}</h2>

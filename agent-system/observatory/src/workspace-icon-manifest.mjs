@@ -5,7 +5,12 @@ export const legacyProjectIconGroups = Object.freeze([
   ['Project icons: Planning', ['flag','map','milestone','target']],
   ['Project icons: Investigation', ['activity','flask','search','shield']],
 ]);
-const ids = new Set(legacyProjectIds);
+// Shared thematic line IDs used consistently by Projects and Categories.
+export const thematicWorkspaceIconIds = Object.freeze(['monitor','sparkles','brain','workflow','package']);
+const thematic = new Set(thematicWorkspaceIconIds);
+const ids = new Set([...legacyProjectIds,...thematic]);
+export const validWorkspaceColor = raw => typeof raw==='string' && (raw==='' || /^#[a-f0-9]{6}$/i.test(raw));
+export const projectColorStyle = raw => raw && validWorkspaceColor(raw) ? { '--project-color':raw } : undefined;
 const projectPrefix = 'legacy-project-icon:';
 const glyphPrefix = 'category-glyph:';
 const knownGlyph = raw => typeof raw==='string' && raw.length>0 && raw.length<=16 && raw.trim()===raw && !/\p{Cc}/u.test(raw);
@@ -20,7 +25,7 @@ const legacyKey = id => 'id:'+id;
 export function decodeIcon(raw, type) {
   if (raw===null || raw===undefined || raw==='') return '';
   if (type==='category') {
-    const id=storedCategoryProjectId(raw);
+    const id=storedCategoryProjectId(raw) ?? (thematic.has(raw) ? raw : null);
     return id ? legacyKey(id) : glyphKey(raw);
   }
   const glyph=storedProjectGlyph(raw);
@@ -32,7 +37,7 @@ export function encodeIcon(key,type) {
     const glyph=key.slice(6);
     return knownGlyph(glyph) ? (type==='project' ? glyphPrefix+glyph : glyph) : '';
   }
-  if(key.startsWith('id:') && ids.has(key.slice(3))) return (type==='category' ? projectPrefix : '')+key.slice(3);
+  if(key.startsWith('id:') && ids.has(key.slice(3))) return (type==='category' && !thematic.has(key.slice(3)) ? projectPrefix : '')+key.slice(3);
   return key.startsWith('saved:') ? key.slice(6) : '';
 }
 
@@ -98,7 +103,9 @@ export const categoryIconGroups = [
 const listed = categoryIconGroups.map(([name,icons])=>[name,icons.map(([glyph,label,keywords])=>[glyphKey(glyph),label,keywords])]);
 const projectGroups = legacyProjectIconGroups.map(([name,icons])=>[name,icons.map(id=>[legacyKey(id),
   'Project '+id.replaceAll('-',' '),'original legacy line icon '+id])]);
-const baseline = [...listed,...projectGroups];
+const thematicGroup = ['Shared line icons', thematicWorkspaceIconIds.map(id=>[legacyKey(id),
+  id[0].toUpperCase()+id.slice(1)+' line icon','theme line icon '+id])];
+const baseline = [...listed,...projectGroups,thematicGroup];
 const builtInKeys = new Set(baseline.flatMap(([,entries])=>entries.map(([key])=>key)));
 export function workspaceIconGroups(workspaceIcons=[]) {
   // These are already loaded in the current application. Do not make another workspace query for icons.

@@ -1,11 +1,12 @@
 import { useId, useRef, useState } from 'react';
-import { Activity, Boxes, Code, Flag, FlaskConical, GitBranch, Map as MapIcon, Milestone, Rocket, Search, Shield, Target, Wrench } from 'lucide-react';
-import { decodeIcon, encodeIcon, workspaceIconGroups } from './workspace-icon-manifest.mjs';
+import { Activity, Boxes, Brain, Code, Flag, FlaskConical, GitBranch, Map as MapIcon, Milestone, Monitor, Package, Rocket, Search, Shield, Sparkles, Target, Workflow, Wrench } from 'lucide-react';
+import { decodeIcon, encodeIcon, validWorkspaceColor, workspaceIconGroups } from './workspace-icon-manifest.mjs';
 import './category-icon-picker.css';
 
 const components = {
   activity: Activity, boxes: Boxes, code: Code, flag: Flag, flask: FlaskConical, 'git-branch': GitBranch,
   map: MapIcon, milestone: Milestone, rocket: Rocket, search: Search, shield: Shield, target: Target, wrench: Wrench,
+  brain: Brain, monitor: Monitor, package: Package, sparkles: Sparkles, workflow: Workflow,
 };
 function IconMark({icon,size}) {
   if (icon.startsWith('glyph:')) return <span className="workspace-icon-glyph" aria-hidden="true">{icon.slice(6)}</span>;
@@ -92,6 +93,16 @@ export function WorkspaceIconPicker({ defaultValue = '', name = 'icon', type = '
     </div>
     <span className="category-icon-picker__sr-only" id={instructions}>Use the arrow keys to move between icons and Enter or Space to select one.</span>
   </fieldset>;
+}
+
+export function ProjectColorPicker({ defaultValue = '' }) {
+  const initial=validWorkspaceColor(defaultValue) ? defaultValue : '';
+  const [value,setValue]=useState(initial);
+  return <div className="project-color-picker">
+    <label>Project color <input type="color" value={value || '#83d6dc'} onChange={event=>setValue(event.target.value)}/></label>
+    <input type="hidden" name="color" value={value} disabled={value===initial}/>
+    <button type="button" className="quiet-button" disabled={!value} onClick={()=>setValue('')}>Use default color</button>
+  </div>;
 }
 
 export function CategoryIconPicker(props) {

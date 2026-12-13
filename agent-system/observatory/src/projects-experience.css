@@ -241,3 +241,11 @@
 @media (prefers-reduced-motion: reduce) {
   .project-section-nav a { transition: none; }
 }
+
+/* Per-project tint does not replace category styling or text contrast. */
+.project-color-picker { display: flex; flex-wrap: wrap; align-items: end; gap: .6rem; }
+.projects-workspace .project-card[style*="--project-color"] .project-card-link,
+.projects-workspace .project-identity[style*="--project-color"],
+.projects-workspace .project-record-list > li[style*="--project-color"] {
+  box-shadow: inset .18rem 0 0 var(--project-color);
+}

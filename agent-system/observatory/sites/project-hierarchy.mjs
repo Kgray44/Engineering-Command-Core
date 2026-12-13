@@ -1,11 +1,10 @@
 import { uuid } from './application-config.mjs';
-import { storedCategoryProjectId } from '../src/workspace-icon-manifest.mjs';
+import { storedCategoryProjectId, validWorkspaceColor } from '../src/workspace-icon-manifest.mjs';
 
 const isId = value => typeof value === 'string' && uuid.test(value);
 const nullableId = value => value === null || isId(value);
 const success = (body, status = 200) => ({ status, body });
 const fail = (status, error) => success({ error }, status);
-const hexColor = /^#[a-f\d]{6}$/i;
 const categoryColumns = 'id, name, description, icon, color, position, version';
 const projectScope = "owner_id = ? AND namespace = ? AND json_extract(metadata, '$.parent_project_id') IS ? AND json_extract(metadata, '$.category_id') IS ?";
 export const hierarchyError = error => String(error?.message).includes('Invalid project hierarchy');
@@ -25,7 +24,7 @@ function cleanCategory(fields, previous = {}) {
     value[key] = content.trim().normalize('NFC');
     if (key !== 'description' && /\p{Cc}/u.test(value[key])) throw Error('Invalid category field: ' + key);
   }
-  if (!value.name || (value.color && !hexColor.test(value.color))) throw Error('Category needs a name and a valid optional #RRGGBB color');
+  if (!value.name || !validWorkspaceColor(value.color)) throw Error('Category needs a name and a valid optional #RRGGBB color');
   return value;
 }
 

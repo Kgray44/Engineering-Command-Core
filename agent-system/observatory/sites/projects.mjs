@@ -1,4 +1,4 @@
-import { validProjectIcon } from '../src/workspace-icon-manifest.mjs';
+import { validProjectIcon, validWorkspaceColor } from '../src/workspace-icon-manifest.mjs';
 import { readLandedCIReceipts } from './landed-ci-receipts.mjs';
 import { accountEngineeringTokens } from '../src/engineering-token-accounting.mjs';
 import { readTaskRows, storedTaskDispatch, taskAttemptRecord } from './task-engine.mjs';
@@ -29,6 +29,8 @@ function projectFields(fields, repository) {
           !Number.isFinite(Date.parse(value)) || new Date(value).toISOString().slice(0, 10) !== value)) throw Error('Invalid date');
       result[key] = value.trim();
     } else if (key === 'icon' && validProjectIcon(value)) {
+      result[key] = value;
+    } else if (key === 'color' && validWorkspaceColor(value)) {
       result[key] = value;
     } else if (key === 'milestone_suggestions' && Array.isArray(value) && value.length <= 12 &&
         value.every(item => typeof item === 'string' && item.trim() && item.length <= 150)) {

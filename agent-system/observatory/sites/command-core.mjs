@@ -62,7 +62,7 @@ const toolSchema = {
       operation_id: { type: 'string', format: 'uuid', description: 'Stable request UUID for Task registration' },
       name: { type: 'string', description: 'Milestone title' },
       acceptance: { type: 'string', description: 'Milestone acceptance requirements' },
-      fields: { type: 'object', description: 'Project metadata (category_id and parent_project_id are nullable UUIDs), category metadata (name, description, icon, color), or canonical Task registration fields. Subprojects inherit the root category.' },
+      fields: { type: 'object', description: 'Project metadata (shared icon ID, optional #RRGGBB color or empty string, nullable category_id and parent_project_id UUIDs), category metadata (name, description, shared icon ID, color), or canonical Task registration fields. Subprojects inherit the root category.' },
     } } },
 };
 const response = (body, status = 200) => Response.json(body, {

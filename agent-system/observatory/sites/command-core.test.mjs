@@ -814,3 +814,27 @@ test('checkout planning is read-only and worker-scoped on staged ingress',async 
   for(const partition of [one,two])
     assert.equal(partition.sqlite.prepare('SELECT COUNT(*) AS n FROM verifier_reviews').get().n,0);
 });
+
+test('Project and Subproject theme icons and optional colors round-trip through the live project API', async t => {
+  const { write, list, create, category, get } = projectClient(t);
+  const cat=await category({name:'Aerynth Desktop',icon:'monitor',color:'#38BDF8'});
+  const parent=await create({name:'Application Shell',category_id:cat,icon:'monitor',color:'#AB12CD'});
+  let saved=(await get(parent)).body.project;
+  assert.equal(saved.icon,'monitor'); assert.equal(saved.color,'#AB12CD');
+  const child=await create({name:'Native Shell',parent_project_id:parent,icon:'sparkles',color:'#A78BFA'});
+  assert.equal((await get(child)).body.project.color,'#A78BFA');
+  for(const icon of ['brain','workflow','package']) {
+    const current=(await get(child)).body.project;
+    assert.equal((await write({op:'update',id:child,expected_version:current.version,fields:{icon}})).status,200);
+    saved=(await get(child)).body.project;
+    assert.equal(saved.icon,icon); assert.equal(saved.color,'#A78BFA'); assert.equal(saved.parent_project_id,parent);
+  }
+  for(const color of ['red','#123','#12345678','url(x)']) {
+    assert.equal((await write({op:'update',id:child,expected_version:saved.version,fields:{color}})).status,400);
+  }
+  assert.equal((await write({op:'update',id:child,expected_version:saved.version,fields:{color:''}})).status,200);
+  assert.equal((await get(child)).body.project.color,'');
+  assert.equal((await get(parent)).body.project.color,'#AB12CD');
+  assert.equal((await list()).body.categories.find(entry=>entry.id===cat).color,'#38BDF8');
+  assert.equal((await list()).body.categories.find(entry=>entry.id===cat).icon,'monitor');
+});
