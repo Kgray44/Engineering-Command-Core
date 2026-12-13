@@ -77,6 +77,19 @@ function validExistingPullScope(scope) {
 const sameExistingPullScope=(a,b)=>validExistingPullScope(a)&&validExistingPullScope(b)&&
   a.number===b.number&&a.head_sha===b.head_sha&&a.base_sha===b.base_sha&&samePaths(a.paths,b.paths);
 
+function adoptedBindingCurrent(run) {
+  const {adopted_existing_pr:scope,adopted_source:source,task}=run??{};
+  return validExistingPullScope(scope)&&run.pr_number===scope.number&&run.head_sha===scope.head_sha&&
+    task?.authorization==='scoped_independent_verifier'&&task.head_sha===scope.head_sha&&
+    typeof source?.branch==='string'&&source.branch===run.published_branch&&source.branch===task.branch&&
+    isRevision(source.tree_sha)&&source.tree_sha===task.tree_sha&&!run.reviewed_source&&!run.same_pull_advance&&!run.transfer;
+}
+
+const adoptedEvidenceCurrent=(run,evidence)=>adoptedBindingCurrent(run)&&evidence?.pr_number===run.pr_number&&
+  evidence.observed_head===run.head_sha&&evidence.base_sha===run.adopted_existing_pr.base_sha&&
+  evidence.tree_sha===run.adopted_source.tree_sha;
+const adoptedOperations=new Set(['refresh','inspect_logs','merge','verify_landed','stop']);
+
 function configuredVerifierGrant(value) {
   if (typeof value!=='string' || value.length>6400) return null;
   try {
@@ -409,7 +422,7 @@ async function tickDelivery(context) {
     const existingPull=grant?.task_id===task.id?grant.existing_pr:undefined;
     if((existingPull!==undefined&&(!validExistingPullScope(existingPull)||existingPull.head_sha!==task.head_sha||
         task.authorization!=='scoped_independent_verifier'||(run&&!sameExistingPullScope(run.adopted_existing_pr,existingPull))))||
-        (run?.adopted_existing_pr&&!sameExistingPullScope(run.adopted_existing_pr,existingPull)))continue;
+        (run?.adopted_existing_pr&&(!adoptedBindingCurrent(run)||!sameExistingPullScope(run.adopted_existing_pr,existingPull))))continue;
     if(run?.same_pull_lane && run.task?.attempt_id!==task.attempt_id && run.same_pull_advance?.status!=='observed') {
       const stage=run.same_pull_advance?.status==='reserved' ? 'refresh' :
         run.transfer?.kind==='repair_proof' ? (run.transfer.status==='verified'?'queue_repair_advance':
@@ -439,7 +452,7 @@ async function tickDelivery(context) {
     let action=run?nextDeliveryAction({run,settings,capabilities,review:reviewed,now,
       ...(stagedPolicy?{publication:{revision:run.head_sha,tree:run.task.tree_sha}}:{})}):
       settings.auto_pr&&capabilities.pr?{op:'start',task_id:task.id,head_sha:task.head_sha}:null;
-    if (run && !action && settings.auto_ci && access.ci_enabled && run.evidence?.reason==='ci_infrastructure' &&
+    if (run && !run.adopted_existing_pr && !action && settings.auto_ci && access.ci_enabled && run.evidence?.reason==='ci_infrastructure' &&
         !run.merge_attempt && repairsUsed(run)<run.policy.repair_limit) {
       const prior=run.repair_attempts?.at(-1);
       if (unresolvedCI.has(prior?.status)) action={op:'refresh',id:run.id,expected_version:run.version};
@@ -724,9 +737,9 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
       run.pr_number=proof.pr_number;
       run.published_branch=task.branch;
       run.adopted_existing_pr=existingPull;
+      run.adopted_source={branch:task.branch,tree_sha:proof.tree_sha};
       const evidence=await github.inspect({...run,expected_base:existingPull.base_sha});
-      if(evidence.pr_number!==run.pr_number||evidence.base_sha!==existingPull.base_sha||
-          evidence.observed_head!==run.head_sha||evidence.tree_sha!==run.task.tree_sha||evidence.state==='merged'||
+      if(!adoptedEvidenceCurrent(run,evidence)||evidence.state==='merged'||
           ['identity','head_drift','base_drift','permission','repository_or_credential','transport','rate_limited'].includes(evidence.reason)||
           !await automation.guard())
         return errors(409,'The existing pull request identity changed during adoption.');
@@ -755,6 +768,11 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
   if (!deliveryTransferInScope(current)) return errors(403,'Task is outside the automatic delivery scope');
   if (worker && (deliveryWorker !== (current.policy?.approval==='verified_delivery_defaults'))) return errors(403,'Transfer authority does not match the run');
   if (current.version !== action.expected_version) return conflict();
+  // A recorded adoption can be observed or stopped, never retargeted,
+  // republished or moved by generic repair/transfer operations.
+  if(current.adopted_existing_pr&&(action.op!=='stop'&&
+      (!adoptedOperations.has(action.op)||!adoptedBindingCurrent(current))))
+    return errors(409,'Adopted pull request identity is immutable; this operation is not allowed.');
   if(action.op!=='stop'&&isStaged(current.policy?.sequence)&&current.same_pull_advance?.status==='observed'&&
     (current.delivery_generation_advance||
       JSON.parse((await candidateRow(current.task?.id))?.engine??'null')?.delivery_generation_id))
@@ -1350,6 +1368,8 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
       if (current.state !== 'merge_ready' || !canSubmit(current) || unresolvedCI.has(ciRepair?.status) || action.head_sha !== current.head_sha ||
           action.base_sha !== current.evidence?.base_sha) return errors(409, 'Confirm the current eligible head and base');
       applyEvidence(next, await github.inspect({ ...current, expected_base: action.base_sha }));
+      if(current.adopted_existing_pr&&(!adoptedEvidenceCurrent(next,next.evidence)||
+          automation?.tree!==next.adopted_source.tree_sha))return errors(409,'Adopted pull request identity could not be reconfirmed.');
       if (!await sameCandidate()) return errors(409, 'Task acceptance changed during merge confirmation');
       if (next.state !== 'merge_ready' || (!next.evidence.queue_required && !next.evidence.strict_base)) {
         if (next.state === 'merge_ready') {
@@ -1366,10 +1386,11 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
       let response = { status: 'unavailable' };
       const authorizeMerge=current.adopted_existing_pr?async()=>{
         const scope=current.adopted_existing_pr;
-        if(!automation||!sameExistingPullScope(activeVerifierGrant(access,repository,clock())?.existing_pr,scope)||
+        if(!automation||!adoptedEvidenceCurrent(next,next.evidence)||!adoptedBindingCurrent(current)||
+            automation.tree!==next.adopted_source.tree_sha||!sameExistingPullScope(activeVerifierGrant(access,repository,clock())?.existing_pr,scope)||
             action.base_sha!==scope.base_sha||!await sameCandidate())return false;
         const fresh=await github.existingPullSource?.(current.task,scope);
-        return fresh?.pr_number===scope.number&&fresh.tree_sha===current.task.tree_sha&&await sameCandidate();
+        return fresh?.pr_number===next.pr_number&&fresh.tree_sha===next.adopted_source.tree_sha&&await sameCandidate();
       }:sameCandidate;
       if(await authorizeMerge()) {
         response = await github.requestMerge(next.pr_number, next.head_sha, action.method, next.evidence.queue_required, action.base_sha,
@@ -1426,8 +1447,12 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
         return errors(409, 'CI rerun submission is still in progress');
       }
       if (action.op === 'retry') next.stopped = false;
-      applyEvidence(next, await github.inspect(current.same_pull_advance?.status==='observed' ?
-        {...next,expected_base:current.same_pull_advance.base} : next));
+      const evidence=await github.inspect(current.same_pull_advance?.status==='observed' ?
+        {...next,expected_base:current.same_pull_advance.base} : current.adopted_existing_pr ?
+          {...next,expected_base:current.adopted_existing_pr.base_sha} : next);
+      if(current.adopted_existing_pr&&evidence.state==='merge_ready'&&!adoptedEvidenceCurrent(next,evidence))
+        return errors(409,'Adopted pull request identity could not be reconfirmed.');
+      applyEvidence(next,evidence);
       if (ciPolicy?.status === 'armed' && (['merged','merge_ready'].includes(next.state) ||
           stopAutomation.has(next.evidence.reason))) setCIPolicy('disarmed',next.evidence.reason ?? next.state);
       if (reconcileCI() && next.state !== 'merged' && !stopAutomation.has(next.evidence.reason)) next.state = 'repairing';

@@ -1585,15 +1585,20 @@ test('generation advance MCP requires dedicated delivery credentials before GitH
 
 test('exact existing PR adoption records one protected draft and never publishes a duplicate',async t=>{
   const now=Date.now(), tree=sha('f'), session=uuid(), old=new Date(now-120_000).toISOString();
-  let verified=false, observedNumber=5, publications=0, reviewsPending=true;
+  let verified=false, observedNumber=5, publications=0, reviewsPending=true, ready=false, drift=false, merges=0;
   const {call,db}=setup(t,{
     existingPullSource:async(task,binding)=>{
       assert.equal(task.head_sha,head); assert.equal(task.tree_sha,tree);
       assert.equal(binding.number,observedNumber);
       return verified?{pr_number:5,tree_sha:tree}:null;
     },
-    inspect:async run=>({state:'blocked',reason:reviewsPending?'pr_state':'ci_pending',observed_head:head,base_sha:base,
-      tree_sha:tree,pr_number:run.pr_number}),
+    inspect:async run=>({state:ready?'merge_ready':'blocked',reason:ready?undefined:reviewsPending?'pr_state':'ci_pending',
+      strict_base:true,observed_head:head,base_sha:base,tree_sha:tree,pr_number:drift?6:run.pr_number}),
+    requestMerge:async (number,revision,_method,_queue,baseSha,authorize)=>{
+      assert.equal(number,5);assert.equal(revision,head);assert.equal(baseSha,base);
+      assert.equal(await authorize(),true);
+      merges++;return {status:'submitted'};
+    },
     openCandidatePull:async()=>{publications++;throw Error('Must not create a replacement PR');},
   });
   for(const migration of ['0016_projects','0022_verifier','0023_delivery_policy','0024_verifier_operations'])
@@ -1626,6 +1631,15 @@ test('exact existing PR adoption records one protected draft and never publishes
   assert.equal(result.body.run.state,'blocked');
   assert.equal(result.body.run.evidence.reason,'pr_state');
   assert.equal(result.body.run.published_branch,attempt.branch);
+  const adopted=result.body.run;
+  const command=(op,fields={})=>call({op,operation_id:uuid(),id:adopted.id,expected_version:adopted.version,...fields},owner,'live',true,
+    {access:{...access,repair_enabled:true,ci_enabled:true},now});
+  for(const [op,fields] of [['attach',{pr_number:6}],['publish',{head_sha:head}],['arm_repair',{head_sha:head,base_sha:base,paths:['src/fixture.mjs']}],
+      ['review_repair',{decision:'approve',repair_id:uuid(),candidate_sha:sha('e'),tree_sha:tree}],['retry',{}]]) {
+    const blocked=await command(op,fields);
+    assert.equal(blocked.status,409,op);
+    assert.match(blocked.body.error,/Adopted pull request identity/,op);
+  }
   assert.equal(db.prepare('SELECT count(*) AS n FROM integration_runs').get().n,1);
   assert.equal(publications,0);
   const later=now+31_000;
@@ -1638,6 +1652,19 @@ test('exact existing PR adoption records one protected draft and never publishes
   assert.equal(observed.body.step,'refresh','an owner-ready draft resumes under the existing binding');
   assert.equal(observed.body.run.pr_number,5);
   assert.equal(observed.body.run.evidence.reason,'ci_pending');
+  const tickAt=at=>call({op:'delivery_tick',operation_id:uuid()},owner,'live',true,{access,worker:true,deliveryWorker:true,now:at});
+  ready=true; drift=true;
+  assert.equal((await tickAt(now+62_000)).body.step,null,'wrong PR cannot become merge ready');
+  assert.equal(merges,0);
+  drift=false;
+  assert.equal((await tickAt(now+62_000)).body.run.state,'merge_ready');
+  drift=true;
+  assert.equal((await tickAt(now+93_000)).body.step,null,'pre-merge readback refuses a different PR');
+  assert.equal(merges,0);
+  drift=false;
+  verified=false;
+  assert.equal((await tickAt(now+94_000)).body.run.merge_attempt.status,'unavailable');
+  assert.equal(merges,0,'fresh source proof is required immediately before send');
   assert.equal(publications,0);
 });
 
