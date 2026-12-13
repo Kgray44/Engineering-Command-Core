@@ -223,7 +223,7 @@ export async function confirmVerifierCustody({claim,cwd,git='git',custodyTree,on
   } catch(error) {throw Object.assign(error,{verifierStopped:true});}
 }
 
-export async function executeVerifier({claim,cwd,schema,codex='codex',git='git',model,thinking,timeoutMs=20*60_000,signal,windowsIsolation,onEvent=()=>{}}) {
+export async function executeVerifier({claim,cwd,schema,codex='codex',git='git',model,thinking,timeoutMs=20*60_000,signal,windowsIsolation,parentEnv=process.env,onEvent=()=>{}}) {
   if(!Number.isSafeInteger(timeoutMs)||timeoutMs<1000||timeoutMs>40*60_000) throw Error('Verifier time limit out of range');
   if(process.platform==='win32'&&!windowsIsolation) throw Error('An isolated Windows verifier profile is required');
   let tree;
@@ -263,7 +263,7 @@ export async function executeVerifier({claim,cwd,schema,codex='codex',git='git',
       revision:claim.revision,tree,objective:claim.objective,instructions:claim.instructions,criteria:claim.criteria,spec_version:claim.spec_version,
       acceptance:claim.acceptance,prerequisites:claim.prerequisites,addenda:claim.addenda}),
   ].join('\n');
-  const {args,env}=verifierCommand({cwd,schema,model,thinking,windowsIsolation});
+  const {args,env}=verifierCommand({cwd,schema,model,thinking,windowsIsolation,parentEnv});
   const start=Date.now();
   const reserveController=new AbortController();
   const budget=claim.purpose==='completion'?Math.min(timeoutMs,6*60_000):timeoutMs;
@@ -327,12 +327,22 @@ function storageDeferralIdentity(record, scope) {
     claim.ci_source_repair?.revision??null,claim.tree??null]);
 }
 
+const scopedTaskPattern=/^task_[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+export function verifierJournalMatchesTask(record,taskId) {
+  return (taskId===undefined||typeof taskId==='string'&&scopedTaskPattern.test(taskId))&&(!record||
+    (record.scope_task_id===taskId&&(!record.claim||taskId===undefined||record.claim.task_id===taskId)));
+}
+
 // The supervisor must serialize calls per durable store and bind resolveWorkspace to
 // its authorized repository and checkout registry. It must not use model-supplied paths.
 export async function runVerifierCycle({store,transport,resolveWorkspace,execute=executeVerifier,
-  confirmCustody=confirmVerifierCustody,supportsCustody=false,workerId,workerVersion,heartbeatIntervalMs=30_000,storageScope,checkStorage,releaseWorkspace}) {
+  confirmCustody=confirmVerifierCustody,supportsCustody=false,workerId,workerVersion,heartbeatIntervalMs=30_000,storageScope,checkStorage,releaseWorkspace,taskId}) {
   let record=await store.load();
-  const save=async value=>{await store.save(value);record=value;};
+  if(!verifierJournalMatchesTask(record,taskId))return {status:'scope_mismatch'};
+  const save=async value=>{
+    const scoped=taskId===undefined?value:{...value,scope_task_id:taskId};
+    await store.save(scoped);record=scoped;
+  };
   let delivered=0, delivery, heartbeat;
   const worker=workerId?{worker_id:workerId}:{};
   const claimIdentity=()=>({id:record.claim.id,receipt:record.receipt,...worker});
@@ -420,8 +430,10 @@ export async function runVerifierCycle({store,transport,resolveWorkspace,execute
   }
   if(record.phase==='claim') {
     await ping(false);
-    const {claim}=await retryVerifierPoll('claim',()=>transport({op:'claim',receipt:record.receipt,...worker,supports_completion_review:true,
+    const {claim}=await retryVerifierPoll('claim',()=>transport({op:taskId===undefined?'claim':'claim_task',receipt:record.receipt,...worker,supports_completion_review:true,
+      ...(taskId===undefined?{}:{task_id:taskId}),
       ...(supportsCustody?{supports_custody:true,supports_staged_reviews:true,supports_delivery_generations:true}:{})}));
+    if(claim&&taskId!==undefined&&claim.task_id!==taskId)return {status:'scope_mismatch'};
     if(!claim) {
       await save({...record,phase:'idle'});
       return {status:'idle'};

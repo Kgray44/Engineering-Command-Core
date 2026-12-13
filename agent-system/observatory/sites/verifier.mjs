@@ -397,11 +397,20 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
       if (!sameWait(saved)) return fail(409,'The current storage wait changed');
       return saved.storage_wait_bytes!==null ? ok({claim:null,waiting:true}) : ok({claim:claimedReview(saved,repository)});
     }
+    case 'claim_task':
     case 'claim': {
       if (access!=='worker') return fail(403,'Independent verifier worker access required');
       if (!uuid(body.receipt) || (body.worker_id!==undefined&&!isVerifierWorkerId(body.worker_id))) return fail(400,'Stable claim receipt required');
+      const scoped=body.op==='claim_task', taskScope=scoped?body.task_id:undefined;
+      if(scoped&&(!isTaskId(taskScope)||!body.worker_id)||!scoped&&body.task_id!==undefined)
+        return fail(400,'Exact task scope requires the scoped claim operation and a Verifier worker identity');
+      // All mutation phases use the same validated optional task scope. The
+      // repository lease limit and owner authorization remain unchanged.
+      const onlyTask=(column='task_id')=>taskScope===undefined?'':` AND ${column}=?`;
+      const taskArgs=taskScope===undefined?[]:[taskScope];
       function claimBody(row) {
-        return ok({claim:row?.state==='active'&&row.current&&row.lease_until>now&&(!row.worker_id||row.worker_id===body.worker_id) ?
+        return ok({claim:row?.state==='active'&&row.current&&row.lease_until>now&&
+          (taskScope===undefined||row.task_id===taskScope)&&(!row.worker_id||row.worker_id===body.worker_id) ?
           claimedReview(row,repository):null});
       }
       const byReceipt=()=>q(`${select} WHERE ${whereScope} AND receipt=?`,...args,body.receipt).first();
@@ -412,22 +421,22 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
       phase='expired_sweep';
       await q(`UPDATE verifier_reviews SET interrupted_at=?,interruption_reason='lease_expired',updated_at=?
         WHERE ${scope} AND id IN (SELECT id FROM verifier_reviews WHERE ${scope}
-          AND state='active' AND lease_until<=? AND assigned_at IS NOT NULL AND interrupted_at IS NULL AND storage_wait_bytes IS NULL
-          ORDER BY lease_until,id LIMIT 16)`,now,now,...args,...args,now).run();
+          AND state='active' AND lease_until<=? AND assigned_at IS NOT NULL AND interrupted_at IS NULL AND storage_wait_bytes IS NULL${onlyTask()}
+          ORDER BY lease_until,id LIMIT 16)`,now,now,...args,...args,now,...taskArgs).run();
       // A stopped/expired native review gets at most one fresh, independently
       // leased successor. Keep the original receipt and events as evidence.
       phase='recovery_list';
       const {results:recoverable}=await q(`${select} WHERE ${whereScope} AND v.state='active'
         AND v.policy_id IS NOT NULL AND v.diagnostic_request_id IS NULL AND v.cancelled_at IS NULL
         AND v.report_digest IS NULL AND v.lease_until<=? AND v.interrupted_at IS NOT NULL
-        AND v.interruption_reason IN ('execution_stopped','lease_expired')
+        AND v.interruption_reason IN ('execution_stopped','lease_expired')${onlyTask('v.task_id')}
         AND json_extract(v.snapshot,'$.recovery_of') IS NULL AND ${sourceCurrent}
         AND EXISTS (SELECT 1 FROM verifier_policies p WHERE p.owner_id=v.owner_id AND p.namespace=v.namespace
           AND p.repository=v.repository AND p.task_id=v.task_id AND p.id=v.policy_id AND p.expires_at>?)
         AND NOT EXISTS (SELECT 1 FROM verifier_reviews successor WHERE successor.owner_id=v.owner_id
           AND successor.namespace=v.namespace AND successor.repository=v.repository
           AND json_extract(successor.snapshot,'$.recovery_of')=v.id)
-        ORDER BY v.updated_at,v.id LIMIT 4`,...args,now,now).all();
+        ORDER BY v.updated_at,v.id LIMIT 4`,...args,now,...taskArgs,now).all();
       phase='recovery_enqueue';
       for (const prior of recoverable) {
         const snapshot=JSON.stringify({...JSON.parse(prior.snapshot),recovery_of:prior.id,
@@ -446,11 +455,11 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
       if(taskValidate) {
         phase='repair_list';
         const {results:repairs}=await q(`${select} WHERE ${whereScope} AND state='repair-required'
-          AND policy_id IS NOT NULL AND ${sourceCurrent}
+          AND policy_id IS NOT NULL AND ${sourceCurrent}${onlyTask('v.task_id')}
           AND EXISTS (SELECT 1 FROM verifier_policies p WHERE p.owner_id=v.owner_id AND p.namespace=v.namespace
             AND p.repository=v.repository AND p.task_id=v.task_id AND p.id=v.policy_id AND p.expires_at>?
             AND json_extract(p.configuration,'$.max_repairs')>0)
-          ORDER BY COALESCE(repair_checked_at,0),updated_at,id LIMIT 8`,...args,now).all();
+          ORDER BY COALESCE(repair_checked_at,0),updated_at,id LIMIT 8`,...args,...taskArgs,now).all();
         phase='repair_continue';
         for(const repair of repairs) {
           const snapshot=JSON.parse(repair.snapshot);
@@ -487,7 +496,7 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
               WHEN 'completion_first' THEN 'completion' ELSE 'custody' END
             ELSE 'full' END AS purpose
         FROM verifier_policies k JOIN proposals p ON p.owner_id=k.owner_id AND p.namespace=k.namespace AND p.task_id=k.task_id
-        WHERE k.owner_id=? AND k.namespace=? AND k.repository=? AND k.expires_at>?
+        WHERE k.owner_id=? AND k.namespace=? AND k.repository=? AND k.expires_at>?${onlyTask('k.task_id')}
           AND json_extract(p.engine,'$.state')='verifying'
           AND (COALESCE(json_extract(k.configuration,'$.delivery_sequence'),'legacy')<>'pr_first' OR k.task_id=?)
       )
@@ -496,7 +505,7 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
         AND v.repository=e.repository AND v.task_id=e.task_id AND v.task_version=e.version AND v.policy_id=e.policy_id
         AND ${reviewPurposeSQL('v')}=e.purpose)
       ORDER BY e.created_at,e.task_id LIMIT 8`;
-      const {results:eligible}=await q(eligibleSql,...args,now,prGrant?.task_id??null).all();
+      const {results:eligible}=await q(eligibleSql,...args,now,...taskArgs,prGrant?.task_id??null).all();
       phase='eligible_enroll';
       for(const item of eligible) {
         const attempt=JSON.parse(item.engine).attempts.at(-1);
@@ -513,14 +522,14 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
           AND r.repository=v.repository AND r.receipt=?)
         AND id=(SELECT q.id FROM verifier_reviews q JOIN proposals p ON p.owner_id=q.owner_id
           AND p.namespace=q.namespace AND p.task_id=q.task_id AND p.version=q.task_version
-          WHERE q.owner_id=v.owner_id AND q.namespace=v.namespace AND q.repository=v.repository AND q.state='queued' AND q.cancelled_at IS NULL
+          WHERE q.owner_id=v.owner_id AND q.namespace=v.namespace AND q.repository=v.repository AND q.state='queued' AND q.cancelled_at IS NULL${onlyTask('q.task_id')}
           AND (${reviewPurposeSQL('q')}<>'custody' OR (?=1 AND q.task_id=?))
           AND (${reviewPurposeSQL('q')}<>'completion' OR ?=1)
           AND (json_type(q.snapshot,'$.published_binding') IS NULL OR ?=1)
           AND (json_extract(q.snapshot,'$.delivery_generation_id') IS NULL OR (?=1 AND q.task_id=?))
           AND (q.policy_id IS NULL OR EXISTS (SELECT 1 FROM verifier_policies k WHERE k.owner_id=q.owner_id
             AND k.namespace=q.namespace AND k.repository=q.repository AND k.task_id=q.task_id AND k.id=q.policy_id AND k.expires_at>?))
-          ORDER BY q.updated_at,q.id LIMIT 1)`,body.receipt,body.worker_id??null,now,now+leaseMs,now+leaseMs,now,...args,now,body.receipt,
+          ORDER BY q.updated_at,q.id LIMIT 1)`,body.receipt,body.worker_id??null,now,now+leaseMs,now+leaseMs,now,...args,now,body.receipt,...taskArgs,
         body.supports_custody===true&&body.worker_id?1:0,prGrant?.task_id??null,
         body.supports_completion_review===true&&body.worker_id?1:0,body.supports_staged_reviews===true&&body.worker_id?1:0,
         body.supports_delivery_generations===true&&body.worker_id?1:0,prGrant?.task_id??null,now).run();
@@ -529,7 +538,7 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
       } catch(error) {
         const failure=claimStorageFailure(error,phase);
         if (phase==='eligible_list'&&failure.body.storage_class==='unclassified'&&
-            body.diagnose_eligible_storage===true&&body.worker_id&&prGrant) {
+            body.diagnose_eligible_storage===true&&body.worker_id&&prGrant&&taskScope===undefined) {
           failure.body.probe_phase=await diagnoseEligibleStorage(q,args,now,eligibleSql,prGrant.task_id);
         }
         return failure;
