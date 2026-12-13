@@ -1,0 +1,7 @@
+# Adopting an already-published task PR
+
+The exact independent delivery grant can opt into an **existing PR only** by supplying `existing_pr: { number, head_sha, base_sha, paths }` in place of lane and publication settings. This is a single-Task, exact-spec, finite grant. It does not confer the GitHub publisher or merger role and is not a way to move a branch. The Task must have a full independent pass at its exact current attempt, candidate, tree, and specification.
+
+ECC verifies the named open, non-fork PR already points at the matching task branch and independently reviewed tree. The branch must already have active immutable (no update or deletion), no-bypass repository protection. The exact protected main base and bounded, linear GitHub ancestry must match. Both aggregate and per-commit changes must stay inside approved ordinary source paths; workflow, infrastructure, and credential paths stay ineligible. A draft is recorded but remains blocked until the normal ready-for-review requirements are met. The existing protected merge and post-merge verification are unchanged; ECC rechecks the exact branch and path evidence before a merge send.
+
+A missing PR, ref, rule, proof, permission or scope mismatch never falls back to opening a new PR. When an adopted attempt is superseded, preserve its recorded binding. Advancing that PR to a new revision is deliberately a separate authorization, not a consequence of adopting it. Legacy unprotected or workflow-changing PRs are not qualified for this operation.

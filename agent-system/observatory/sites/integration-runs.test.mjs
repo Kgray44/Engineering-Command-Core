@@ -1582,3 +1582,98 @@ test('generation advance MCP requires dedicated delivery credentials before GitH
     OBSERVATORY_AUTOMATIC_DELIVERY_OWNER_ID:owner,OBSERVATORY_AUTOMATIC_DELIVERY_SINCE:new Date(0).toISOString()});
   assert.equal((await call(owner,deliveryKey)).status,503,'dedicated role passes the gate but still needs authenticated Checks access');
 });
+
+test('exact existing PR adoption records one protected draft and never publishes a duplicate',async t=>{
+  const now=Date.now(), tree=sha('f'), session=uuid(), old=new Date(now-120_000).toISOString();
+  let verified=false, observedNumber=5, publications=0, reviewsPending=true;
+  const {call,db}=setup(t,{
+    existingPullSource:async(task,binding)=>{
+      assert.equal(task.head_sha,head); assert.equal(task.tree_sha,tree);
+      assert.equal(binding.number,observedNumber);
+      return verified?{pr_number:5,tree_sha:tree}:null;
+    },
+    inspect:async run=>({state:'blocked',reason:reviewsPending?'pr_state':'ci_pending',observed_head:head,base_sha:base,
+      tree_sha:tree,pr_number:run.pr_number}),
+    openCandidatePull:async()=>{publications++;throw Error('Must not create a replacement PR');},
+  });
+  for(const migration of ['0016_projects','0022_verifier','0023_delivery_policy','0024_verifier_operations'])
+    db.exec(readFileSync(new URL('./drizzle/'+migration+'.sql',import.meta.url),'utf8'));
+  const {id,attempt}=acceptedRow(db);
+  const engine={state:'verifying',attempts:[{...attempt,executor:'codex',state:'verifying',session_id:session,finished_at:old}],event:{operation_id:uuid()}};
+  db.prepare('UPDATE proposals SET record=?,engine=?,version=2 WHERE task_id=?').run(
+    JSON.stringify({id,repository:repo.full_name,owner_acceptance:'not_reviewed'}),JSON.stringify(engine),id);
+  const grant={task_id:id,repository:repo.full_name,spec_version:1,expires_at:now+120_000,
+    existing_pr:{number:5,head_sha:head,base_sha:base,paths:['src/fixture.mjs']}};
+  const access={publish_enabled:true,merge_enabled:true,automatic_delivery_enabled:true,automatic_delivery_since:new Date(0).toISOString(),
+    automatic_delivery_tasks:[id],automatic_delivery_verifier_grant:grant};
+  const tick=()=>call({op:'delivery_tick',operation_id:uuid()},owner,'live',true,{access,worker:true,deliveryWorker:true,now});
+  assert.equal((await tick()).body.step,null,'no independent verdict');
+  const proof={base_revision:base,spec_version:1,revision:head,implementation_session:session};
+  db.prepare('INSERT INTO verifier_reviews (owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,state,snapshot,report,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)')
+    .run(owner,'live',repo.full_name,uuid(),id,2,attempt.id,head,'passed',JSON.stringify(proof),JSON.stringify({outcome:'passed',session_id:uuid(),tree}),now);
+  assert.equal((await tick()).body.step,null,'no exact protected GitHub proof');
+  assert.equal(db.prepare('SELECT count(*) AS n FROM integration_runs').get().n,0);
+  verified=true;
+  grant.existing_pr.head_sha=sha('e');
+  assert.equal((await tick()).body.step,null,'scope must stay on the exact head');
+  grant.existing_pr.head_sha=head;
+  grant.existing_pr.number=observedNumber=6;
+  assert.equal((await tick()).body.step,null,'proof must match the named PR');
+  grant.existing_pr.number=observedNumber=5;
+  const result=await tick();
+  assert.equal(result.body.step,'start');
+  assert.equal(result.body.run.pr_number,5);
+  assert.equal(result.body.run.state,'blocked');
+  assert.equal(result.body.run.evidence.reason,'pr_state');
+  assert.equal(result.body.run.published_branch,attempt.branch);
+  assert.equal(db.prepare('SELECT count(*) AS n FROM integration_runs').get().n,1);
+  assert.equal(publications,0);
+  const later=now+31_000;
+  const laterTick=()=>call({op:'delivery_tick',operation_id:uuid()},owner,'live',true,{access,worker:true,deliveryWorker:true,now:later});
+  grant.existing_pr.number=6;
+  assert.equal((await laterTick()).body.step,null,'a changed grant cannot refresh or merge the retained PR');
+  grant.existing_pr.number=5;
+  reviewsPending=false;
+  const observed=await laterTick();
+  assert.equal(observed.body.step,'refresh','an owner-ready draft resumes under the existing binding');
+  assert.equal(observed.body.run.pr_number,5);
+  assert.equal(observed.body.run.evidence.reason,'ci_pending');
+  assert.equal(publications,0);
+});
+
+test('existing PR readback requires frozen branch rules and complete allowlisted ancestry',async()=>{
+  const branch='codex/aads-task-'+uuid(), tree=sha('f'), child=sha('d');
+  const record={head_sha:head,parent_sha:child,tree_sha:tree,branch};
+  const scope={number:5,head_sha:head,base_sha:base,paths:['src/fixture.mjs']};
+  let rules=true, extraFile=false, transientPath=false, moved=false, requestWrites=0;
+  const g=githubIntegration(async (url,init)=>{
+    if(init?.method&&init.method!=='GET')requestWrites++;
+    const p=new URL(url).pathname.replace('/repos/'+repo.full_name,'');
+    if(p.startsWith('/rules/branches/'))return Response.json(rules?['update','deletion'].map(type=>({type,ruleset_id:77,ruleset_source_type:'Repository',ruleset_source:repo.full_name})):[]);
+    if(p==='/rulesets/77')return Response.json({id:77,enforcement:'active',bypass_actors:[]});
+    if(p.startsWith('/git/ref/heads/'))return Response.json({ref:'refs/heads/'+branch,object:{type:'commit',sha:head}});
+    if(p==='/git/commits/'+head)return Response.json({sha:head,parents:[{sha:child}],tree:{sha:tree}});
+    if(p==='/pulls')return Response.json([{number:5,state:'open',head:{ref:branch,sha:moved?sha('e'):head,repo},base:{ref:'main',repo}}]);
+    if(p==='/commits/'+child||p==='/commits/'+head) {
+      const older=p.endsWith(child);
+      return Response.json({sha:older?child:head,parents:[{sha:older?base:child}],files:[
+        {filename:older&&transientPath?'.github/workflows/transient.yml':'src/fixture.mjs',status:'modified'}]});
+    }
+    if(p==='/compare/'+base+'...'+head)return Response.json({status:'ahead',behind_by:0,ahead_by:2,total_commits:2,
+      base_commit:{sha:base},merge_base_commit:{sha:base},commits:[{sha:child,parents:[{sha:base}]},{sha:head,parents:[{sha:child}]}],
+      files:[{filename:'src/fixture.mjs',status:'modified'},...(extraFile?[{filename:'.github/workflows/intrusive.yml',status:'added'}]:[])]});
+    throw Error('Unexpected GitHub request '+p);
+  },'read-token',null,'publish-token',repo.full_name);
+  assert.equal((await g.existingPullSource(record,scope))?.pr_number,5);
+  assert.equal(await g.existingPullSource(record,{...scope,number:6}),null);
+  assert.equal(await g.existingPullSource(record,{...scope,paths:['.github/workflows/intrusive.yml']}),null);
+  rules=false;
+  assert.equal(await g.existingPullSource(record,scope),null);
+  rules=true; extraFile=true;
+  assert.equal(await g.existingPullSource(record,scope),null);
+  extraFile=false; transientPath=true;
+  assert.equal(await g.existingPullSource(record,scope),null);
+  transientPath=false; moved=true;
+  assert.equal(await g.existingPullSource(record,scope),null);
+  assert.equal(requestWrites,0);
+});
