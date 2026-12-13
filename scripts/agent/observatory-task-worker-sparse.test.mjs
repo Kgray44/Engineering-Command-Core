@@ -249,3 +249,46 @@ test('candidate handoff reports typed storage and the exact Git step without lea
   assert.equal(readback.failure.failure_kind,'verification');
   assert.match(readback.failure.failure,/without a new revision/i);
 });
+
+test('only a clean pinned continuation renews an expired owned VoyageWright worktree', async () => {
+  const { prepareRetainedVoyagewrightCheckout } = await import('./observatory-task-worker.mjs');
+  const temp=mkdtempSync(join(tmpdir(),'ecc-retained-lease-'));
+  const git=(cwd,...args)=>execFileSync('git',args,{cwd,encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
+  try {
+    const canonical=join(temp,'canonical'), workspace=join(temp,'retained'), registry=join(temp,'registry.json');
+    mkdirSync(canonical);
+    git(canonical,'init','-q'); git(canonical,'config','user.name','Fixture'); git(canonical,'config','user.email','fixture@example.invalid');
+    const repository='Kgray44/treasurehuntSoT';
+    git(canonical,'remote','add','origin',`https://github.com/${repository}.git`);
+    writeFileSync(join(canonical,'payload'),'fixture\n'); git(canonical,'add','payload'); git(canonical,'commit','-qm','fixture');
+    const task={id:'task_12345678-1234-4234-8234-123456789abc',repository};
+    const branch='codex/aads-task-'+task.id.slice(5), revision=git(canonical,'rev-parse','HEAD');
+    git(canonical,'worktree','add','-qb',branch,workspace);
+    const row={id:'exact-lease',token:'owned-fixture',path:workspace,task:task.id,kind:'worktree',branch,head:revision,
+      state:'HELD',outcome:'expired',lease:{expiresAt:1},processOwners:[]};
+    const save=(record=row)=>writeFileSync(registry,JSON.stringify({config:{repository,commonDir:join(canonical,'.git')},records:[record]}));
+    save(); writeFileSync(join(workspace,'.voyagewright-workspace.json'),JSON.stringify(row));
+    const attempt={revision,resume_session_id:'retained-session',resume_requires_clean:true};
+    let renewals=0;
+    const renew=async id=>{assert.equal(id,row.id); renewals++; save({...row,state:'ACTIVE',outcome:null,lease:{expiresAt:Date.now()+3600000}});};
+    const input={workspace,registry,task,attempt,branch,renew};
+    await assert.rejects(prepareRetainedVoyagewrightCheckout({...input,attempt:{revision}}),/lease|custody/i);
+    await assert.rejects(prepareRetainedVoyagewrightCheckout({...input,attempt:{...attempt,revision:'0'.repeat(40)}}));
+    save({...row,retirement:{phase:'started'}});
+    await assert.rejects(prepareRetainedVoyagewrightCheckout(input));
+    save(); writeFileSync(join(workspace,'payload'),'unexpected changes\n');
+    await assert.rejects(prepareRetainedVoyagewrightCheckout(input));
+    assert.equal(renewals,0);
+    git(workspace,'restore','payload');
+    await prepareRetainedVoyagewrightCheckout(input);
+    await prepareRetainedVoyagewrightCheckout(input);
+    assert.equal(renewals,1);
+    save({...row,state:'ACTIVE',outcome:null});
+    await prepareRetainedVoyagewrightCheckout(input);
+    assert.equal(renewals,2);
+    save();
+    await assert.rejects(prepareRetainedVoyagewrightCheckout({...input,renew:async()=>
+      save({...row,token:'unexpected',state:'ACTIVE',outcome:null,lease:{expiresAt:Date.now()+3600000}})}), /did not match/);
+    assert.equal(git(workspace,'rev-parse','HEAD'),revision);
+  } finally { rmSync(temp,{recursive:true,force:true}); }
+});
