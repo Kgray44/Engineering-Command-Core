@@ -292,3 +292,77 @@ test('only a clean pinned continuation renews an expired owned VoyageWright work
     assert.equal(git(workspace,'rev-parse','HEAD'),revision);
   } finally { rmSync(temp,{recursive:true,force:true}); }
 });
+
+test('VoyageWright lifecycle stops before reserving a partial Git tree rather than fetching unseen blobs', async () => {
+  const { provisionVoyagewrightLifecycle, checkoutDiagnostic } = await import('./observatory-task-worker.mjs');
+  const { validCheckoutDiagnostic } = await import('../../agent-system/observatory/checkout-diagnostic.mjs');
+  const temp = mkdtempSync(join(tmpdir(), 'ecc-voyage-no-lazy-'));
+  try {
+    const source=join(temp,'source'), canonical=join(temp,'canonical'), root=join(temp,'tasks');
+    mkdirSync(source); mkdirSync(root);
+    const git=(cwd,...args)=>execFileSync('git',args,{cwd,encoding:'utf8',stdio:['ignore','pipe','pipe']}).trim();
+    git(source,'init','-qb','main'); git(source,'config','user.name','Fixture');
+    git(source,'config','user.email','fixture@example.invalid');
+    git(source,'config','uploadpack.allowFilter','true');
+    mkdirSync(join(source,'excluded'));
+    writeFileSync(join(source,'excluded','asset.txt'),'unhydrated payload\n');
+    writeFileSync(join(source,'root.txt'),'source metadata only\n');
+    git(source,'add','-A'); git(source,'commit','-qm','fixture approved main');
+    const revision=git(source,'rev-parse','HEAD');
+    git(temp,'clone','--no-checkout','--filter=blob:none',pathToFileURL(source).href,canonical);
+    // The root file (in every sparse checkout) is present; only the excluded
+    // asset remains unbudgeted. The full-tree lifecycle sizing still needs it.
+    assert.equal(git(canonical,'show','HEAD:root.txt'),'source metadata only');
+    const before=git(canonical,'count-objects','-v');
+    const repository='Kgray44/treasurehuntSoT';
+    git(canonical,'remote','set-url','origin','https://github.com/'+repository+'.git');
+    const registry=join(temp,'registry.json'), cli=join(temp,'unexpected-create.mjs'), marker=join(temp,'create-ran');
+    writeFileSync(registry,JSON.stringify({config:{canonical,repository},records:[]}));
+    writeFileSync(cli,"import {writeFileSync} from 'node:fs';writeFileSync("+JSON.stringify(marker)+",'unexpected');process.exitCode=3;");
+    const stages=[];
+    await assert.rejects(provisionVoyagewrightLifecycle({root,registry,cli,
+      task:{id:'task_12345678-1234-4234-8234-123456789abc',repository}, attempt:{revision},
+      sparseDirectories:['src'],peakBytes:268435456,signal:new AbortController().signal,
+      observe:(name,action)=>{stages.push(name);return action();},
+    }), error=>{
+      assert.equal(error.category,'incomplete_cache');
+      assert.equal(error.retryable,false);
+      assert.match(error.message,/without fetch|local blob closure/i);
+      assert.equal(validCheckoutDiagnostic(checkoutDiagnostic(error,0)),true);
+      return true;
+    });
+    assert.notEqual(stages.indexOf('checkout_blob_closure'),-1);
+    assert.equal(stages.includes('checkout_materialization'),false);
+    assert.equal(existsSync(marker),false);
+    assert.equal(git(canonical,'count-objects','-v'),before);
+
+    const complete=join(temp,'complete');
+    git(temp,'clone','--no-checkout','--no-local',pathToFileURL(source).href,complete);
+    git(complete,'remote','set-url','origin','https://github.com/'+repository+'.git');
+    const commonDir=join(complete,'.git'), task={id:'task_12345678-1234-4234-8234-123456789abc',repository};
+    writeFileSync(registry,JSON.stringify({config:{canonical:complete,commonDir,repository},records:[]}));
+    writeFileSync(cli,[
+      "import assert from 'node:assert/strict';",
+      "import {readFileSync,writeFileSync} from 'node:fs';",
+      "import {join} from 'node:path';",
+      "import {execFileSync} from 'node:child_process';",
+      "const settings=process.argv.slice(2); const opt=k=>settings[settings.indexOf(k)+1];",
+      "assert.equal(process.env.GIT_NO_LAZY_FETCH,'1');",
+      "assert.equal(process.env.GIT_ALLOW_PROTOCOL??'','');",
+      "const registry=join(opt('--state'),'registry.json'); const data=JSON.parse(readFileSync(registry));",
+      "const path=opt('--path'); const branch=opt('--branch');",
+      "execFileSync('git',['-C',data.config.canonical,'worktree','add','-qb',branch,path,'refs/remotes/origin/main']);",
+      "const entry={path,branch,task:opt('--task'),kind:'worktree',state:'ACTIVE',id:'example',token:'fixture-owned'};",
+      "data.records.push(entry); writeFileSync(registry,JSON.stringify(data));",
+      "writeFileSync(join(path,'.voyagewright-workspace.json'),JSON.stringify(entry));",
+    ].join('\n'));
+    const completedStages=[];
+    const prepared=await provisionVoyagewrightLifecycle({root,registry,cli,task,attempt:{revision},
+      sparseDirectories:['src'],peakBytes:268435456,signal:new AbortController().signal,
+      observe:(name,action)=>{completedStages.push(name);return action();},
+    });
+    assert.deepEqual(completedStages,['checkout_blob_closure','checkout_materialization']);
+    assert.equal(prepared.workspace,join(root,task.id));
+    assert.equal(git(prepared.workspace,'rev-parse','HEAD'),revision);
+  } finally { rmSync(temp,{recursive:true,force:true}); }
+});
