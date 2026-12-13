@@ -133,7 +133,8 @@ export function nextDeliveryAction({run,settings,capabilities,review,publication
     return step('merge',{head_sha:run.head_sha,base_sha:run.evidence.base_sha,method:'squash'});
   }
   if (settings.auto_ci && (run.state==='checking'||run.state==='awaiting_pr'||
-      ['ci_pending','missing_checks','transport','rate_limited'].includes(run.evidence?.reason)))
+      ['ci_pending','missing_checks','transport','rate_limited'].includes(run.evidence?.reason)||
+      (run.adopted_existing_pr&&run.evidence?.reason==='pr_state')))
     return step('refresh');
   return null;
 }
