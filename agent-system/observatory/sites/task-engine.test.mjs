@@ -1744,7 +1744,7 @@ test('the native worker starts a fifth real App Server process using authenticat
     if(processHandle?.connected) processHandle.send('stop');
     if(closed) {
       const stopped=await Promise.race([closed.then(()=>true),sleep(5500,undefined,{ref:false}).then(()=>false)]);
-      if(!stopped){processHandle.kill();await closed;}
+      if(!stopped){processHandle.kill('SIGKILL');await closed;}
     }
     await stage.close();
     partition.sqlite.close();
@@ -1808,7 +1808,7 @@ test('the native worker starts a fifth real App Server process using authenticat
       return fetcher(${JSON.stringify(stage.origin)}+url.pathname,{...options,
         headers:{...options.headers,'x-fixture-ingress':${JSON.stringify(stage.proof)}}});
     };
-    process.on('message', message=>{if(message==='stop')process.emit('SIGINT');});
+    process.on('message', message=>{if(message==='stop'){process.emit('SIGINT');process.disconnect();}});
   `);
   await writeFile(config,JSON.stringify({repository:applicationRepository,application_id:applicationId,
     connector_namespace:'engineering_command_core_stage',worker_mcp_url:'https://ecc-fixture.invalid/worker/mcp',
