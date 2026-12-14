@@ -1,3 +1,4 @@
+import {readNativeDeliveryInventory} from './ecc-delivery-native-inventory.mjs';
 import {freezeGenerationProof,transferGenerationAdvance} from './ecc-generation-delivery.mjs';
 import { randomUUID } from 'node:crypto';
 import { realpath, stat, statfs } from 'node:fs/promises';
@@ -11,9 +12,10 @@ const sites=Object.freeze({
 });
 const application=process.argv[2];
 const flags=process.argv.slice(3);
-if (!Object.hasOwn(sites,application)||flags.some(value=>!['--once','--qualify-leases'].includes(value))||
-    (flags.includes('--qualify-leases')&&application!=='voyagewright')) throw Error('Specify a known delivery application');
-const qualify=flags.includes('--qualify-leases');
+if (!Object.hasOwn(sites,application)||flags.some(value=>!['--once','--qualify-leases','--preflight-inventory'].includes(value))||
+    (flags.includes('--qualify-leases')&&application!=='voyagewright')||
+    (flags.includes('--preflight-inventory')&&!flags.includes('--qualify-leases'))) throw Error('Specify a known delivery application');
+const qualify=flags.includes('--qualify-leases'), preflight=flags.includes('--preflight-inventory');
 const {url,repository}=sites[application];
 const token=process.env.ECC_DELIVERY_SITE_TOKEN;
 const credential=process.env.ECC_DELIVERY_WORKER_KEY;
@@ -47,6 +49,10 @@ if(!qualify&&verifierCustodyRoot) {
       overlaps(verifierCustodyRoot,gitBin))
     throw Error('Verifier custody must use a separate trusted VoyageWright root');
 }
+const inventoryScratchRoot=process.env.ECC_DELIVERY_INVENTORY_SCRATCH_ROOT;
+const inventoryGit=process.env.ECC_DELIVERY_TRUSTED_GIT;
+if(preflight&&![inventoryScratchRoot,inventoryGit,verifierCustodyRoot].every(path=>typeof path==='string'&&isAbsolute(path)))
+  throw Error('Native inventory requires separate trusted custody and scratch roots and Git executable');
 const generationTask=qualify?null:process.env.ECC_DELIVERY_GENERATION_TASK;
 if(generationTask&&(!root||!/^task_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(generationTask)))
   throw Error('Generation delivery needs a configured transfer host and exact Task');
@@ -103,7 +109,26 @@ while (!signal.aborted) {
         if(qualify) {
       const data=await rpc('delivery_lease_tick');
       if(data.mode!=='qualification_only')throw Error('Lease qualification mode was not confirmed');
-      console.log(JSON.stringify({application,mode:data.mode,capacity:data.capacity,active:data.active}));
+      let inventories=0;
+      if(preflight) {
+        const observed=await rpc('delivery_lease_inventory_preflight');
+        if(observed.mode!=='qualification_only'||!Array.isArray(observed.candidates)||observed.candidates.length>10)
+          throw Error('Invalid native inventory qualification queue');
+        for(const candidate of observed.candidates) {
+          if(signal.aborted)break;
+          let inventory;
+          try {
+            inventory=await readNativeDeliveryInventory({candidate,custodyRoot:verifierCustodyRoot,scratchRoot:inventoryScratchRoot,
+              gitBin:inventoryGit,signal});
+          } catch { continue; } // Missing/changed local custody is not an assessment or publication decision.
+          try {
+            const stored=await rpc('delivery_lease_inventory',inventory);
+            if(stored.mode==='qualification_only'&&stored.receipt?.task_id===candidate.task_id&&
+              stored.receipt?.tree===candidate.tree&&stored.receipt?.revision===candidate.revision)inventories++;
+          } catch(error) { if(![400,409].includes(error.status))throw error; }
+        }
+      }
+      console.log(JSON.stringify({application,mode:data.mode,capacity:data.capacity,active:data.active,...(preflight?{inventories}:{})}));
       if(flags.includes('--once'))break;
       await sleep(30_000,undefined,{signal}).catch(()=>{});
       continue;

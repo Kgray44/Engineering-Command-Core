@@ -28,6 +28,7 @@ test('trusted VoyageWright ingress leases canonical candidates without requestin
     const timestamp=new Date(now+i).toISOString();
     const engine={state,event:{operation_id:crypto.randomUUID()},attempts:[{id:'attempt_'+crypto.randomUUID(),
       state,executor:'codex',revision:'b'.repeat(40),candidate_revision:i.toString(16).padStart(40,'0'),
+      branch:i===8?'codex/old-draft':'codex/aads-task-'+id.slice(5),session_id:crypto.randomUUID(),
       finished_at:new Date(finishedAt).toISOString(),spec_version:1}]};
     one.sqlite.prepare('INSERT INTO proposals(owner_id,namespace,task_id,created_at,record,version,engine) VALUES(?,?,?,?,?,?,?)')
       .run(owner,'live',id,timestamp,JSON.stringify({id,repository:repo,owner_acceptance:'not_reviewed'}),version,JSON.stringify(engine));
@@ -77,6 +78,27 @@ test('trusted VoyageWright ingress leases canonical candidates without requestin
   const inventory={op:'delivery_lease_inventory',operation_id,task_id:candidates[0],...bindingFor(candidates[0]),
     tree:'e'.repeat(40),raw_inventory:raw('src/app/file.ts')};
   const read={op:'delivery_lease_inventory_get',task_id:candidates[0]};
+  const preflight={op:'delivery_lease_inventory_preflight'};
+  assert.deepEqual((await tick({extra:preflight})).candidates,[]);
+  assert.equal((await tick({extra:inventory})).status,409,'native input cannot supply the independent tree');
+  const seed=(id,tree='e'.repeat(40))=>{
+    const lease=bindingFor(id);
+    const engine=JSON.parse(one.sqlite.prepare('SELECT engine FROM proposals WHERE task_id=?').get(id).engine);
+    one.sqlite.prepare(`INSERT INTO verifier_reviews(owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,policy_id,state,snapshot,report,report_digest,updated_at)
+      VALUES(?,?,?,?,?,?,?,?,?,'passed',?,?,?,?)`).run(owner,'live',app.repository,crypto.randomUUID(),id,lease.task_version,lease.attempt_id,lease.revision,crypto.randomUUID(),
+        JSON.stringify({purpose:'custody',base_revision:lease.base_revision,spec_version:lease.spec_version,
+          revision:lease.revision,branch:engine.attempts.at(-1).branch,
+          implementation_session:engine.attempts.at(-1).session_id}),JSON.stringify({outcome:'custody-sealed',tree}),'a'.repeat(64),now);
+  };
+  for(const id of candidates.slice(0,3))seed(id);
+  seed(candidates[3]);seed(candidates[3],'f'.repeat(40));
+  seed(candidates[4]);
+
+  assert.equal((await tick({key:'1',extra:preflight})).status,403);
+  assert.equal((await tick({extra:{...preflight,task_id:candidates[0]}})).status,400);
+  const eligible=(await tick({extra:preflight})).candidates;
+  assert.deepEqual(eligible.map(x=>x.task_id),candidates.slice(0,3));
+  assert.deepEqual(eligible[0],{...bindingFor(candidates[0]),task_id:candidates[0],repository:app.repository,tree:'e'.repeat(40)});
   assert.equal((await tick({key:'1',extra:inventory})).status,403);
   assert.equal((await tick({key:'3',extra:inventory})).status,403);
   assert.equal((await tick({appIndex:1,key:'6',extra:inventory})).status,403);
@@ -85,6 +107,7 @@ test('trusted VoyageWright ingress leases canonical candidates without requestin
   assert.equal((await tick({extra:{...inventory,revision:'f'.repeat(40)}})).status,409);
   const saved=await tick({extra:inventory});
   assert.equal(saved.status,201);
+  assert.deepEqual((await tick({extra:preflight})).candidates.map(x=>x.task_id),candidates.slice(1,3));
   assert.deepEqual(saved.receipt.paths,['src/app/file.ts']);
   assert.equal(saved.receipt.revision,'4'.padStart(40,'0'));
   assert.equal(Object.hasOwn(saved.receipt,'raw_inventory'),false);
