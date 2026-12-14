@@ -14,7 +14,7 @@ export const workspaceNavigation = [
   ]],
   ['Operations', [
     ['operations', 'Execution', Radio], ['activity', 'Activity', Activity], ['verifier', 'The Verifier', ShieldCheck],
-    ['merge', 'Merge Workspace', GitPullRequest],
+    ['merge', 'Merge Workspace', GitPullRequest], ['system', 'System status', Radio],
   ]],
   ['Repository', [['pulls', 'Pull requests', GitPullRequest], ['runs', 'CI runs', Workflow], ['changelog', 'Release notes', ListTodo]]],
   ['Intelligence', [['analytics', 'Engineering analytics', BarChart3], ['memory', 'Engineering Memory', Layers3]]],

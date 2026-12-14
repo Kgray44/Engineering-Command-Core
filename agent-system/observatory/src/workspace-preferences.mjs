@@ -1,3 +1,5 @@
+import { maximumTaskExecutionCapacity } from '../task-execution-capacity.mjs';
+
 const attentionOptions = { show: 'Show in Needs attention', hide: 'Show only in All activity' };
 
 export const preferenceFields = {
@@ -7,6 +9,9 @@ export const preferenceFields = {
     choices: { comfortable: 'Comfortable', compact: 'Compact' } },
   sidebar: { category: 'general', label: 'Sidebar', initial: 'expanded',
     choices: { expanded: 'Expanded', compact: 'Icons only on desktop' } },
+  background_refresh_seconds: { category: 'general', label: 'Background refresh', initial: '30',
+    choices: { '0': 'Off', '15': 'Every 15 seconds', '30': 'Every 30 seconds', '60': 'Every minute' },
+    description: 'Controls periodic dashboard updates in this tab. Off still allows manual refresh, refresh when you return to the tab, and live run status updates.' },
   task_sort: { category: 'general', label: 'Default Task sort', initial: 'newest',
     choices: { newest: 'Newest first', oldest: 'Oldest first', priority: 'Highest priority', title: 'Title' } },
   task_group: { category: 'general', label: 'Default Task grouping', initial: 'none',
@@ -27,6 +32,13 @@ export const preferenceFields = {
     choices: { manual: 'Manual order', recent: 'Recently active', newest: 'Newest first', oldest: 'Oldest first', priority: 'Highest priority', title: 'Title' } },
   project_priority: { category: 'projects', label: 'Default Project priority', initial: 'normal',
     choices: { low: 'Low', normal: 'Normal', high: 'High', urgent: 'Urgent' } },
+  execution_slots: { category: 'workers', label: 'Execution slots', initial: '4',
+    choices: Object.fromEntries(Array.from({length:maximumTaskExecutionCapacity},(_,index)=>[index+1,
+      index===0?'1 task':(index+1)+' tasks'])),
+    description: 'Maximum simultaneous Codex tasks in this workspace. Extra tasks wait. Lowering it does not stop active work or change Verifier or delivery limits.' },
+  new_task_attempt_minutes: { category: 'scheduling', label: 'Time limit per attempt for new tasks', initial: '30',
+    choices: { '10': '10 minutes', '20': '20 minutes', '30': '30 minutes' },
+    description: 'Applies when a new task is created. Existing tasks and a task’s explicit time limit stay unchanged.' },
   task_priority: { category: 'scheduling', label: 'Default Task priority', initial: 'normal',
     choices: { low: 'Low', normal: 'Normal', high: 'High', urgent: 'Urgent' } },
   merge_repair_limit: { category: 'integration', label: 'Default repair limit for new integrations', initial: '3',

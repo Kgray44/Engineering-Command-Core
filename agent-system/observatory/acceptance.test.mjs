@@ -159,3 +159,12 @@ test('repository headlines never convert a limited list into a total', () => {
   const repositoryRuns = items.length + 11;
   assert.equal(runRepositoryTotal({ status:'available', items, repository_total:repositoryRuns }), repositoryRuns);
 });
+
+test('recently updated and newest pull request settings select different orderings',()=>{
+  const newer={ number:2, created_at:'2026-12-13T00:00:00Z', updated_at:'2026-12-13T00:00:00Z' };
+  const older={ number:1, created_at:'2026-12-10T00:00:00Z', updated_at:'2026-12-14T00:00:00Z' };
+  const pulls=[newer,older];
+  assert.deepEqual(searchActivity('pulls',pulls,{sort:'updated'}),[older,newer]);
+  assert.deepEqual(searchActivity('pulls',pulls,{sort:'newest'}),[newer,older]);
+  assert.deepEqual(searchActivity('pulls',pulls,{sort:'oldest'}),[older,newer]);
+});
