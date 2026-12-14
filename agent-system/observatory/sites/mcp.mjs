@@ -125,13 +125,8 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
    if(!access.automatic_delivery_enabled)
      return result({status:403,error:'Autonomous delivery worker unavailable'},true);
    if(args.request.op===leaseQualificationOperation||inventoryOperations.has(args.request.op)) {
-     let roots=null;
-     if(inventoryOperations.has(args.request.op)&&typeof env.OBSERVATORY_AUTOMATIC_DELIVERY_SOURCE_ROOTS==='string'&&
-       env.OBSERVATORY_AUTOMATIC_DELIVERY_SOURCE_ROOTS.length<=3600) {
-       try { roots=JSON.parse(env.OBSERVATORY_AUTOMATIC_DELIVERY_SOURCE_ROOTS); } catch { /* invalid owner binding fails closed */ }
-     }
      const response=await integrationOperation({db:env.DB,owner,namespace,repository,body:args.request,
-       access:{...access,automatic_delivery_lease_source_roots:roots},worker:true,deliveryWorker:true});
+       access,worker:true,deliveryWorker:true});
      return result({status:response.status,...response.body},response.status>=400);
    }
    let readerStatus=null;
@@ -159,15 +154,11 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
      return result({status:403,error:'Verifier credential required'},true);
    const reviewAccess=reviewDeliveryAccess(env,owner,namespace);
    const lane=env.OBSERVATORY_AUTOMATIC_POOL_LANE_RULESET_ID;
-   let nativeRoots=null;
-   if(typeof env.OBSERVATORY_AUTOMATIC_DELIVERY_SOURCE_ROOTS==='string'&&env.OBSERVATORY_AUTOMATIC_DELIVERY_SOURCE_ROOTS.length<=3600) {
-     try { nativeRoots=JSON.parse(env.OBSERVATORY_AUTOMATIC_DELIVERY_SOURCE_ROOTS); } catch { /* invalid binding fails closed */ }
-   }
    const route=await automaticVerifierOperation({db:env.DB,owner,namespace,repository,body:args.request,worker,
      configuration:{enabled:env.OBSERVATORY_AUTOMATIC_VERIFIER_BOOTSTRAP_ENABLED==='true'&&
        env.OBSERVATORY_AUTOMATIC_DELIVERY_LEASE_MODE==='qualify',
               laneRuleset:typeof lane==='string'&&/^\d{1,15}$/.test(lane)?Number(lane):null,
-       publicationEnabled:env.OBSERVATORY_AUTOMATIC_DELIVERY_POOL_PUBLICATION_ENABLED==='true',roots:nativeRoots},
+       publicationEnabled:env.OBSERVATORY_AUTOMATIC_DELIVERY_POOL_PUBLICATION_ENABLED==='true',roots:reviewAccess.automatic_delivery_lease_source_roots},
      reviewDeliveryAccess:reviewAccess,taskValidate:validate});
    const response=route??await verifierOperation({db:env.DB,owner,namespace,repository,body:args.request,access:worker?'worker':'owner',taskValidate:validate,
      reviewDeliveryAccess:reviewAccess});

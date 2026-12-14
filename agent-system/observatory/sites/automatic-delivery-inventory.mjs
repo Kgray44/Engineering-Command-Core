@@ -1,3 +1,4 @@
+import {poolTaskAllowed,poolTaskScope} from './automatic-delivery-task-scope.mjs';
 import {readDeliveryLease} from './automatic-delivery-leases.mjs';
 import {nativeInitialRoots,qualifyNativeInitialInventory} from './initial-publication-scope.mjs';
 import {deliveryPolicy} from './delivery-policy.mjs';
@@ -46,6 +47,8 @@ export async function automaticDeliveryInventory({db,owner,namespace,repository,
     Object.keys(body).some(key=>!(saving?['op','task_id','operation_id','tree','raw_inventory',...exactKeys]:preflight?['op','operation_id']:['op','task_id','operation_id']).includes(key))||
     (saving&&(typeof body.tree!=='string'||!sha.test(body.tree)||!/[1-9a-f]/.test(body.tree)||typeof body.raw_inventory!=='string')))
     return failure(400,'An exact Task and native inventory request are required');
+  if(!preflight&&!poolTaskAllowed(access,requested))return failure(403,'Task is outside automatic delivery scope');
+  const taskScope=poolTaskScope(access);
   const since=Date.parse(access.automatic_delivery_since);
   if(!Number.isFinite(since)||since>now)return failure(409,'Automatic delivery is on hold');
   const policy=await deliveryPolicy({db,owner,namespace,repository,access,worker:false,body:{op:'delivery_policy'},now});
@@ -55,7 +58,7 @@ export async function automaticDeliveryInventory({db,owner,namespace,repository,
   const roots=nativeInitialRoots(access.automatic_delivery_lease_source_roots);
   if(!roots)return failure(409,'No ordinary source-root policy is configured');
   const source_policy_digest=await sha256(JSON.stringify(roots));
-  if(preflight)return selectNativeInventory({db,owner,namespace,repository,now,capacity,since});
+  if(preflight)return selectNativeInventory({db,owner,namespace,repository,now,capacity,since,taskScope});
   const lease=await readDeliveryLease({db,owner,namespace,repository,taskId:requested,now,enabled:true,capacity});
   if(!lease||saving&&exactKeys.some(key=>body[key]!==lease[key]))
     return failure(409,'No current lease for this exact candidate');
@@ -124,13 +127,14 @@ export async function automaticDeliveryInventory({db,owner,namespace,repository,
 // Read-only discovery. It confers no attempt or send reservation; duplicates
 // race safely against the immutable inventory row. Only exact sealed/full
 // independent evidence may supply the tree, never implementation telemetry.
-async function selectNativeInventory({db,owner,namespace,repository,now,capacity,since}) {
+async function selectNativeInventory({db,owner,namespace,repository,now,capacity,since,taskScope}) {
   const {results}=await db.prepare(`SELECT l.task_id,l.task_version,l.attempt_id,l.spec_version,l.revision,l.base_revision,
     json_extract(v.report,'$.tree') AS tree
     FROM automatic_delivery_leases l JOIN proposals p ON p.owner_id=l.owner_id AND p.namespace=l.namespace AND p.task_id=l.task_id
     JOIN verifier_reviews v ON v.owner_id=l.owner_id AND v.namespace=l.namespace AND v.repository=l.repository
       AND v.task_id=l.task_id AND v.task_version=l.task_version AND v.attempt_id=l.attempt_id AND v.revision=l.revision
     WHERE l.owner_id=? AND l.namespace=? AND l.repository=? AND l.expires_at>?
+      AND (? IS NULL OR l.task_id IN (SELECT value FROM json_each(?)))
       AND p.version=l.task_version AND json_extract(p.record,'$.repository')=l.repository
       AND json_extract(p.record,'$.owner_acceptance')='not_reviewed'
       AND json_extract(p.engine,'$.state')='verifying' AND json_extract(p.engine,'$.pending_spec') IS NULL
@@ -151,6 +155,6 @@ async function selectNativeInventory({db,owner,namespace,repository,now,capacity
       AND NOT EXISTS(SELECT 1 FROM integration_runs i WHERE i.owner_id=l.owner_id AND i.namespace=l.namespace
         AND i.task_id=l.task_id AND json_extract(i.record,'$.stopped')=1)
     GROUP BY l.task_id HAVING count(DISTINCT json_extract(v.report,'$.tree'))=1
-    ORDER BY p.created_at,l.task_id LIMIT ?`).bind(owner,namespace,repository,now,new Date(since).toISOString(),capacity).all();
+    ORDER BY p.created_at,l.task_id LIMIT ?`).bind(owner,namespace,repository,now,taskScope,taskScope,new Date(since).toISOString(),capacity).all();
   return {status:200,body:{mode:'qualification_only',candidates:results.map(candidate=>({...candidate,repository}))}};
 }

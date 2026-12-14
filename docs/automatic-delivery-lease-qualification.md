@@ -17,6 +17,11 @@ The command reports counts. It does not check out code, call GitHub, enroll a
 Verifier policy, start a Verifier, generate a verdict, create or update a PR, or
 merge a candidate. Ordinary workers and the Aetherwake partition cannot use it.
 Existing delivery switches, holds and provider permissions remain unchanged.
+Set the existing `OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE` to the exact canary
+Task ID array for protected qualification. Only an explicit `all` admits
+the whole eligible queue. Empty, absent, and invalid scopes admit nobody.
+Narrowing the scope also blocks renewal, Verifier claims, inventory and
+publication for previously leased Tasks outside it; history is preserved.
 
 No task identifiers, scopes, revision hashes, durability roots, or credentials
 are accepted from the claim body. Candidates outside the configured start

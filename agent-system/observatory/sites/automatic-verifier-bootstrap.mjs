@@ -1,4 +1,5 @@
 import {readDeliveryLease} from './automatic-delivery-leases.mjs';
+import {poolTaskAllowed} from './automatic-delivery-task-scope.mjs';
 import {deliveryPolicy} from './delivery-policy.mjs';
 import {validateExecutionSettings} from '../execution-options.mjs';
 
@@ -14,7 +15,7 @@ export async function prepareAutomaticVerifierPolicy({db,owner,namespace,reposit
   const since=Date.parse(access?.automatic_delivery_since);
   if(deliveryWorker!==true||namespace!=='live'||repository!==voyage||
     access?.automatic_verifier_bootstrap_enabled!==true||access?.automatic_delivery_enabled!==true||
-    access?.publish_enabled!==true||!Number.isSafeInteger(lane)||lane<=0||!Number.isFinite(since)||since>now)return null;
+    access?.publish_enabled!==true||!poolTaskAllowed(access,taskId)||!Number.isSafeInteger(lane)||lane<=0||!Number.isFinite(since)||since>now)return null;
   const model=access.automatic_verifier_model??'gpt-6.2-sol', thinking=access.automatic_verifier_thinking??'medium';
   const max_repairs=access.automatic_verifier_repair_limit??2;
   if(!Number.isSafeInteger(max_repairs)||max_repairs<0||max_repairs>3)return null;

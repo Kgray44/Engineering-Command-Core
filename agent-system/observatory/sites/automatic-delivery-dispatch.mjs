@@ -1,4 +1,5 @@
 import {resolveAutomaticDeliveryScope} from './automatic-delivery-scope.mjs';
+import {poolTaskScope} from './automatic-delivery-task-scope.mjs';
 import {operationId} from './proposal-controls.mjs';
 
 const taskId=id=>typeof id==='string'&&id.startsWith('task_')&&operationId.test(id.slice(5));
@@ -19,6 +20,7 @@ export async function dispatchAutomaticDeliveryPool(context,dispatch) {
     (body.task_ids!==undefined&&(!Array.isArray(body.task_ids)||body.task_ids.length>50||!body.task_ids.every(taskId))))
     return error(400,'Invalid pooled Delivery poll');
   const q=(sql,...values)=>db.prepare(sql).bind(...values);
+  const taskScope=poolTaskScope(access);
   let ids;
   if(discovery.has(body.op)) {
     if(body.id!==undefined)return error(400,'Pooled work selection belongs to the queue');
@@ -26,9 +28,10 @@ export async function dispatchAutomaticDeliveryPool(context,dispatch) {
       ON p.owner_id=l.owner_id AND p.namespace=l.namespace AND p.task_id=l.task_id AND p.version=l.task_version
       WHERE l.owner_id=? AND l.namespace=? AND l.repository=? AND l.expires_at>?
       AND (? IS NULL OR l.task_id IN (SELECT value FROM json_each(?)))
+      AND (? IS NULL OR l.task_id IN (SELECT value FROM json_each(?)))
       ORDER BY coalesce((SELECT min(i.updated_at) FROM integration_runs i WHERE i.owner_id=l.owner_id AND i.namespace=l.namespace
         AND i.task_id=l.task_id AND json_extract(i.record,'$.policy.automatic_lease_pool')=1),p.created_at),l.task_id LIMIT 10`,
-      owner,namespace,repository,now,body.task_ids?JSON.stringify(body.task_ids):null,body.task_ids?JSON.stringify(body.task_ids):null).all();
+      owner,namespace,repository,now,taskScope,taskScope,body.task_ids?JSON.stringify(body.task_ids):null,body.task_ids?JSON.stringify(body.task_ids):null).all();
     ids=results.map(row=>row.task_id);
   } else {
     if(typeof body.id!=='string'||!operationId.test(body.id))return error(400,'Exact pooled integration required');

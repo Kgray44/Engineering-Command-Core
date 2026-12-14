@@ -1,4 +1,5 @@
 import {nativeInitialRoots} from './initial-publication-scope.mjs';
+import {poolTaskAllowed} from './automatic-delivery-task-scope.mjs';
 import {operationId} from './proposal-controls.mjs';
 import {maxAutomaticDeliveryLeases} from './automatic-delivery-leases.mjs';
 import {workerFreshMs} from './verifier-projection.mjs';
@@ -32,6 +33,9 @@ async function deliveryReadiness({q,owner,namespace,repository,access,settings,t
     Number.isSafeInteger(access.automatic_pool_lane_ruleset_id)&&access.automatic_pool_lane_ruleset_id>0&&
     nativeInitialRoots(access.automatic_delivery_lease_source_roots);
   if(pooled){
+    const allowed=access.automatic_delivery_tasks;
+    if(allowed!==null&&(!Array.isArray(allowed)||!allowed.length))return status('held','no_task_scope');
+    if(task&&!poolTaskAllowed(access,taskId))return status('held','task_outside_scope');
     if(!task)return status('conditional','automatic_pool_candidate_gates');
     const held=await q(`SELECT 1 AS active FROM automatic_verifier_holds WHERE owner_id=? AND namespace=? AND repository=? AND task_id=?`,
       owner,namespace,repository,taskId);

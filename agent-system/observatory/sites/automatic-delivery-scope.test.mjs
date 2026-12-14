@@ -16,7 +16,7 @@ test('publication allowlist is derived only from separate exact custody and nati
   const revision='a'.repeat(40),base='b'.repeat(40),tree='c'.repeat(40);
   const branch='codex/aads-task-'+taskId.slice(5), now=Date.parse('2026-12-14T02:56:00Z');
   const scope={db,owner,namespace,repository,taskId,now};
-  const access={automatic_delivery_enabled:true,automatic_verifier_bootstrap_enabled:true,
+  const access={automatic_delivery_enabled:true,automatic_delivery_tasks:null,automatic_verifier_bootstrap_enabled:true,
     automatic_delivery_lease_qualification:true,automatic_delivery_pool_publication_enabled:true,
     automatic_delivery_since:new Date(now-1000).toISOString(),publish_enabled:true,transfer_enabled:true,merge_enabled:true,
     automatic_delivery_lease_source_roots:['src/app/'],automatic_pool_lane_ruleset_id:29};
@@ -56,6 +56,10 @@ test('publication allowlist is derived only from separate exact custody and nati
       return {status:200,body:{step:'fixture'}};
     });
   assert.equal((await dispatch()).body.step,'fixture');
+  access.automatic_delivery_tasks=[];
+  assert.equal(await granted.recheck(),false,'An old authority cannot survive scope withdrawal');
+  assert.equal((await dispatch()).body.step,null);
+  access.automatic_delivery_tasks=[taskId];
   assert.equal((await dispatch({supports_automatic_delivery_pool:false})).status,403);
   assert.equal((await dispatch({task_ids:['task_'+crypto.randomUUID()]})).body.step,null);
   assert.equal((await dispatch({op:'integration_begin',id:crypto.randomUUID()})).status,404);

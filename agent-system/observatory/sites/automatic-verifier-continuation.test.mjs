@@ -24,7 +24,7 @@ test('published automatic full rejection reuses only the frozen original native 
     .run(owner,namespace,taskId,new Date(now).toISOString(),JSON.stringify(task),1,JSON.stringify(engine));
   const worker_id=crypto.randomUUID(), caps={worker_id,supports_custody:true,supports_completion_review:true,supports_staged_reviews:true};
   const configuration={enabled:true,laneRuleset:lane,publicationEnabled:true,roots};
-  const reviewDeliveryAccess={automatic_delivery_enabled:true,publish_enabled:true,automatic_delivery_since:new Date(now-1000).toISOString()};
+  const reviewDeliveryAccess={automatic_delivery_enabled:true,automatic_delivery_tasks:[taskId],publish_enabled:true,automatic_delivery_since:new Date(now-1000).toISOString()};
   const operate=(body,config=configuration)=>automaticVerifierOperation({...scope,body,worker:true,now,configuration:config,
     reviewDeliveryAccess,taskValidate:()=>true});
   const acquire=()=>claimDeliveryLease({...scope,taskId,now,enabled:true,capacity:10});

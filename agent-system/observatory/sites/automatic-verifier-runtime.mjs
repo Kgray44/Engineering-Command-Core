@@ -1,4 +1,5 @@
 import {claimDeliveryLease} from './automatic-delivery-leases.mjs';
+import {poolTaskAllowed,poolTaskScope} from './automatic-delivery-task-scope.mjs';
 import {deliveryPolicy} from './delivery-policy.mjs';
 import {pooledContinuationPaths} from './automatic-verifier-continuation.mjs';
 import {prepareAutomaticVerifierPolicy} from './automatic-verifier-bootstrap.mjs';
@@ -63,7 +64,7 @@ export async function automaticVerifierOperation({db,owner,namespace,repository,
           AND json_extract(p.engine,'$.attempts[#-1].candidate_revision')=v.revision
           AND NOT EXISTS (SELECT 1 FROM automatic_verifier_holds h WHERE h.owner_id=k.owner_id AND h.namespace=k.namespace
             AND h.repository=k.repository AND h.task_id=k.task_id)`,...queryKeys,prior.task_id,prior.task_version,prior.id,now).first();
-      if(eligible&&cfg.automatic_delivery_enabled===true&&cfg.publish_enabled===true&&
+      if(eligible&&poolTaskAllowed(cfg,prior.task_id)&&cfg.automatic_delivery_enabled===true&&cfg.publish_enabled===true&&
         Date.parse(cfg.automatic_delivery_since)<=now&&Number.isSafeInteger(cfg.automatic_pool_lane_ruleset_id)&&cfg.automatic_pool_lane_ruleset_id>0){
         const preferences=await deliveryPolicy({...scope,access:cfg,worker:false,body:{op:'delivery_policy'},now});
         if(preferences.status===200&&preferences.body.settings.auto_pr){
@@ -85,10 +86,12 @@ export async function automaticVerifierOperation({db,owner,namespace,repository,
   const replay=await q(`SELECT v.id,v.task_id,v.task_version,v.attempt_id,v.revision,v.policy_id,v.worker_id,v.snapshot
     FROM verifier_reviews v WHERE v.owner_id=? AND v.namespace=? AND v.repository=? AND v.receipt=?`,...queryKeys,body.receipt).first();
   if(replay&&(replay.worker_id!==body.worker_id||JSON.parse(replay.snapshot).policy?.policy_origin!=='automatic_delivery_pool'))return idle;
+  const taskScope=poolTaskScope(cfg);
   const candidates=replay?[replay]:(await q(`SELECT l.task_id FROM automatic_delivery_leases l JOIN proposals p
       ON p.owner_id=l.owner_id AND p.namespace=l.namespace AND p.task_id=l.task_id AND p.version=l.task_version
     WHERE l.owner_id=? AND l.namespace=? AND l.repository=? AND l.expires_at>?
-    ORDER BY p.created_at,l.task_id LIMIT 10`,...queryKeys,now).all()).results;
+      AND (? IS NULL OR l.task_id IN (SELECT value FROM json_each(?)))
+    ORDER BY p.created_at,l.task_id LIMIT 10`,...queryKeys,now,taskScope,taskScope).all()).results;
   for(const candidate of candidates){
     const reviewScope=await scoped(candidate.task_id,replay);
     if(!reviewScope)continue;

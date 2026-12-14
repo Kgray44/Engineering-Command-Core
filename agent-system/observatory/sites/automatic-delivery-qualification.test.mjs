@@ -53,6 +53,12 @@ test('trusted VoyageWright ingress leases canonical candidates without requestin
   assert.equal((await tick({appIndex:1,key:'6'})).status,403);
   assert.equal((await tick({path:'/mcp'})).status,403);
   assert.equal((await tick({extra:{task_id:candidates[10]}})).status,400);
+  assert.equal((await tick()).active,0,'Empty operator scope must not admit the whole queue');
+  env.VW.OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE=JSON.stringify([candidates[10]]);
+  assert.equal((await tick()).active,1,'The operator can isolate one canary task');
+  assert.deepEqual(one.sqlite.prepare('SELECT task_id FROM automatic_delivery_leases').all().map(r=>r.task_id),[candidates[10]]);
+  env.VW.OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE='all';
+  one.sqlite.prepare('DELETE FROM automatic_delivery_leases').run();
   env.VW.OBSERVATORY_AUTOMATIC_DELIVERY_LEASE_MODE='true';
   assert.equal((await tick()).status,403);
   env.VW.OBSERVATORY_AUTOMATIC_DELIVERY_LEASE_MODE='qualify';
@@ -98,6 +104,12 @@ test('trusted VoyageWright ingress leases canonical candidates without requestin
   assert.equal((await tick({extra:{...preflight,task_id:candidates[0]}})).status,400);
   const eligible=(await tick({extra:preflight})).candidates;
   assert.deepEqual(eligible.map(x=>x.task_id),candidates.slice(0,3));
+  env.VW.OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE=JSON.stringify([candidates[1]]);
+  assert.deepEqual((await tick({extra:preflight})).candidates.map(x=>x.task_id),[candidates[1]]);
+  assert.equal((await tick({extra:inventory})).status,403,'Already leased task cannot publish inventory after scope narrows');
+  env.VW.OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE='invalid';
+  assert.deepEqual((await tick({extra:preflight})).candidates,[]);
+  env.VW.OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE='all';
   assert.deepEqual(eligible[0],{...bindingFor(candidates[0]),task_id:candidates[0],repository:app.repository,tree:'e'.repeat(40)});
   assert.equal((await tick({key:'1',extra:inventory})).status,403);
   assert.equal((await tick({key:'3',extra:inventory})).status,403);
@@ -148,7 +160,7 @@ test('trusted VoyageWright ingress leases canonical candidates without requestin
 test('idle leases expire and rotate to waiting candidates; exact external blockers are skipped',async t=>{
   const {sqlite,DB:db}=openPartition(':memory:');t.after(()=>sqlite.close());applyMigrations(sqlite);
   const owner='fixture-owner',namespace='live',repository='Kgray44/treasurehuntSoT',now=Date.now();
-  const access={automatic_delivery_enabled:true,automatic_delivery_lease_qualification:true,publish_enabled:true,
+  const access={automatic_delivery_enabled:true,automatic_delivery_tasks:null,automatic_delivery_lease_qualification:true,publish_enabled:true,
     automatic_delivery_since:new Date(now-60_000).toISOString()};
   const tick=(at=now)=>qualifyDeliveryLeases({db,owner,namespace,repository,access,body:{op:'delivery_lease_tick',
     operation_id:crypto.randomUUID()},worker:true,deliveryWorker:true,now:at});
@@ -176,4 +188,14 @@ test('idle leases expire and rotate to waiting candidates; exact external blocke
   assert.equal(second.task_id,rows[2].id);
   assert.equal((await tick(second.expires_at)).body.active,1);
   assert.equal(current(second.expires_at).task_id,rows[3].id);
+});
+test('worker publication and owner readiness receive the same validated source roots as inventory',async()=>{
+  const {integrationAccess}=await import('./integration-runs.mjs');
+  const owner='fixture-owner', key='github_pat_'+'4'.repeat(40);
+  const env={GITHUB_INTEGRATION_PUBLISH_TOKEN:key,OBSERVATORY_INTEGRATION_PUBLISH_OWNER_ID:owner,
+    OBSERVATORY_AUTOMATIC_DELIVERY_OWNER_ID:owner,OBSERVATORY_AUTOMATIC_DELIVERY_SINCE:'2026-12-14T00:00:00Z',
+    OBSERVATORY_AUTOMATIC_DELIVERY_SOURCE_ROOTS:'["src/app/"]'};
+  assert.deepEqual(integrationAccess(env,owner,'live').automatic_delivery_lease_source_roots,['src/app/']);
+  assert.equal(integrationAccess(env,'other','live').automatic_delivery_lease_source_roots,undefined);
+  assert.equal(integrationAccess({...env,OBSERVATORY_AUTOMATIC_DELIVERY_SOURCE_ROOTS:'["../"]'},owner,'live').automatic_delivery_lease_source_roots,null);
 });

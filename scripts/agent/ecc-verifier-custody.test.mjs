@@ -690,7 +690,7 @@ async function qualifyReadOnlyNative(t,{f,options,result,linkedTask}) {
     VALUES(?,?,?,?,?,?,?,?,'passed',?,?,?,?)`).run(owner,namespace,repository,crypto.randomUUID(),linkedTask,1,attempt,f.revision,
       JSON.stringify({purpose:'custody',spec_version:1,base_revision:f.base,revision:f.revision,branch,implementation_session:session}),
       JSON.stringify({outcome:'custody-sealed',tree:f.tree}),'e'.repeat(64),now);
-  const access={automatic_delivery_enabled:true,automatic_delivery_lease_qualification:true,automatic_delivery_lease_source_roots:['src/'],
+  const access={automatic_delivery_enabled:true,automatic_delivery_lease_qualification:true,automatic_delivery_tasks:null,automatic_delivery_lease_source_roots:['src/'],
     automatic_delivery_since:new Date(now-1000).toISOString(),publish_enabled:true};
   const qualified=(op,body)=>integrationOperation({db,owner,namespace,repository,access,worker:true,deliveryWorker:true,
     now,body:{op,operation_id:crypto.randomUUID(),...body}});

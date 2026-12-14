@@ -1,5 +1,6 @@
 import {claimDeliveryLease,readDeliveryLease} from './automatic-delivery-leases.mjs';
 import {deliveryPolicy} from './delivery-policy.mjs';
+import {poolTaskScope} from './automatic-delivery-task-scope.mjs';
 import {operationId} from './proposal-controls.mjs';
 
 export const leaseQualificationOperation='delivery_lease_tick';
@@ -22,6 +23,7 @@ export async function qualifyDeliveryLeases({db,owner,namespace,repository,acces
   const {settings}=policy.body;
   const capacity=settings.automatic_delivery_limit;
   if(!settings.auto_pr||!policy.body.capabilities.pr)return idle(capacity);
+  const taskScope=poolTaskScope(access);
   const query=(sql,...args)=>db.prepare(sql).bind(...args);
   // Preserve live leases but do not renew idle Tasks forever. On expiry,
   // never-served and newer-generation candidates beat previously leased ones.
@@ -35,6 +37,7 @@ export async function qualifyDeliveryLeases({db,owner,namespace,repository,acces
     LEFT JOIN automatic_delivery_leases l ON l.owner_id=p.owner_id AND l.namespace=p.namespace
       AND l.repository=? AND l.task_id=p.task_id
     WHERE p.owner_id=? AND p.namespace=? AND json_extract(p.record,'$.repository')=?
+      AND (? IS NULL OR p.task_id IN (SELECT value FROM json_each(?)))
       AND json_extract(p.record,'$.owner_acceptance')='not_reviewed'
       AND json_extract(p.engine,'$.state')='verifying'
       AND json_extract(p.engine,'$.pending_spec') IS NULL
@@ -57,7 +60,7 @@ export async function qualifyDeliveryLeases({db,owner,namespace,repository,acces
     ORDER BY CASE WHEN l.task_version=p.version AND l.expires_at>? THEN 0
       WHEN l.task_version=p.version THEN 2 ELSE 1 END,
       COALESCE(l.expires_at,0),p.created_at,p.task_id LIMIT 100`,
-    repository,now,repository,owner,namespace,repository,new Date(since).toISOString(),repository,now).all();
+    repository,now,repository,owner,namespace,repository,taskScope,taskScope,new Date(since).toISOString(),repository,now).all();
   let active=0;
   for(const {task_id,reviewing} of results) {
     const options={db,owner,namespace,repository,taskId:task_id,now,enabled:true,capacity};

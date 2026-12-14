@@ -21,7 +21,7 @@ function fixture(t) {
   sqlite.prepare(`INSERT INTO proposals(owner_id,namespace,task_id,version,created_at,record,engine)
     VALUES (?,?,?,?,?,?,?)`).run(owner,namespace,taskId,1,new Date(now-100).toISOString(),JSON.stringify(task),JSON.stringify(engine));
   const scope={db,owner,namespace,repository,taskId,now};
-  const access={automatic_delivery_enabled:true,automatic_verifier_bootstrap_enabled:true,publish_enabled:true,
+  const access={automatic_delivery_enabled:true,automatic_delivery_tasks:null,automatic_verifier_bootstrap_enabled:true,publish_enabled:true,
     automatic_delivery_since:new Date(now-1000).toISOString(),automatic_pool_lane_ruleset_id:42};
   const prepare=(extra={})=>prepareAutomaticVerifierPolicy({...scope,deliveryWorker:true,access,...extra});
   const makeLease=()=>claimDeliveryLease({...scope,enabled:true,capacity:10});

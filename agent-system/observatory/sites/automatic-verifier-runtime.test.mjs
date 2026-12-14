@@ -31,7 +31,7 @@ for(const completion of [false,true])test('independent native pool claims and re
     OBSERVATORY_VERIFIER_WORKER_KEY:'2'.repeat(64),OBSERVATORY_DELIVERY_WORKER_KEY:'3'.repeat(64),
     OBSERVATORY_INTEGRATION_PUBLISH_OWNER_ID:owner,GITHUB_INTEGRATION_PUBLISH_TOKEN:'github_pat_'+'4'.repeat(40),
     OBSERVATORY_AUTOMATIC_DELIVERY_OWNER_ID:owner,OBSERVATORY_AUTOMATIC_DELIVERY_SINCE:new Date(now-1000).toISOString(),
-    OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE:'[]',OBSERVATORY_AUTOMATIC_DELIVERY_LEASE_MODE:'qualify',
+    OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE:JSON.stringify([exact.task_id]),OBSERVATORY_AUTOMATIC_DELIVERY_LEASE_MODE:'qualify',
     OBSERVATORY_AUTOMATIC_VERIFIER_BOOTSTRAP_ENABLED:'true',OBSERVATORY_AUTOMATIC_POOL_LANE_RULESET_ID:'29246995'};
   let githubCalls=0;
   const worker=createCommandCore({applications:[app],assets:{},trustedIdentity:()=>owner,trustedWorkerIngress:()=>true,
@@ -56,6 +56,9 @@ for(const completion of [false,true])test('independent native pool claims and re
   assert.equal((await call(ask)).status,403);
   binding.OBSERVATORY_AUTOMATIC_VERIFIER_BOOTSTRAP_ENABLED='true';
   assert.equal((await call({...ask,op:'claim',receipt:crypto.randomUUID()})).claim,null);
+  binding.OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE=JSON.stringify([other.task_id]);
+  assert.equal((await call(ask)).claim,null,'A live lease cannot bypass an exact operator scope');
+  binding.OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE=JSON.stringify([exact.task_id]);
   const {claim}=await call(ask);
   assert.equal(claim.task_id,exact.task_id);
   assert.equal(claim.revision,revision);

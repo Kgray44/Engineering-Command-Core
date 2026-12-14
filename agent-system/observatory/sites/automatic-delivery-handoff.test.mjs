@@ -22,7 +22,7 @@ test('synthetic handoff binds one automatic lease to independent full Verifier, 
     .run(owner,namespace,task,new Date(now).toISOString(),JSON.stringify(taskRecord),1,JSON.stringify(engine));
   const access={automatic_delivery_enabled:true,automatic_delivery_lease_qualification:true,
     automatic_delivery_since:new Date(now-60_000).toISOString(),
-    automatic_delivery_tasks:[],publish_enabled:true,merge_enabled:true,ci_enabled:true};
+    automatic_delivery_tasks:[task],publish_enabled:true,merge_enabled:true,ci_enabled:true};
   const scope={db,owner,namespace,repository};
   const qualification=await qualifyDeliveryLeases({...scope,access,body:{op:'delivery_lease_tick',operation_id:crypto.randomUUID()},
     worker:true,deliveryWorker:true,now});

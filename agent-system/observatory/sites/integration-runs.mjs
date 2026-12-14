@@ -3,7 +3,7 @@ import {mintLandedObservation} from './landed-observation.mjs';
 import {discoverGenerationWork,generationDiscoveryScope} from './delivery-generation-discovery.mjs';
 import {collectSentGenerationLanding} from './delivery-generation-merge.mjs';
 import {generationTransferOperation,generationTransferOperations} from './delivery-generation-worker.mjs';
-import { initialPublicationPaths, initialPublicationReceipt } from './initial-publication-scope.mjs';
+import { initialPublicationPaths, initialPublicationReceipt, nativeInitialRoots } from './initial-publication-scope.mjs';
 import { taskOperation } from './task-engine.mjs';
 import { reserveSamePullAdvance, settleSamePullAdvance } from './same-pull-ledger.mjs';
 import { allowedVerifierContinuationPaths, boundNativeContinuation, resolvePublishedVerifierRepair, resolveReviewedTaskRepair } from './same-pull-verifier.mjs';
@@ -128,6 +128,11 @@ function initialPathsFor(access,repository,task,now) {
 const samePaths=(a,b)=>JSON.stringify([...a].sort())===JSON.stringify([...b].sort());
 const exactTransferProof=(a,b)=>!!a && !!b && JSON.stringify(a)===JSON.stringify(b);
 
+function configuredDeliverySourceRoots(value) {
+  if(typeof value!=='string'||value.length>3600)return null;
+  try{return nativeInitialRoots(JSON.parse(value));}catch{return null;}
+}
+
 export function integrationAccess(env, owner, namespace) {
   const token = env.GITHUB_INTEGRATION_MERGE_TOKEN;
   const publishToken = env.GITHUB_INTEGRATION_PUBLISH_TOKEN;
@@ -153,6 +158,7 @@ export function integrationAccess(env, owner, namespace) {
           /^[1-9][0-9]{0,12}$/u.test(env.OBSERVATORY_AUTOMATIC_POOL_LANE_RULESET_ID)?Number(env.OBSERVATORY_AUTOMATIC_POOL_LANE_RULESET_ID):undefined,
         landed_collection_enabled:env.ECC_LANDED_RECEIPT_COLLECTION_ENABLED==='true',
         automatic_delivery_tasks:configuredDeliveryTasks(env.OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE),
+        automatic_delivery_lease_source_roots:configuredDeliverySourceRoots(env.OBSERVATORY_AUTOMATIC_DELIVERY_SOURCE_ROOTS),
         automatic_delivery_verifier_grant:configuredVerifierGrant(env.OBSERVATORY_AUTOMATIC_DELIVERY_VERIFIER_GRANT) } : {}),
     ...(namespace === 'live' && env.OBSERVATORY_INTEGRATION_SOURCE_REPAIR_OWNER_ID === owner ? { repair_enabled: true } : {}) };
 }

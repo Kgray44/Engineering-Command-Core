@@ -380,7 +380,7 @@ test('opt-in automatic lease readiness distinguishes a waiting candidate and an 
   const access={automatic_delivery_enabled:true,automatic_delivery_lease_qualification:true,automatic_verifier_bootstrap_enabled:true,
     automatic_delivery_pool_publication_enabled:true,automatic_pool_lane_ruleset_id:42,
     automatic_delivery_lease_source_roots:['src/app/'],automatic_delivery_since:new Date(now-1000).toISOString(),
-    automatic_delivery_tasks:[],publish_enabled:true,transfer_enabled:true};
+    automatic_delivery_tasks:[taskId],publish_enabled:true,transfer_enabled:true};
   const engine={state:'verifying',event:{operation_id:crypto.randomUUID()},attempts:[{id:'attempt_'+crypto.randomUUID(),
     executor:'codex',branch:'codex/aads-task-'+taskId.slice(5),state:'verifying',revision:'b'.repeat(40),
     candidate_revision:'a'.repeat(40),spec_version:1,finished_at:new Date(now-100).toISOString()}]};
