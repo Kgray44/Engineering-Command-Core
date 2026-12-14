@@ -21,7 +21,7 @@ const proofCurrent=`
       AND length(json_extract(v.report,'$.tree'))=40
       AND json_extract(v.report,'$.tree') NOT GLOB '*[^0-9a-f]*'
       AND ((json_extract(v.snapshot,'$.purpose')='custody' AND json_extract(v.report,'$.outcome')='custody-sealed')
-        OR (COALESCE(json_extract(v.snapshot,'$.purpose'),'full')='full' AND json_extract(v.report,'$.outcome')='passed'
+        OR (COALESCE(json_extract(v.snapshot,'$.purpose'),'full') IN ('completion','full') AND json_extract(v.report,'$.outcome')='passed'
         AND json_extract(v.report,'$.session_id')<>json_extract(v.snapshot,'$.implementation_session')))
       AND NOT EXISTS(SELECT 1 FROM verifier_reviews later WHERE later.owner_id=v.owner_id AND later.namespace=v.namespace
         AND later.repository=v.repository AND later.task_id=v.task_id AND later.task_version=v.task_version

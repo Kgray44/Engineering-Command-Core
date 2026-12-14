@@ -12,6 +12,7 @@ import { mcpOwnerCommands,taskEngineToolSchema } from './task-engine-tool-schema
 import { integrationAccess, integrationOperation, integrationWorkerOps, reviewDeliveryAccess } from './integration-runs.mjs';
 import { githubIntegration } from './github-integration.mjs';
 import { integrationCIRerunner } from './ci-controls.mjs';
+import {automaticVerifierClaimOperation,automaticVerifierOperation} from './automatic-verifier-runtime.mjs';
 import { verifierOperation } from './verifier.mjs';
 import { augmentExecutionClaim, findExecutionMemory } from './execution-claim.mjs';
 import { executionScope } from './execution-routes.mjs';
@@ -32,7 +33,7 @@ const tools=[
    }}},
  {name:'verifier_v1',description:'Private scoped candidate assessment. Reports cannot authorize publication, acceptance, or merge.',
    inputSchema:{type:'object',additionalProperties:false,required:['request'],properties:{
-     request:{type:'object',required:['op'],properties:{op:{enum:['list','enroll','policy','cancel','reverify','claim','claim_task','report','events','heartbeat','interrupt','storage_wait','storage_resume','cleanup_eligibility']}}},
+     request:{type:'object',required:['op'],properties:{op:{enum:['list','enroll','policy','cancel','reverify','claim','claim_task',automaticVerifierClaimOperation,'report','events','heartbeat','interrupt','storage_wait','storage_resume','cleanup_eligibility']}}},
      verifier_key:{type:'string'},verification:{type:'string',format:'uuid'}
    }}},
  {name:'task_engine_v1',description:'List, inspect, register and edit canonical engineering Tasks. The authenticated owner can amend admitted Tasks, append exact-attempt addenda, schedule, dispatch, pause, resume, retry and cancel. Executor claim and reporting require a worker credential.',
@@ -156,9 +157,15 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
    if(worker && (!isTaskWorkerKey(args.verifier_key) ||
       await sha256(args.verifier_key)!==await sha256(env.OBSERVATORY_VERIFIER_WORKER_KEY)))
      return result({status:403,error:'Verifier credential required'},true);
-   const response=await verifierOperation({db:env.DB,owner,namespace,repository,body:args.request,access:worker?'worker':'owner',taskValidate:validate,
-     reviewDeliveryAccess:reviewDeliveryAccess(env,owner,namespace)});
-   if (worker && ['claim','report'].includes(args.request.op) && response.status<400)
+   const reviewAccess=reviewDeliveryAccess(env,owner,namespace);
+   const lane=env.OBSERVATORY_AUTOMATIC_POOL_LANE_RULESET_ID;
+   const route=await automaticVerifierOperation({db:env.DB,owner,namespace,repository,body:args.request,worker,
+     configuration:{enabled:env.OBSERVATORY_AUTOMATIC_VERIFIER_BOOTSTRAP_ENABLED==='true'&&
+       env.OBSERVATORY_AUTOMATIC_DELIVERY_LEASE_MODE==='qualify',
+       laneRuleset:typeof lane==='string'&&/^\d{1,15}$/.test(lane)?Number(lane):null},reviewDeliveryAccess:reviewAccess});
+   const response=route??await verifierOperation({db:env.DB,owner,namespace,repository,body:args.request,access:worker?'worker':'owner',taskValidate:validate,
+     reviewDeliveryAccess:reviewAccess});
+   if (worker && ['claim',automaticVerifierClaimOperation,'report'].includes(args.request.op) && response.status<400)
      await scheduleEngineeringKnowledge(context,env.DB,executionScope(application,owner,namespace), args.request.op==='report'?'verifier':undefined);
    if (worker && args.request.op==='claim' && response.status===200 && response.body.claim &&
        (response.body.claim.purpose??'full')==='full') {

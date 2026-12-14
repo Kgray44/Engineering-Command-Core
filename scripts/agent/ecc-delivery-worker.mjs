@@ -12,10 +12,11 @@ const sites=Object.freeze({
 });
 const application=process.argv[2];
 const flags=process.argv.slice(3);
-if (!Object.hasOwn(sites,application)||flags.some(value=>!['--once','--qualify-leases','--preflight-inventory'].includes(value))||
+if (!Object.hasOwn(sites,application)||flags.some(value=>!['--once','--qualify-leases','--preflight-inventory','--pooled-delivery'].includes(value))||
     (flags.includes('--qualify-leases')&&application!=='voyagewright')||
-    (flags.includes('--preflight-inventory')&&!flags.includes('--qualify-leases'))) throw Error('Specify a known delivery application');
-const qualify=flags.includes('--qualify-leases'), preflight=flags.includes('--preflight-inventory');
+    (flags.includes('--preflight-inventory')&&!flags.includes('--qualify-leases'))||
+    (flags.includes('--pooled-delivery')&&(application!=='voyagewright'||flags.includes('--qualify-leases')))) throw Error('Specify a known delivery application');
+const qualify=flags.includes('--qualify-leases'), preflight=flags.includes('--preflight-inventory'), pooled=flags.includes('--pooled-delivery');
 const {url,repository}=sites[application];
 const token=process.env.ECC_DELIVERY_SITE_TOKEN;
 const credential=process.env.ECC_DELIVERY_WORKER_KEY;
@@ -51,23 +52,27 @@ if(!qualify&&verifierCustodyRoot) {
 }
 const inventoryScratchRoot=process.env.ECC_DELIVERY_INVENTORY_SCRATCH_ROOT;
 const inventoryGit=process.env.ECC_DELIVERY_TRUSTED_GIT;
-if(preflight&&![inventoryScratchRoot,inventoryGit,verifierCustodyRoot].every(path=>typeof path==='string'&&isAbsolute(path)))
+if(pooled&&!root)throw Error('Pooled delivery requires a trusted transfer host');
+if((preflight||pooled)&&![inventoryScratchRoot,inventoryGit,verifierCustodyRoot].every(path=>typeof path==='string'&&isAbsolute(path)))
   throw Error('Native inventory requires separate trusted custody and scratch roots and Git executable');
 const generationTask=qualify?null:process.env.ECC_DELIVERY_GENERATION_TASK;
 if(generationTask&&(!root||!/^task_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(generationTask)))
   throw Error('Generation delivery needs a configured transfer host and exact Task');
-const generationScope=generationTask?{task_ids:[generationTask],supports_delivery_generations:true}:{};
+if(pooled&&generationTask)throw Error('Pooled delivery cannot reuse an exact generation worker scope');
+const generationScope=generationTask?{task_ids:[generationTask],supports_delivery_generations:true}:
+  pooled?{supports_automatic_delivery_pool:true,supports_delivery_generations:true}:{};
 const worker_id=randomUUID();
 const controller=new AbortController();
 for (const signal of ['SIGINT','SIGTERM']) process.once(signal,()=>controller.abort());
 const {signal}=controller;
 async function rpc(op,values={}) {
   const id=randomUUID();
+  const scope=op.startsWith('delivery_lease_')?{}:generationScope;
   const response=await fetch(url,{
     method:'POST',redirect:'error',signal:AbortSignal.any([signal,AbortSignal.timeout(25_000)]),
     headers:{'Content-Type':'application/json','OAI-Sites-Authorization':'Bearer '+token,Authorization:'Bearer '+credential},
     body:JSON.stringify({jsonrpc:'2.0',id,method:'tools/call',params:{name:'delivery_v1',arguments:{
-      application_id:application,request:{op,operation_id:id,...generationScope,...values},
+      application_id:application,request:{op,operation_id:id,...scope,...values},
     }}}),
   });
   if (!response.ok) await response.body?.cancel();
@@ -103,35 +108,42 @@ async function transferOne() {
     }});
   if (!existing&&!signal.aborted) await transferRpc('integration_report',{status:outcome.status});
 }
+async function serviceLeases(readInventory) {
+  const data=await rpc('delivery_lease_tick');
+  if(data.mode!=='qualification_only')throw Error('Lease qualification mode was not confirmed');
+  let inventories=0;
+  if(readInventory) {
+    const observed=await rpc('delivery_lease_inventory_preflight');
+    if(observed.mode!=='qualification_only'||!Array.isArray(observed.candidates)||observed.candidates.length>10)
+      throw Error('Invalid native inventory qualification queue');
+    for(const candidate of observed.candidates) {
+      if(signal.aborted)break;
+      let inventory;
+      try {
+        inventory=await readNativeDeliveryInventory({candidate,custodyRoot:verifierCustodyRoot,scratchRoot:inventoryScratchRoot,
+          gitBin:inventoryGit,signal});
+      } catch { continue; } // Missing/changed local custody is not a publication decision.
+      try {
+        const stored=await rpc('delivery_lease_inventory',inventory);
+        if(stored.mode==='qualification_only'&&stored.receipt?.task_id===candidate.task_id&&
+          stored.receipt?.tree===candidate.tree&&stored.receipt?.revision===candidate.revision)inventories++;
+      } catch(error) { if(![400,409].includes(error.status))throw error; }
+    }
+  }
+  return {mode:data.mode,capacity:data.capacity,active:data.active,...(readInventory?{inventories}:{})};
+}
+
 let pause=30_000;
 while (!signal.aborted) {
   try {
-        if(qualify) {
-      const data=await rpc('delivery_lease_tick');
-      if(data.mode!=='qualification_only')throw Error('Lease qualification mode was not confirmed');
-      let inventories=0;
-      if(preflight) {
-        const observed=await rpc('delivery_lease_inventory_preflight');
-        if(observed.mode!=='qualification_only'||!Array.isArray(observed.candidates)||observed.candidates.length>10)
-          throw Error('Invalid native inventory qualification queue');
-        for(const candidate of observed.candidates) {
-          if(signal.aborted)break;
-          let inventory;
-          try {
-            inventory=await readNativeDeliveryInventory({candidate,custodyRoot:verifierCustodyRoot,scratchRoot:inventoryScratchRoot,
-              gitBin:inventoryGit,signal});
-          } catch { continue; } // Missing/changed local custody is not an assessment or publication decision.
-          try {
-            const stored=await rpc('delivery_lease_inventory',inventory);
-            if(stored.mode==='qualification_only'&&stored.receipt?.task_id===candidate.task_id&&
-              stored.receipt?.tree===candidate.tree&&stored.receipt?.revision===candidate.revision)inventories++;
-          } catch(error) { if(![400,409].includes(error.status))throw error; }
-        }
+    if(qualify||pooled) {
+      const admission=await serviceLeases(preflight||pooled);
+      if(qualify) {
+        console.log(JSON.stringify({application,...admission}));
+        if(flags.includes('--once'))break;
+        await sleep(30_000,undefined,{signal}).catch(()=>{});
+        continue;
       }
-      console.log(JSON.stringify({application,mode:data.mode,capacity:data.capacity,active:data.active,...(preflight?{inventories}:{})}));
-      if(flags.includes('--once'))break;
-      await sleep(30_000,undefined,{signal}).catch(()=>{});
-      continue;
     }
     const data=await rpc('delivery_tick');
     if (data.step) console.log(JSON.stringify({application,step:data.step,run:data.run?.id,state:data.run?.state}));
@@ -141,7 +153,7 @@ while (!signal.aborted) {
         root,gitBin,application,verifierCustodyRoot:verifierCustodyRoot||undefined};
       if(generation?.phase==='proof')await freezeGenerationProof(context);
       if(generation?.phase==='advance')await transferGenerationAdvance(context);
-      if(generationTask)await rpc('generation_pending_readback',{worker_id,supports_delivery_generations:true})
+      if(generationTask||pooled)await rpc('generation_pending_readback',{worker_id,supports_delivery_generations:true})
         .catch(error=>{if(![400,403,404,409].includes(error.status))throw error;});
     }
     if(!generationTask)await transferOne().catch(error=>{if (![403,409].includes(error.status)) throw error;});

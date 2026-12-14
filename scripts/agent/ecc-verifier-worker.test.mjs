@@ -572,3 +572,28 @@ test('scoped worker never retries an older server as an unscoped claim',async()=
   assert.equal(record.scope_task_id,taskId);
   assert.equal(record.phase,'claim');
 });
+
+
+test('automatic Verifier worker opts in to pool claims and refuses legacy journals or responses',async()=>{
+  const {runVerifierCycle}=await import('./ecc-verifier-worker.mjs');
+  let entry,polls=0;
+  const options={automaticPool:true,supportsCustody:true,workerId:crypto.randomUUID(),
+    store:{load:async()=>entry,save:async value=>{entry=value;}},
+    transport:async request=>{
+      if(request.op==='heartbeat')return {accepted:true};
+      polls++;
+      assert.equal(request.op,'claim_pool');
+      assert.equal(request.task_id,undefined); // The trusted queue chooses the Task.
+      return {claim:{id:'legacy-claim',policy:{mode:'independent'}}};
+    },
+    resolveWorkspace:async()=>assert.fail('legacy scope must not open a checkout'),
+  };
+  assert.equal((await runVerifierCycle(options)).status,'scope_mismatch');
+  assert.equal(polls,1);
+  assert.equal(entry.automatic_pool,true);
+  assert.equal((await runVerifierCycle({...options,automaticPool:false})).status,'scope_mismatch');
+  assert.equal(polls,1);
+  entry={phase:'claim',receipt:crypto.randomUUID()};
+  assert.equal((await runVerifierCycle(options)).status,'scope_mismatch');
+  assert.equal(polls,1);
+});

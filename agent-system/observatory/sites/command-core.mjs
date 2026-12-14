@@ -18,6 +18,7 @@ import { projectOperation } from './projects.mjs';
 import { ciAccess } from './ci-controls.mjs';
 import { integrationAccess, reviewDeliveryAccess } from './integration-runs.mjs';
 import {inventoryOperations} from './automatic-delivery-inventory.mjs';
+import {automaticVerifierClaimOperation} from './automatic-verifier-runtime.mjs';
 import {leaseQualificationOperation} from './automatic-delivery-qualification.mjs';
 import { deliveryPolicy } from './delivery-policy.mjs';
 import { collectLandedObservation, landedObservationReader } from './landed-observation.mjs';
@@ -36,7 +37,7 @@ const stagingWorkerOps = new Set(['claim', 'report', 'worker_pulse', 'recover_wo
 const environmentKeys = [
   'OBSERVATORY_VERIFIER_WORKER_KEY', 'OBSERVATORY_DELIVERY_WORKER_KEY',
   'OBSERVATORY_AUTOMATIC_DELIVERY_OWNER_ID', 'OBSERVATORY_AUTOMATIC_DELIVERY_SINCE', 'OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE',
-  'OBSERVATORY_AUTOMATIC_DELIVERY_VERIFIER_GRANT', 'OBSERVATORY_DELIVERY_GENERATIONS_ENABLED', 'OBSERVATORY_AUTOMATIC_DELIVERY_LEASE_MODE', 'OBSERVATORY_AUTOMATIC_DELIVERY_SOURCE_ROOTS',
+  'OBSERVATORY_AUTOMATIC_DELIVERY_VERIFIER_GRANT', 'OBSERVATORY_DELIVERY_GENERATIONS_ENABLED', 'OBSERVATORY_AUTOMATIC_DELIVERY_LEASE_MODE', 'OBSERVATORY_AUTOMATIC_DELIVERY_SOURCE_ROOTS', 'OBSERVATORY_AUTOMATIC_VERIFIER_BOOTSTRAP_ENABLED', 'OBSERVATORY_AUTOMATIC_POOL_LANE_RULESET_ID', 'OBSERVATORY_AUTOMATIC_DELIVERY_POOL_PUBLICATION_ENABLED',
   'ECC_LANDED_RECEIPT_COLLECTION_ENABLED',
   'DB', 'OBSERVATORY_TASK_ENGINE_OWNER_ID', 'OBSERVATORY_TASK_WORKER_KEY', 'OBSERVATORY_CI_OWNER_ID', 'OBSERVATORY_CODEX_CLOUD','OBSERVATORY_CODEX_SELECTORS',
   'OBSERVATORY_INTEGRATION_MERGE_OWNER_ID', 'OBSERVATORY_INTEGRATION_PUBLISH_OWNER_ID',
@@ -211,7 +212,7 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
       if (policy?.publish_enabled) scoped.GITHUB_INTEGRATION_PUBLISH_TOKEN=full.GITHUB_INTEGRATION_PUBLISH_TOKEN;
       if (policy?.ci_enabled) scoped.GITHUB_ACTIONS_TOKEN=full.GITHUB_ACTIONS_TOKEN;
       if (policy?.transfer_enabled) scoped.OBSERVATORY_INTEGRATION_TRANSFER_ENABLED='true';
-    } else if (isVerifier && name === 'verifier_v1' && ['claim','claim_task','report','events','heartbeat','interrupt','storage_wait','storage_resume','cleanup_eligibility'].includes(params.request?.op)) {
+    } else if (isVerifier && name === 'verifier_v1' && ['claim','claim_task',automaticVerifierClaimOperation,'report','events','heartbeat','interrupt','storage_wait','storage_resume','cleanup_eligibility'].includes(params.request?.op)) {
       params.verifier_key=workerKey;
     } else if (isExecutor && name === 'task_engine_v1' && stagingWorkerOps.has(params.request?.op)) {
       params.worker_key = workerKey;
@@ -259,7 +260,9 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
           const reject = (code, messageText) => response({ jsonrpc: '2.0', id: message.id, error: { code, message: messageText } });
           const named = message.params?.name;
           const args = message.params?.arguments ?? {};
-          if (trustedWorkerIngress && named==='delivery_v1') return error('Worker ingress authorization required',403);
+          if (trustedWorkerIngress && (named==='delivery_v1'||named==='verifier_v1'&&
+            (args.request?.op===automaticVerifierClaimOperation||Object.hasOwn(args,'verifier_key'))))
+            return error('Worker ingress authorization required',403);
           const forward = (runtime, scoped, payload) => runtime.worker.fetch(new Request(url, {
             method: 'POST', headers: request.headers, body: JSON.stringify(payload),
           }), scoped, context);

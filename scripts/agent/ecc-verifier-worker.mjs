@@ -336,11 +336,13 @@ export function verifierJournalMatchesTask(record,taskId) {
 // The supervisor must serialize calls per durable store and bind resolveWorkspace to
 // its authorized repository and checkout registry. It must not use model-supplied paths.
 export async function runVerifierCycle({store,transport,resolveWorkspace,execute=executeVerifier,
-  confirmCustody=confirmVerifierCustody,supportsCustody=false,workerId,workerVersion,heartbeatIntervalMs=30_000,storageScope,checkStorage,releaseWorkspace,taskId}) {
+  confirmCustody=confirmVerifierCustody,supportsCustody=false,workerId,workerVersion,heartbeatIntervalMs=30_000,storageScope,checkStorage,releaseWorkspace,taskId,automaticPool=false}) {
   let record=await store.load();
-  if(!verifierJournalMatchesTask(record,taskId))return {status:'scope_mismatch'};
+  if(!verifierJournalMatchesTask(record,taskId)||record&&Boolean(record.automatic_pool)!==automaticPool||
+    automaticPool&&(taskId!==undefined||!supportsCustody||!workerId||
+      record?.claim&&record.claim.policy?.policy_origin!=='automatic_delivery_pool'))return {status:'scope_mismatch'};
   const save=async value=>{
-    const scoped=taskId===undefined?value:{...value,scope_task_id:taskId};
+    const scoped=automaticPool?{...value,automatic_pool:true}:taskId===undefined?value:{...value,scope_task_id:taskId};
     await store.save(scoped);record=scoped;
   };
   let delivered=0, delivery, heartbeat;
@@ -430,10 +432,11 @@ export async function runVerifierCycle({store,transport,resolveWorkspace,execute
   }
   if(record.phase==='claim') {
     await ping(false);
-    const {claim}=await retryVerifierPoll('claim',()=>transport({op:taskId===undefined?'claim':'claim_task',receipt:record.receipt,...worker,supports_completion_review:true,
+    const {claim}=await retryVerifierPoll('claim',()=>transport({op:automaticPool?'claim_pool':taskId===undefined?'claim':'claim_task',receipt:record.receipt,...worker,supports_completion_review:true,
       ...(taskId===undefined?{}:{task_id:taskId}),
       ...(supportsCustody?{supports_custody:true,supports_staged_reviews:true,supports_delivery_generations:true}:{})}));
-    if(claim&&taskId!==undefined&&claim.task_id!==taskId)return {status:'scope_mismatch'};
+    if(claim&&(taskId!==undefined&&claim.task_id!==taskId||
+      automaticPool&&claim.policy?.policy_origin!=='automatic_delivery_pool'))return {status:'scope_mismatch'};
     if(!claim) {
       await save({...record,phase:'idle'});
       return {status:'idle'};

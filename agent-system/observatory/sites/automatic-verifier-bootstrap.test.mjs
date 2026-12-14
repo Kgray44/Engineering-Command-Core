@@ -25,7 +25,7 @@ function fixture(t) {
     automatic_delivery_since:new Date(now-1000).toISOString(),automatic_pool_lane_ruleset_id:42};
   const prepare=(extra={})=>prepareAutomaticVerifierPolicy({...scope,deliveryWorker:true,access,...extra});
   const makeLease=()=>claimDeliveryLease({...scope,enabled:true,capacity:10});
-  const verify=(body,role,readScope)=>verifierOperation({...scope,body,access:role,reviewDeliveryAccess:readScope});
+  const verify=(body,role,readScope)=>verifierOperation({...scope,body,access:role,reviewDeliveryAccess:readScope,automaticPoolTask:readScope?.automatic_delivery_verifier_grant?.task_id});
   return {sqlite,owner,repository,taskId,prepare,makeLease,verify,access};
 }
 

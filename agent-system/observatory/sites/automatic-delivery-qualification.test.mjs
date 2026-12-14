@@ -81,16 +81,16 @@ test('trusted VoyageWright ingress leases canonical candidates without requestin
   const preflight={op:'delivery_lease_inventory_preflight'};
   assert.deepEqual((await tick({extra:preflight})).candidates,[]);
   assert.equal((await tick({extra:inventory})).status,409,'native input cannot supply the independent tree');
-  const seed=(id,tree='e'.repeat(40))=>{
+  const seed=(id,tree='e'.repeat(40),purpose='custody')=>{
     const lease=bindingFor(id);
     const engine=JSON.parse(one.sqlite.prepare('SELECT engine FROM proposals WHERE task_id=?').get(id).engine);
     one.sqlite.prepare(`INSERT INTO verifier_reviews(owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,policy_id,state,snapshot,report,report_digest,updated_at)
       VALUES(?,?,?,?,?,?,?,?,?,'passed',?,?,?,?)`).run(owner,'live',app.repository,crypto.randomUUID(),id,lease.task_version,lease.attempt_id,lease.revision,crypto.randomUUID(),
-        JSON.stringify({purpose:'custody',base_revision:lease.base_revision,spec_version:lease.spec_version,
+        JSON.stringify({purpose,base_revision:lease.base_revision,spec_version:lease.spec_version,
           revision:lease.revision,branch:engine.attempts.at(-1).branch,
-          implementation_session:engine.attempts.at(-1).session_id}),JSON.stringify({outcome:'custody-sealed',tree}),'a'.repeat(64),now);
+          implementation_session:engine.attempts.at(-1).session_id}),JSON.stringify({outcome:purpose==='custody'?'custody-sealed':'passed',tree,...(purpose==='custody'?{}:{session_id:crypto.randomUUID()})}),'a'.repeat(64),now);
   };
-  for(const id of candidates.slice(0,3))seed(id);
+  seed(candidates[0]);seed(candidates[1]);seed(candidates[2],'e'.repeat(40),'completion');
   seed(candidates[3]);seed(candidates[3],'f'.repeat(40));
   seed(candidates[4]);
 

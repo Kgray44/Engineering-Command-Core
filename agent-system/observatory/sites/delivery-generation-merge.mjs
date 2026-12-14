@@ -26,7 +26,7 @@ const currentObservationSubject=`json_extract(i.record,'$.repository')=m.reposit
         WHERE next.owner_id=h.owner_id AND next.namespace=h.namespace AND next.repository=h.repository
           AND next.integration_id=h.integration_id AND next.ordinal>h.ordinal))`;
 
-export async function collectSentGenerationLanding({db,owner,namespace,repository,integrationId,taskId,operation_id,read,clock}) {
+export async function collectSentGenerationLanding({db,owner,namespace,repository,integrationId,taskId,operation_id,read,clock,pooled}) {
   if(namespace!=='live'||!id(operation_id)||typeof read!=='function')return null;
   const now=clock();
   if(!Number.isSafeInteger(now))return null;
@@ -35,9 +35,9 @@ export async function collectSentGenerationLanding({db,owner,namespace,repositor
     JOIN integration_runs i ON i.owner_id=m.owner_id AND i.namespace=m.namespace AND i.id=m.integration_id
     JOIN proposals p ON p.owner_id=i.owner_id AND p.namespace=i.namespace AND p.task_id=i.task_id
     WHERE m.owner_id=? AND m.namespace=? AND m.repository=?
-      AND (i.id=? OR (i.task_id=? AND m.landed_sha IS NULL)) AND ${currentObservationSubject}
+      AND (i.id=? OR (i.task_id=? AND m.landed_sha IS NULL)) AND (? IS NULL OR coalesce(json_extract(i.record,'$.policy.automatic_lease_pool'),0)=?) AND ${currentObservationSubject}
       AND json_extract(m.record,'$.landed_readback_until')>?
-    LIMIT 2`).bind(owner,namespace,repository,integrationId??null,taskId??null,now).all();
+    LIMIT 2`).bind(owner,namespace,repository,integrationId??null,taskId??null,pooled===undefined?null:Number(pooled),pooled===undefined?null:Number(pooled),now).all();
   if(results.length!==1)return null;
   const row=results[0], reservation=JSON.parse(row.reservation);
   const expires=reservation.landed_readback_until;
