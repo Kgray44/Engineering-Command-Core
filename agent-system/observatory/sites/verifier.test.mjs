@@ -156,18 +156,19 @@ test('a bounded real rejection with checkout-wide Git inventory is accepted, not
 });
 
 
-test('a worker interruption releases its claim and cannot become application evidence',async t=>{
+for(const reason of ['execution_stopped','storage_reserve_lost'])test('a worker interruption releases its claim and cannot become application evidence: '+reason,async t=>{
   const {run,sqlite}=fixture(t);
   const worker_id=crypto.randomUUID(), receipt=crypto.randomUUID();
   const {body:{review}}=await run({op:'enroll',task_id,attempt_id,revision});
   await run({op:'claim',receipt,worker_id},'worker',1100);
-  const interruption={op:'interrupt',id:review.id,receipt,worker_id,reason:'execution_stopped'};
+  const interruption={op:'interrupt',id:review.id,receipt,worker_id,reason};
   assert.equal((await run(interruption,'worker',1300)).status,200);
   assert.equal((await run(interruption,'worker',1310)).status,200);
   assert.equal((await run({op:'report',id:review.id,receipt,report:successful()},'worker',1400)).status,409);
   assert.equal(sqlite.prepare("SELECT COUNT(*) AS n FROM verifier_run_events WHERE kind='execution_interrupted'").get().n,1);
-  const row=sqlite.prepare('SELECT interrupted_at,report FROM verifier_reviews').get();
+  const row=sqlite.prepare('SELECT interrupted_at,interruption_reason,report FROM verifier_reviews').get();
   assert.equal(row.interrupted_at,1300);
+  assert.equal(row.interruption_reason,reason);
   assert.equal(row.report,null);
 });
 

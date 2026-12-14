@@ -14,6 +14,7 @@ const verifierTransportCodes=new Map([
 ]);
 export function verifierFailureClass(error) {
   if(Number.isInteger(error?.status)&&error.status>=400&&error.status<=599)return 'http_'+error.status;
+  if(error?.code==='ecc_verifier_storage_reserve_lost')return 'storage_reserve_lost';
   if(error?.name==='TimeoutError')return 'transport_timeout';
   if(error?.code==='ecc_invalid_rpc_envelope')return 'gateway_envelope';
   if(error?.code==='ecc_rpc_denied')return 'rpc_denied';
@@ -311,7 +312,10 @@ export async function executeVerifier({claim,cwd,schema,codex='codex',git='git',
       proc.kill();
       await Promise.race([terminated,delay(3000,undefined,{ref:false})]);
     }
-    throw Object.assign(error,{verifierStopped:stopped});
+    const reason=reserveController.signal.aborted
+      ? Object.assign(Error('Verifier stopped because the storage reserve was lost'),{code:'ecc_verifier_storage_reserve_lost',cause:error})
+      : error;
+    throw Object.assign(reason,{verifierStopped:stopped});
   } finally {
     if(reserveMonitor)clearInterval(reserveMonitor);
   }
@@ -504,7 +508,8 @@ export async function runVerifierCycle({store,transport,resolveWorkspace,execute
     } catch (error) {
       await flush();
       if (workerId && error.verifierStopped) {
-        await save({...record,phase:'interrupt'});
+        const reason=verifierFailureClass(error)==='storage_reserve_lost'?'storage_reserve_lost':null;
+        await save({...record,phase:'interrupt',...(reason?{interrupt_reason:reason}:{})});
       } else throw error;
     } finally {
       if (pump) clearInterval(pump);
@@ -527,12 +532,13 @@ export async function runVerifierCycle({store,transport,resolveWorkspace,execute
     }
   }
   if(record.phase==='interrupt') {
-    const interruption=await durableMutation({op:'interrupt',...claimIdentity(),reason:'execution_stopped'});
+    const reason=record.interrupt_reason==='storage_reserve_lost'?'storage_reserve_lost':'execution_stopped';
+    const interruption=await durableMutation({op:'interrupt',...claimIdentity(),reason});
     if(!interruption)return {status:'receipt_deferred',claim_id:record.claim.id};
     if (!interruption.accepted && !interruption.expired) throw Error('Verifier interruption receipt not observed');
     const claim_id=record.claim.id;
     await save({phase:'complete',receipt:record.receipt,review_id:claim_id});
-    return {status:'interrupted',claim_id};
+    return {status:'interrupted',claim_id,...(reason==='storage_reserve_lost'?{reason}:{})};
   }
   if(record.phase==='report') {
     await flush();
