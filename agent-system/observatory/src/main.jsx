@@ -42,6 +42,7 @@ import { defaultPreferences } from './workspace-preferences.mjs';
 const EngineeringAttention=lazy(()=>import('./engineering-attention.jsx').then(module=>({default:module.EngineeringAttention})));
 const loadEngineeringSettings=()=>import('./engineering-settings.jsx');
 const EngineeringSettings=lazy(()=>loadEngineeringSettings().then(module=>({default:module.EngineeringSettings})));
+const EngineeringSystemStatus=lazy(()=>loadEngineeringSettings().then(module=>({default:module.EngineeringSystemStatus})));
 const IntelligenceSettings=lazy(()=>import('./intelligence-settings.jsx').then(module=>({default:module.IntelligenceSettings})));
 const loadTaskControls=()=>import('./task-engine-controls.jsx');
 const loadCommandIntelligence=()=>import('./command-intelligence.jsx');
@@ -203,10 +204,15 @@ const [completedWorkstream,setCompletedWorkstream]=useState(null);
 const mergeRoute=/^#merge(?:\?(.*))?$/.exec(routeHash);
 const [githubFilters,setGitHubFilters]=useState({ runs:{query:'',state:'',group:'',oldest:false} });
 const defaultPullFilters = { query:'', group:'', state:settings&&preference.merge_state!=='all'?preference.merge_state:'',
-  review:preference.merge_review_requests, oldest:preference.merge_sort==='oldest' };
+  review:preference.merge_review_requests, sort:preference.merge_sort };
 const routeName=routeHash.slice(1).split('?')[0];
 const settingsRoute=/^#settings(?:\/([a-z]+))?$/.exec(routeHash);
-const page=settingsRoute?'settings':verifierRoute ? (verifierRoute.run?'verifier-run':'verifier') : projectRoute ? 'projects'
+const oldStatusSection=['github','connections','onboarding','security','data'].includes(settingsRoute?.[1])?settingsRoute[1]:null;
+const systemRoute=/^#system(?:\/([a-z]+))?$/.exec(routeHash);
+useEffect(()=>{
+  if(oldStatusSection)window.location.replace('#system/'+oldStatusSection);
+},[oldStatusSection]);
+const page=systemRoute||oldStatusSection?'system':settingsRoute?'settings':verifierRoute ? (verifierRoute.run?'verifier-run':'verifier') : projectRoute ? 'projects'
   : mergeRoute ? 'merge' : githubView ? (githubView.id ? 'github-detail' : githubView.kind)
     : taskRoute ? (taskRoute.id ? 'detail' : 'tasks')
       : memoryRoute ? 'memory' : commitRoute ? 'commit' : ['operations','activity','analytics','create','intelligence','changelog'].includes(routeName) ? routeName : 'overview';
@@ -357,7 +363,7 @@ useEffect(()=>{
 },[page]);
 const [legacyHistory,setLegacyHistory]=useState(null);
 const [deployedRevision,setDeployedRevision]=useState(null);
-const watchingTasks=(Boolean(taskRoute)||['overview','merge','operations','activity','settings'].includes(page))&&!demo;
+const watchingTasks=(Boolean(taskRoute)||['overview','merge','operations','activity','settings','system'].includes(page))&&!demo;
 const watchingExecution=watchingTasks&&engine.status==='available'&&(Boolean(engine.workerDispatch)||hasLiveTaskWork(engine.tasks));
 useEffect(()=>{
   if(!watchingExecution)return;
@@ -381,14 +387,15 @@ useEffect(()=>{
     try{await refresh(false,{quiet:true,signal:controller.signal});}
     finally{pending=false;}
   };
-  const timer=window.setInterval(update,30_000);
+  const interval=Number(preference.background_refresh_seconds)*1000;
+  const timer=interval>0?window.setInterval(update,interval):undefined;
   document.addEventListener('visibilitychange',update);
   return ()=>{
     controller.abort();
     window.clearInterval(timer);
     document.removeEventListener('visibilitychange',update);
   };
-},[watchingTasks,onTaskDetail]);
+},[watchingTasks,onTaskDetail,preference.background_refresh_seconds]);
 const automaticTelemetry=useAutomaticTelemetry({scope:!demo&&hasLiveFeed?telemetryScope:null,headers:verificationHeaders,refresh:()=>refresh(false)});
 const by=type=>records.filter(r=>r.record_type===type);
 const usingEngineRegistry=!demo&&!hasLiveFeed&&engine.status==='available';
@@ -553,7 +560,7 @@ const retryPublication=async()=>{
 const [projectRefresh,setProjectRefresh]=useState(0);
 const [verifierRefresh,setVerifierRefresh]=useState(0);
 const [verifierActionSlot,setVerifierActionSlot]=useState(null);
-const title=({overview:'Engineering overview',operations:'Execution',activity:'Activity and attention',memory:'Engineering Memory',commit:'Repository change',changelog:'Release notes',projects:'Project Control Center',tasks:'Task Control Center',verifier:'The Verifier','verifier-run':'Verification run',detail:current?.title??'Task inspection',merge:'Merge Workspace',analytics:'Engineering analytics',create:'Create task',intelligence:'Intelligence settings',settings:'Settings',pulls:'Pull requests',runs:'CI runs','github-detail':githubView?.kind==='pulls'?'Pull request':'CI run'})[page],desc=({overview:'',operations:'Worker availability and recorded execution',projects:'Manage milestones and engineering work by project',tasks:'Create and manage private proposals. Inspect Tasks and their execution records.',verifier:'Independent verification and engineering assurance','verifier-run':'',detail:'Complete execution trace and acceptance evidence',merge:'Inspect pull requests, required checks, and verified merges into main',analytics:'Delivery, verification, and execution observations',create:'Structured engineering task intake',intelligence:'Connection, privacy and spending controls',pulls:'Find changes and inspect their GitHub details',runs:'Inspect workflow outcomes, jobs, and steps','github-detail':''})[page];
+const title=({overview:'Engineering overview',operations:'Execution',activity:'Activity and attention',memory:'Engineering Memory',commit:'Repository change',changelog:'Release notes',projects:'Project Control Center',tasks:'Task Control Center',verifier:'The Verifier','verifier-run':'Verification run',detail:current?.title??'Task inspection',merge:'Merge Workspace',analytics:'Engineering analytics',create:'Create task',intelligence:'Intelligence settings',settings:'Settings',system:'System status',pulls:'Pull requests',runs:'CI runs','github-detail':githubView?.kind==='pulls'?'Pull request':'CI run'})[page],desc=({overview:'',operations:'Worker availability and recorded execution',projects:'Manage milestones and engineering work by project',tasks:'Create and manage private proposals. Inspect Tasks and their execution records.',verifier:'Independent verification and engineering assurance','verifier-run':'',detail:'Complete execution trace and acceptance evidence',merge:'Inspect pull requests, required checks, and verified merges into main',analytics:'Delivery, verification, and execution observations',create:'Structured engineering task intake',intelligence:'Connection, privacy and spending controls',pulls:'Find changes and inspect their GitHub details',runs:'Inspect workflow outcomes, jobs, and steps','github-detail':''})[page];
 useEffect(()=>{document.title=title+' · '+(application?.name??'Engineering Command Core')},[title,application?.name]);
 const repository=application?.repository??github?.repository??null;
 const githubUi={Metric,Panel,Rise,Status,repository};
@@ -584,7 +591,7 @@ const setMode=mode=>{
   refresh(mode);
 };
 const refreshWorkspace=()=>{
-  if(page==='settings')setSettingsRefresh(version=>version+1);
+  if(page==='settings'||page==='system')setSettingsRefresh(version=>version+1);
   else if(page==='projects')setProjectRefresh(version=>version+1);
   else if(verifierRoute)setVerifierRefresh(version=>version+1);
   else refresh();
@@ -848,11 +855,15 @@ return <div className="app-shell ecc-shell" data-workspace={activeNavigation} da
     runs={integrationRuns.runs} runError={integrationRuns.error} worker={engine.workerDispatch}
     summaries={summaries} headers={verificationHeaders} settings={settings} demo={demo} Panel={Panel} Status={Status}/>
 </Suspense>}
-{page==='settings'&&<Suspense fallback={<p role="status">Loading Settings…</p>}>
+ {page==='settings'&&<Suspense fallback={<p role="status">Loading Settings.</p>}>
   {settingsError&&<p className="notice" role="status">{settingsError}</p>}
   <EngineeringSettings category={settingsRoute?.[1]} headers={verificationHeaders} settings={settings}
-    onSettings={acceptSettings} sidebarPreference={sidebarPreference} github={github} dispatch={dispatchStatus} worker={engine.workerDispatch}
-    execution={execution} engine={engine} demo={demo} Panel={Panel}
+    onSettings={acceptSettings} sidebarPreference={sidebarPreference} demo={demo} Panel={Panel}/>
+</Suspense>}
+{page==='system'&&<Suspense fallback={<p role="status">Loading system status.</p>}>
+  {settingsError&&<p className="notice" role="status">{settingsError}</p>}
+  <EngineeringSystemStatus category={systemRoute?.[1]??oldStatusSection} headers={verificationHeaders} settings={settings}
+    github={github} dispatch={dispatchStatus} worker={engine.workerDispatch} execution={execution} engine={engine} demo={demo}
     telemetryRecovery={!demo&&proposals&&<ExecutionFeed headers={verificationHeaders} onRefresh={()=>refresh(false)}
       automatic={telemetryScope?automaticTelemetry:null}/>}/>
 </Suspense>}

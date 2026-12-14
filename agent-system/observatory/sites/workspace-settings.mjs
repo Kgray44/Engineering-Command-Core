@@ -1,3 +1,4 @@
+import { taskExecutionCapacity, validTaskExecutionCapacity } from '../task-execution-capacity.mjs';
 import { validCustomProjectTemplates } from '../src/project-templates.mjs';
 import { defaultPreferences, preferenceFields } from '../src/workspace-preferences.mjs';
 
@@ -14,7 +15,9 @@ export async function workspaceSettings({ db, owner, namespace, body, facts }) {
   const current = await select('SELECT version, preferences, updated_at FROM workspace_preferences WHERE owner_id = ? AND namespace = ?').first();
   if (body === undefined) {
     const { results } = await select('SELECT version, preferences, updated_at FROM workspace_preference_events WHERE owner_id = ? AND namespace = ? ORDER BY version DESC LIMIT 15').all();
-    return result({ ...facts, preferences: snapshot(current), audit: results.map(snapshot) });
+    const preferences=snapshot(current), configured=Number(preferences.values.execution_slots);
+    const capacity=validTaskExecutionCapacity(configured)?configured:taskExecutionCapacity;
+    return result({ ...facts, capacity, preferences, audit: results.map(snapshot) });
   }
   if (!body || !['save', 'reset'].includes(body.op) || !Number.isSafeInteger(body.expected_version) || body.expected_version < 0) {
     return error('Invalid settings request', 400);

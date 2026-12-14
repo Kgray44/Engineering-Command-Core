@@ -25,7 +25,6 @@ import { isTaskWorkerKey } from './task-engine.mjs';
 import { readProjectActivity, readPendingProjectReviews } from './project-activity.mjs';
 import { readDataHealth } from './data-health.mjs';
 import { workspaceSettings } from './workspace-settings.mjs';
-import { taskExecutionCapacity } from '../task-execution-capacity.mjs';
 import { sha256 } from './task-telemetry.mjs';
 import { createWorker } from './worker.mjs';
 
@@ -398,7 +397,6 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
                 ...(connector !== originRuntime && resolve(env, owner, connector) ? { connector_origin: connector.origin } : {}),
               },
             },
-            capacity: taskExecutionCapacity,
             integration: integrationAccess(scoped, owner, namespace),
           };
           const result = await workspaceSettings({ db: scoped.DB, owner, namespace, body, facts });

@@ -64,7 +64,7 @@ export function GitHubActivityList({ kind, group, filters = emptyFilters, setFil
       ['Recent passed runs', countRecent(x => x === 'success'), CheckCircle2, recentMeta],
       ['Recent failed runs', countRecent(failedRun), CircleX, recentMeta]];
   const update = (key, value) => setFilters({ ...filters, [key]: value });
-  const filtering = Boolean(filters.query || filters.state || filters.group || filters.oldest || filters.trigger || (filters.review && filters.review !== 'any'));
+  const filtering = Boolean(filters.query || filters.state || filters.group || filters.oldest || filters.sort && filters.sort!=='newest' || filters.trigger || (filters.review && filters.review !== 'any'));
 
   return <div className="ops-repository-view">
     <div className="metrics github-activity-metrics">{stats.map(([name, value, Icon, meta], index) =>
@@ -90,9 +90,11 @@ export function GitHubActivityList({ kind, group, filters = emptyFilters, setFil
         {!pr && triggers.length > 0 && <label>Trigger <select value={filters.trigger ?? ''} onChange={event => update('trigger', event.target.value)}>
           <option value="">All triggers</option>{triggers.map(value => <option key={value} value={value}>{label(value)}</option>)}
         </select></label>}
-        <label>Order <select value={filters.oldest ? 'old' : 'new'} onChange={event => update('oldest', event.target.value === 'old')}>
+        {pr ? <label>Order <select value={filters.sort||'newest'} onChange={event=>update('sort',event.target.value)}>
+          <option value="updated">Recently updated</option><option value="newest">Newest first</option><option value="oldest">Oldest first</option>
+        </select></label> : <label>Order <select value={filters.oldest ? 'old' : 'new'} onChange={event => update('oldest', event.target.value === 'old')}>
           <option value="new">Newest first</option><option value="old">Oldest first</option>
-        </select></label>
+        </select></label>}
       </div>
       {filtering && <button className="quiet-button" type="button" onClick={() => setFilters(emptyFilters)}>Reset filters</button>}
       {!rows.length && <p className="low">{group?.status === 'unavailable' ? group.reason

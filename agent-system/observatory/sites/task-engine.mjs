@@ -6,7 +6,7 @@ import { executionOptions, validateExecutionSettings, allowedThinking } from '..
 import { proposedTask, validateNewTask } from '../intake.mjs';
 import { validCheckoutDiagnostic } from '../checkout-diagnostic.mjs';
 import { executionFailureCategories } from '../execution-failure.mjs';
-import { taskExecutionCapacity } from '../task-execution-capacity.mjs';
+import { taskExecutionCapacity, maximumTaskExecutionCapacity } from '../task-execution-capacity.mjs';
 import { operationId, priorities, proposalControl } from './proposal-controls.mjs';
 import { sha256 } from './task-telemetry.mjs';
 
@@ -713,6 +713,12 @@ const workerOperations = new Set(['claim', 'report', 'worker_pulse', 'recover_wo
 const workerStates = new Set(['available', 'busy', 'claim_rejected', 'task_connection_unavailable',
   'storage_guard_timeout', 'storage_reserve_denied', 'storage_guard_unavailable']);
 const workerFreshnessMs = 60_000;
+// Application partitions isolate preference rows; both the initial read and
+// final claim CAS use the same normalized owner/namespace policy.
+const savedExecutionCapacity = `COALESCE((SELECT CASE
+  WHEN json_type(w.preferences,'$.execution_slots')='text' AND json_extract(w.preferences,'$.execution_slots') IN (${Array.from({length:maximumTaskExecutionCapacity},(_,i)=>"'"+(i+1)+"'").join(',')})
+  THEN CAST(json_extract(w.preferences,'$.execution_slots') AS INTEGER) END
+  FROM workspace_preferences w WHERE w.owner_id=? AND w.namespace=?), ${taskExecutionCapacity})`;
 export const workerLivenessMaxAgeMs = 86_400_000;
 
 export async function taskOperation({ db, owner, namespace, body, access, validate, revision, repository, projectId, projectAware = false, cloudEnabled = false, selectorsEnabled = false, now = Date.now(), deliveryRepair, publishedVerifierRepair }) {
@@ -741,6 +747,9 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
     return failure(409,'Cloud Codex is not configured for this application');
   }
   const query = (sql, ...args) => db.prepare(sql).bind(...args);
+  const executionCapacity = async () => projectAware
+    ? (await query('SELECT '+savedExecutionCapacity+' AS capacity',owner,namespace).first()).capacity
+    : taskExecutionCapacity;
   if (body.op === 'worker_pulse') {
     if (!operationId.test(body.worker_id) || !workerStates.has(body.worker_state) || !validWorkerScope(body.task_ids) ||
         (body.conversation_continuation !== undefined && typeof body.conversation_continuation !== 'boolean')) {
@@ -760,7 +769,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
     `, owner, namespace, body.worker_id, now, executor==='codex_cloud' ? cloudWorkerPrefix+body.worker_state : body.worker_state,
       body.task_ids ? JSON.stringify(body.task_ids) : null, body.conversation_continuation === undefined ? null : Number(body.conversation_continuation),
       ...(['available', 'busy'].includes(body.worker_state) ? [null, null] : [body.worker_state, now])).run();
-    return success({ seen_at: timestamp(now) });
+    return success({ seen_at: timestamp(now), ...(projectAware?{execution_slots:await executionCapacity()}: {}) });
   }
   const rows = new Map((await readTaskRows({ db, owner, namespace, now })).map(row => [row.task_id, row]));
   const projectGate = `
@@ -774,7 +783,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
     'SELECT task_id FROM proposals WHERE owner_id = ? AND namespace = ? AND NOT ' + projectGate,
     owner, namespace).all()).results.map(row => row.task_id)) : new Set();
   const currentRow = rows.get(body.task_id);
-  const slotsInUse = () => [...rows.values()].filter(row => details(row).attempts.at(-1)?.state === 'running').length;
+  const slotsInUse = () => [...rows.values()].filter(row => details(row).attempts.at(-1)?.state==='running').length;
   const observeDispatch = async row => {
     const { results } = await query(`
       SELECT worker_id, seen_at, state, task_scope, conversation_continuation, last_error, last_error_at FROM task_worker_liveness
@@ -803,7 +812,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
       ...(cloudEnabled ? { cloud_available: results.some(worker => isCloudPulse(worker.state) &&
         pulseState(worker.state) === 'available' && now - worker.seen_at < workerFreshnessMs) } : {}),
       active_slots: slots,
-      total_slots: taskExecutionCapacity,
+      total_slots: await executionCapacity(),
       ...(!row ? { workers, active_workers: assignments.size - Number(assignments.has(null)),
         unassigned_slots: assignments.get(null)?.length ?? 0 } : {}),
       ...(lastError ? { last_error: { state: lastError.last_error, at: timestamp(lastError.last_error_at) } } : {}),
@@ -891,7 +900,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
       WHERE p.version IS NOT json_extract(expected.value, '$[1]'))
   `;
   const snapshotArgs = () => [owner, namespace, rows.size, snapshot(), owner, namespace];
-  const save = async (row, task, lifecycle, { priority = row.priority, kind, id = body.operation_id, eventDigest, attemptId, receipt = {}, fenceGraph = true } = {}) => {
+  const save = async (row, task, lifecycle, { priority = row.priority, kind, id = body.operation_id, eventDigest, attemptId, receipt = {}, fenceGraph = true, claimedSlots } = {}) => {
     task = { ...task, state: stateForV1[lifecycle.state] ?? lifecycle.state };
     if (!validate(task)) return null;
     if (terminal.has(lifecycle.state) && lifecycle.state !== 'failed') {
@@ -905,6 +914,8 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
     const next = { ...lifecycle, event: { ...event(id, kind, version, lifecycle.state, attemptId, eventDigest), ...receipt } };
     const guard = (fenceGraph ? unchangedGraph : 'version = ?') + (projectAware && (kind === 'claim' || ciFollowup) ? ' AND ' + projectGate : '');
     const args = fenceGraph ? snapshotArgs() : [row.version];
+    const executionCapacityFence=claimedSlots!==undefined?' AND '+savedExecutionCapacity+' > ?':'';
+    if(claimedSlots!==undefined)args.push(owner,namespace,claimedSlots);
     const repairFence=verifierFollowup ? ` AND EXISTS (
       SELECT 1 FROM verifier_reviews v JOIN verifier_policies k ON k.owner_id=v.owner_id AND k.namespace=v.namespace
         AND k.repository=v.repository AND k.task_id=v.task_id AND k.id=v.policy_id
@@ -925,7 +936,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
     try {
       result = await query(`
       UPDATE proposals SET record = ?, engine = ?, version = ?, priority = ?
-      WHERE owner_id = ? AND namespace = ? AND task_id = ? AND github_state IS ? AND ${guard}${repairFence}${ciFence}
+      WHERE owner_id = ? AND namespace = ? AND task_id = ? AND github_state IS ? AND ${guard}${executionCapacityFence}${repairFence}${ciFence}
       RETURNING *
     `, JSON.stringify(task), JSON.stringify(next), version, priority, owner, namespace, row.task_id, row.github_state, ...args).first();
     } catch(error) {
@@ -953,7 +964,12 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
     if (hasCycle(id, task, rows)) return failure(409, 'Dependency cycle');
     const priority = body.fields.priority ?? 'normal';
     if (!priorities.includes(priority)) return failure(400, 'Invalid priority');
-    const lifecycle = { state: 'proposed', attempts: [], prerequisites: [], evidence: [], event: event(body.operation_id, 'register', 1, 'proposed') };
+    const defaultLimit = projectAware ? (await query(
+      "SELECT json_extract(preferences,'$.new_task_attempt_minutes') AS minutes FROM workspace_preferences WHERE owner_id=? AND namespace=?",
+      owner,namespace).first())?.minutes : undefined;
+    const lifecycle = { state: 'proposed', attempts: [], prerequisites: [], evidence: [],
+      ...(['10','20','30'].includes(defaultLimit)?{max_attempt_minutes:Number(defaultLimit)}:{}),
+      event: event(body.operation_id, 'register', 1, 'proposed') };
     const result = await query(`
       INSERT OR IGNORE INTO proposals (owner_id, namespace, task_id, created_at, record, engine, priority, stale_revision${projectId ? ', project_id' : ''})
       SELECT ?, ?, ?, ?, ?, ?, ?, ?${projectId ? ', ?' : ''} WHERE ${unchangedGraph}
@@ -977,7 +993,8 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
         if (!await save(row, task, lifecycle, { kind: 'dependency_cancelled', id: crypto.randomUUID(), eventDigest: 'scheduler' })) return conflict();
       }
     }
-    if (running >= taskExecutionCapacity) return success({ claim: null, dispatch_state:'busy' });
+    const claimedSlots = projectAware ? running : undefined;
+    if (running >= await executionCapacity()) return success({ claim: null, dispatch_state:'busy' });
     const candidate = admitted.filter(row => !body.task_ids || body.task_ids.includes(row.task_id)).map(row => rows.get(row.task_id))
       .filter(row => {
         const lifecycle=details(row);
@@ -1032,7 +1049,7 @@ export async function taskOperation({ db, owner, namespace, body, access, valida
         item.reason = 'The claiming worker does not support addendum checkpoints';
       }
     }
-    if (!await save(candidate, task, lifecycle, { kind: 'claim', attemptId: attempt.id })) return conflict();
+    if (!await save(candidate, task, lifecycle, { kind: 'claim', attemptId: attempt.id, claimedSlots })) return conflict();
     return success({ claim: claimPayload(record(rows.get(candidate.task_id)), lifecycle, attempt, body.separate_execution_notes === true) });
   }
 

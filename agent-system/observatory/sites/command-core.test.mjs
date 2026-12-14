@@ -838,3 +838,63 @@ test('Project and Subproject theme icons and optional colors round-trip through 
   assert.equal((await list()).body.categories.find(entry=>entry.id===cat).color,'#38BDF8');
   assert.equal((await list()).body.categories.find(entry=>entry.id===cat).icon,'monitor');
 });
+
+test('saved execution slots rise above four, share the application queue, and never preempt active work',async t=>{
+  const {workerRPC,call,task,env}=setup(t,{deliveryIngress:true});
+  env.ONE.OBSERVATORY_CODEX_CLOUD='enabled';
+  const rpcWorker=async(app,request)=>(await workerRPC(app,'task_engine_v1',
+    {application_id:fixture[app].id,request},(app?'b':'a').repeat(64))).body.result.structuredContent;
+  const register=async(app,executor='codex')=>{
+    const init=await task(app,{op:'register',fields:taskFields,operation_id:crypto.randomUUID()});
+    assert.equal(init.status,201);
+    const task_id=init.body.task.id;
+    const result=await task(app,{op:'command',task_id,expected_version:init.body.version,operation_id:crypto.randomUUID(),
+      action:{type:'admit',executor}});
+    assert.equal(result.status,200,JSON.stringify(result));
+    return task_id;
+  };
+  const claim=(app,task_id,operation_id=crypto.randomUUID(),executor='codex')=>
+    rpcWorker(app,{op:'claim',operation_id,task_ids:[task_id],executor});
+  const pulse=app=>rpcWorker(app,{op:'worker_pulse',worker_id:crypto.randomUUID(),worker_state:'available'});
+  const save=(slots,expected_version=0)=>call(0,'/api/settings',{op:'save',expected_version,values:{execution_slots:slots}});
+  assert.equal((await call(0,'/api/settings')).body.preferences.values.execution_slots,'4');
+  assert.equal((await save('9')).status,400);
+  assert.equal((await save('5')).status,200);
+  assert.equal((await pulse(0)).execution_slots,5);
+  assert.equal((await pulse(1)).execution_slots,4);
+  const ids=[];
+  for(let i=0;i<6;i++)ids.push(await register(0));
+  const other=await register(1);
+  const operation_id=crypto.randomUUID();
+  const firstClaim=await claim(0,ids[0],operation_id);
+  assert.equal(firstClaim.claim.task.id,ids[0]);
+  for(let i=1;i<5;i++)assert.equal((await claim(0,ids[i])).claim.task.id,ids[i]);
+  assert.equal((await claim(0,ids[5])).dispatch_state,'busy','a sixth local task waits');
+  const cloud=await register(0,'codex_cloud');
+  assert.equal((await claim(0,cloud,crypto.randomUUID(),'codex_cloud')).dispatch_state,'busy','Cloud shares the task admission ceiling');
+  assert.equal((await claim(1,other)).claim.task.id,other);
+  const state=(await task(0,{op:'list'})).body.worker_dispatch;
+  assert.equal(state.active_slots,5);
+  assert.equal(state.total_slots,5);
+  assert.equal((await save('2',1)).status,200);
+  assert.equal((await pulse(0)).execution_slots,2);
+  assert.equal((await claim(0,ids[0],operation_id)).claim.attempt.id,firstClaim.claim.attempt.id);
+  assert.equal((await task(0,{op:'get',task_id:ids[0]})).body.task.state,'running','lowering the cap never stops active work');
+  assert.equal((await claim(0,ids[5])).dispatch_state,'busy');
+});
+test('new-task attempt default is snapped at registration with exact policy and explicit override',async t=>{
+  const {task,call}=setup(t,{deliveryIngress:true});
+  const create=async()=>(await task(0,{op:'register',fields:taskFields,operation_id:crypto.randomUUID()})).body;
+  const before=await create();
+  assert.equal(before.lifecycle.max_attempt_minutes,30);
+  const setting='/api/settings';
+  assert.equal((await call(0,setting,{op:'save',expected_version:0,values:{new_task_attempt_minutes:'20',background_refresh_seconds:'60'}})).status,200);
+  assert.equal((await call(0,setting)).body.preferences.values.background_refresh_seconds,'60');
+  assert.equal((await call(1,setting)).body.preferences.values.background_refresh_seconds,'30');
+  const after=await create();
+  assert.equal(after.lifecycle.max_attempt_minutes,20);
+  assert.equal((await task(0,{op:'get',task_id:before.task.id})).body.lifecycle.max_attempt_minutes,30);
+  const override=await task(0,{op:'command',task_id:after.task.id,operation_id:crypto.randomUUID(),expected_version:after.version,
+    action:{type:'admit',executor:'codex',max_attempt_minutes:10}});
+  assert.equal(override.body.lifecycle.max_attempt_minutes,10);
+});

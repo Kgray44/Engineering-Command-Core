@@ -51,7 +51,7 @@ test('Settings tiles preserve navigation, preferences and application isolation'
       const settings = await page.locator('main').innerText();
       throw new Error(applicationId + ' Settings failed to render: ' + settings.slice(0, 1200) + '\n' + errors.join('\n'), { cause: error });
     });
-    assert.equal(await tiles.count(), 12);
+    assert.equal(await tiles.count(), 7);
     await page.waitForFunction(id => document.documentElement.dataset.engineeringApplication === id, applicationId);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
     if (output) await page.screenshot({ path: join(output, applicationId + '-settings.png'), fullPage: true });
@@ -66,9 +66,55 @@ test('Settings tiles preserve navigation, preferences and application isolation'
     await page.reload();
     await density.waitFor();
     assert.equal(await density.inputValue(), 'compact');
+    assert.equal(await page.locator('.ecc-shell').getAttribute('data-density'),'compact');
+    if(applicationId==='aetherwake'){
+      await page.clock.install();
+      const refresh=page.getByLabel('Background refresh');
+      const save=()=>page.getByRole('button',{name:'Save changes'}).click();
+      await refresh.selectOption('0');
+      await save();
+      await page.getByText('Settings saved.',{exact:true}).waitFor();
+      const backgroundRequests=[];
+      const watch=request=>{if(new URL(request.url()).pathname==='/api/overview')backgroundRequests.push(request.url());};
+      page.on('request',watch);
+      await page.clock.fastForward(35_000);
+      assert.equal(backgroundRequests.length,0,'Off disables periodic workspace refresh');
+      await refresh.selectOption('15');
+      await save();
+      await page.getByText('Settings saved.',{exact:true}).waitFor();
+      assert.equal((await stage.run('/api/settings')).body.preferences.values.background_refresh_seconds,'15');
+      await Promise.all([page.waitForRequest(request=>new URL(request.url()).pathname==='/api/overview'),
+        page.clock.fastForward(16_000)]);
+      assert.equal(backgroundRequests.length,1,'the saved interval drives the actual refresh request');
+      page.off('request',watch);
+    }
     if (output) await page.screenshot({ path: join(output, applicationId + '-settings-general.png'), fullPage: true });
     await page.getByRole('link', { name: 'Back to all settings' }).click();
-    await tiles.filter({ hasText: 'Repository onboarding' }).click();
+    for(const label of ['GitHub', 'Connections', 'Repository onboarding', 'Security', 'Data & Backup'])
+      assert.equal(await tiles.filter({has:page.getByRole('heading',{name:label,exact:true})}).count(),0);
+    await tiles.filter({hasText:'Codex & Workers'}).click();
+    const localLimit=page.getByLabel('Execution slots');
+    assert.equal(await localLimit.inputValue(),'4');
+    await localLimit.selectOption('5');
+    await page.getByRole('button',{name:'Save changes'}).click();
+    await page.getByText('Settings saved.', {exact:true}).waitFor();
+    await page.reload();
+    assert.equal(await localLimit.inputValue(),'5');
+    await page.goto(stage.origin+'/#settings/scheduling');
+    assert.equal(await page.getByLabel('Time limit per attempt for new tasks').inputValue(),'30');
+    await page.goto(stage.origin+'/#settings/integration');
+    await page.getByRole('switch',{name:'Open pull requests automatically'}).waitFor();
+    await page.getByLabel('Default pull request sort').selectOption('newest');
+    await page.getByRole('button',{name:'Save changes'}).click();
+    await page.getByText('Settings saved.',{exact:true}).waitFor();
+    await page.goto(stage.origin+'/#settings/notifications');
+    await page.getByLabel('Failure alerts').waitFor();
+    await page.goto(stage.origin+'/#settings/projects');
+    await page.getByLabel('Project layout').waitFor();
+    await page.goto(stage.origin+'/#settings/intelligence');
+    await page.getByRole('button',{name:'Save Intelligence settings'}).waitFor();
+    await page.goto(stage.origin+'/#settings/onboarding');
+    await page.waitForURL('**/#system/onboarding');
     await page.getByRole('heading', { name: 'Repository onboarding', exact: true }).first().waitFor();
     assert.deepEqual(errors, []);
     await page.close();
