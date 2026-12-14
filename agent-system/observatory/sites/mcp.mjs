@@ -1,4 +1,6 @@
 import {collectLandedObservation,landedObservationReader} from './landed-observation.mjs';
+import {inventoryOperations} from './automatic-delivery-inventory.mjs';
+import {leaseQualificationOperation} from './automatic-delivery-qualification.mjs';
 import {generationTransferOperations} from './delivery-generation-worker.mjs';
 import { githubAppRepositoryReader } from './github-app-reader.mjs';
 import { readBounded } from './github.mjs';
@@ -23,7 +25,9 @@ const tools=[
 
  {name:'delivery_v1',description:'Advance one eligible independently reviewed Task using the live repository defaults. A dedicated delivery credential is required.',
    inputSchema:{type:'object',additionalProperties:false,required:['request'],properties:{
-     request:{type:'object',required:['op','operation_id'],properties:{op:{enum:['delivery_tick','integration_claim','integration_begin','integration_report']},operation_id:{type:'string',format:'uuid'}}},
+     request:{type:'object',required:['op','operation_id'],properties:{op:{enum:['delivery_tick','integration_claim','integration_begin','integration_report',leaseQualificationOperation,...inventoryOperations]},operation_id:{type:'string',format:'uuid'},
+       task_id:{type:'string'},task_version:{type:'integer'},attempt_id:{type:'string'},spec_version:{type:'integer'},
+       revision:{type:'string'},base_revision:{type:'string'},tree:{type:'string'},raw_inventory:{type:'string',maxLength:4140}}},
      delivery_key:{type:'string'}
    }}},
  {name:'verifier_v1',description:'Private scoped candidate assessment. Reports cannot authorize publication, acceptance, or merge.',
@@ -111,14 +115,24 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
    if (!application||args.verification!==undefined||owner!==env.OBSERVATORY_TASK_ENGINE_OWNER_ID ||
        !isTaskWorkerKey(key)||[env.OBSERVATORY_TASK_WORKER_KEY,env.OBSERVATORY_VERIFIER_WORKER_KEY].includes(key)||
        !isTaskWorkerKey(args.delivery_key)||await sha256(args.delivery_key)!==await sha256(key) ||
-       !(['delivery_tick','integration_claim','integration_begin','integration_report'].includes(args.request?.op)||
-         generationTransferOperations.has(args.request?.op))) return result({status:403,error:'Separate live delivery authorization required'},true);
+       !(['delivery_tick','integration_claim','integration_begin','integration_report',leaseQualificationOperation].includes(args.request?.op)||
+         generationTransferOperations.has(args.request?.op)||inventoryOperations.has(args.request?.op))) return result({status:403,error:'Separate live delivery authorization required'},true);
    const rerunJob=integrationCIRerunner({env,owner,verification:null,fetcher,repository});
    const access={...integrationAccess(env,owner,'live'),ci_enabled:Boolean(rerunJob)};
    if(generationTransferOperations.has(args.request.op)&&!access.generations_enabled)
      return result({status:403,error:'Scoped generation delivery is disabled'},true);
    if(!access.automatic_delivery_enabled)
      return result({status:403,error:'Autonomous delivery worker unavailable'},true);
+   if(args.request.op===leaseQualificationOperation||inventoryOperations.has(args.request.op)) {
+     let roots=null;
+     if(inventoryOperations.has(args.request.op)&&typeof env.OBSERVATORY_AUTOMATIC_DELIVERY_SOURCE_ROOTS==='string'&&
+       env.OBSERVATORY_AUTOMATIC_DELIVERY_SOURCE_ROOTS.length<=3600) {
+       try { roots=JSON.parse(env.OBSERVATORY_AUTOMATIC_DELIVERY_SOURCE_ROOTS); } catch { /* invalid owner binding fails closed */ }
+     }
+     const response=await integrationOperation({db:env.DB,owner,namespace,repository,body:args.request,
+       access:{...access,automatic_delivery_lease_source_roots:roots},worker:true,deliveryWorker:true});
+     return result({status:response.status,...response.body},response.status>=400);
+   }
    let readerStatus=null;
    const reader=githubAppRepositoryReader({issuer:env.ECC_GITHUB_CHECKS_APP_ID,installation:env.ECC_GITHUB_CHECKS_INSTALLATION_ID,
      secret:env.ECC_GITHUB_CHECKS_APP_PEM,repository,fetcher,diagnostic:status=>{readerStatus=status;}});

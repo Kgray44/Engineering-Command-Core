@@ -1,9 +1,10 @@
 import {operationId} from './proposal-controls.mjs';
+import {maxAutomaticDeliveryLeases} from './automatic-delivery-leases.mjs';
 import {workerFreshMs} from './verifier-projection.mjs';
 
 const coreKeys = Object.freeze(['auto_ci','auto_pr','auto_merge']);
-export const deliveryKeys = Object.freeze([...coreKeys,'pre_pr_completion_check']);
-export const deliveryDefaults = Object.freeze({auto_ci:true,auto_pr:true,auto_merge:true,pre_pr_completion_check:false});
+export const deliveryKeys = Object.freeze([...coreKeys,'pre_pr_completion_check','automatic_delivery_limit']);
+export const deliveryDefaults = Object.freeze({auto_ci:true,auto_pr:true,auto_merge:true,pre_pr_completion_check:false,automatic_delivery_limit:maxAutomaticDeliveryLeases});
 
 const result=(status,body)=>({status,body});
 const fail=(status,error)=>result(status,{error});
@@ -85,7 +86,8 @@ export async function deliveryPolicy({db,owner,namespace,repository,access,worke
   }
   const {settings,expected_version:version}=body;
   if (!Number.isSafeInteger(version)||version<0||!settings||typeof settings!=='object'||Array.isArray(settings)||
-      !Object.keys(settings).every(key=>deliveryKeys.includes(key)&&typeof settings[key]==='boolean')||
+      !Object.keys(settings).every(key=>deliveryKeys.includes(key)&&(key==='automatic_delivery_limit'?
+        Number.isSafeInteger(settings[key])&&settings[key]>=1&&settings[key]<=maxAutomaticDeliveryLeases:typeof settings[key]==='boolean'))||
       !coreKeys.every(key=>Object.hasOwn(settings,key))) {
     return fail(400,'Specify valid delivery preferences and the current version');
   }

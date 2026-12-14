@@ -7,7 +7,7 @@ import { readFileSync } from 'node:fs';
 import { integrationAccess, integrationOperation } from './integration-runs.mjs';
 import { githubIntegration } from './github-integration.mjs';
 
-const all = { auto_ci:true, auto_pr:true, auto_merge:true, pre_pr_completion_check:false };
+const all = { auto_ci:true, auto_pr:true, auto_merge:true, pre_pr_completion_check:false, automatic_delivery_limit:10 };
 const off = { ...all, auto_merge:false };
 function setup() {
   const sqlite=new DatabaseSync(':memory:');
@@ -358,4 +358,18 @@ test('owner Task readiness uses the exact scope, spec and repository Verifier he
   assert.equal((await read({}, {repository:'Kgray44/treasurehuntSoT'})).status,404);
   assert.equal((await read({}, {owner:'other'})).status,404);
   assert.equal(sqlite.prepare('SELECT count(*) n FROM integration_delivery_settings').get().n,0);
+});
+
+test('the owner can save an automatic delivery limit from one to ten; old clients preserve it',async()=>{
+  const run=setup();
+  const current=await run({op:'delivery_policy'});
+  assert.equal(current.body.settings.automatic_delivery_limit,10);
+  const save=(limit,version=0,extra={})=>run({op:'save_delivery_policy',expected_version:version,
+    settings:{...all,automatic_delivery_limit:limit}},extra);
+  for(const bad of [0,11,1.5,'3',true,null]) assert.equal((await save(bad)).status,400);
+  assert.equal((await save(3,0,{worker:true})).status,403);
+  assert.equal((await save(3)).body.settings.automatic_delivery_limit,3);
+  assert.equal((await run({op:'save_delivery_policy',expected_version:1,
+    settings:{auto_ci:false,auto_pr:true,auto_merge:true}})).body.settings.automatic_delivery_limit,3);
+  assert.equal((await run({op:'delivery_policy'},{repository:'Kgray44/treasurehuntSoT'})).body.settings.automatic_delivery_limit,10);
 });

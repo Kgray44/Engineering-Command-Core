@@ -17,6 +17,8 @@ import { readBounded } from './github.mjs';
 import { projectOperation } from './projects.mjs';
 import { ciAccess } from './ci-controls.mjs';
 import { integrationAccess, reviewDeliveryAccess } from './integration-runs.mjs';
+import {inventoryOperations} from './automatic-delivery-inventory.mjs';
+import {leaseQualificationOperation} from './automatic-delivery-qualification.mjs';
 import { deliveryPolicy } from './delivery-policy.mjs';
 import { collectLandedObservation, landedObservationReader } from './landed-observation.mjs';
 import { generationTransferOperations } from './delivery-generation-worker.mjs';
@@ -34,7 +36,7 @@ const stagingWorkerOps = new Set(['claim', 'report', 'worker_pulse', 'recover_wo
 const environmentKeys = [
   'OBSERVATORY_VERIFIER_WORKER_KEY', 'OBSERVATORY_DELIVERY_WORKER_KEY',
   'OBSERVATORY_AUTOMATIC_DELIVERY_OWNER_ID', 'OBSERVATORY_AUTOMATIC_DELIVERY_SINCE', 'OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE',
-  'OBSERVATORY_AUTOMATIC_DELIVERY_VERIFIER_GRANT', 'OBSERVATORY_DELIVERY_GENERATIONS_ENABLED',
+  'OBSERVATORY_AUTOMATIC_DELIVERY_VERIFIER_GRANT', 'OBSERVATORY_DELIVERY_GENERATIONS_ENABLED', 'OBSERVATORY_AUTOMATIC_DELIVERY_LEASE_MODE', 'OBSERVATORY_AUTOMATIC_DELIVERY_SOURCE_ROOTS',
   'ECC_LANDED_RECEIPT_COLLECTION_ENABLED',
   'DB', 'OBSERVATORY_TASK_ENGINE_OWNER_ID', 'OBSERVATORY_TASK_WORKER_KEY', 'OBSERVATORY_CI_OWNER_ID', 'OBSERVATORY_CODEX_CLOUD','OBSERVATORY_CODEX_SELECTORS',
   'OBSERVATORY_INTEGRATION_MERGE_OWNER_ID', 'OBSERVATORY_INTEGRATION_PUBLISH_OWNER_ID',
@@ -196,8 +198,8 @@ export function createCommandCore({ applications, portfolio = { id: 'engineering
     const deliveryOp=params.request?.op;
     if (isDelivery && name==='delivery_v1' && params.verification===undefined &&
       !request.headers.has('x-observatory-verification') &&
-      (['delivery_tick','integration_claim','integration_begin','integration_report'].includes(deliveryOp) ||
-        generationTransferOperations.has(deliveryOp))) {
+      (['delivery_tick','integration_claim','integration_begin','integration_report',leaseQualificationOperation].includes(deliveryOp) ||
+        generationTransferOperations.has(deliveryOp) || inventoryOperations.has(deliveryOp))) {
       params.delivery_key=workerKey;
       // Mutation credentials are passed only into the separately authenticated delivery call.
       const full=scopedEnvironment(env,runtime.binding);

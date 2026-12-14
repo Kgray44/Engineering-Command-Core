@@ -6,6 +6,8 @@ import { initialPublicationPaths, initialPublicationReceipt } from './initial-pu
 import { taskOperation } from './task-engine.mjs';
 import { reserveSamePullAdvance, settleSamePullAdvance } from './same-pull-ledger.mjs';
 import { allowedVerifierContinuationPaths, boundNativeContinuation, resolvePublishedVerifierRepair, resolveReviewedTaskRepair } from './same-pull-verifier.mjs';
+import {inventoryOperations,automaticDeliveryInventory} from './automatic-delivery-inventory.mjs';
+import {leaseQualificationOperation,qualifyDeliveryLeases} from './automatic-delivery-qualification.mjs';
 import { deliveryPolicy, nextDeliveryAction } from './delivery-policy.mjs';
 import { exactPRFirstGrant, reviewPurposeSQL } from './verifier-delivery-phase.mjs';
 import { isRevision, REPO } from './github.mjs';
@@ -143,6 +145,7 @@ export function integrationAccess(env, owner, namespace) {
       Number.isFinite(Date.parse(env.OBSERVATORY_AUTOMATIC_DELIVERY_SINCE)) ?
       { automatic_delivery_enabled:true, automatic_delivery_since:new Date(env.OBSERVATORY_AUTOMATIC_DELIVERY_SINCE).toISOString(),
         generations_enabled:env.OBSERVATORY_DELIVERY_GENERATIONS_ENABLED==='true',
+        automatic_delivery_lease_qualification:env.OBSERVATORY_AUTOMATIC_DELIVERY_LEASE_MODE==='qualify',
         landed_collection_enabled:env.ECC_LANDED_RECEIPT_COLLECTION_ENABLED==='true',
         automatic_delivery_tasks:configuredDeliveryTasks(env.OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE),
         automatic_delivery_verifier_grant:configuredVerifierGrant(env.OBSERVATORY_AUTOMATIC_DELIVERY_VERIFIER_GRANT) } : {}),
@@ -525,6 +528,8 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
   repository=REPO,now,clock=now===undefined?Date.now:()=>now,automation,deliveryWorker=false,taskValidate,observeReadiness=false,verifierConfigured=false}) {
   now ??= clock();
   if (['delivery_policy','save_delivery_policy'].includes(body?.op)) return deliveryPolicy({db,owner,namespace,repository,access,worker,body,observeReadiness,verifierConfigured,now});
+  if (inventoryOperations.has(body?.op)) return automaticDeliveryInventory({db,owner,namespace,repository,access,body,worker,deliveryWorker,now});
+  if (body?.op === leaseQualificationOperation) return qualifyDeliveryLeases({db,owner,namespace,repository,access,body,worker,deliveryWorker,now});
   if (body?.op === 'delivery_tick') return worker && deliveryWorker ?
     tickDelivery({db,owner,namespace,repository,access,body,github,rerunJob,now,clock,taskValidate}) : errors(403,'Delivery executor authorization required');
   if(generationTransferOperations.has(body?.op)) {

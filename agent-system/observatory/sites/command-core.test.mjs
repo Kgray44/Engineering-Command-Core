@@ -770,8 +770,8 @@ test('delivery settings connector reads exact saved live values without acceptin
   env.TWO.OBSERVATORY_DELIVERY_WORKER_KEY='c'.repeat(64);
   env.TWO.GITHUB_INTEGRATION_PUBLISH_TOKEN='github_pat_'+'d'.repeat(40);
   const names=['aetherwake','voyagewright'];
-  const defaults={auto_ci:true,auto_pr:true,auto_merge:true,pre_pr_completion_check:false};
-  const saved={auto_ci:false,auto_pr:true,auto_merge:false,pre_pr_completion_check:true};
+  const defaults={auto_ci:true,auto_pr:true,auto_merge:true,pre_pr_completion_check:false,automatic_delivery_limit:10};
+  const saved={auto_ci:false,auto_pr:true,auto_merge:false,pre_pr_completion_check:true,automatic_delivery_limit:10};
   const http='/api/integrations/v1';
   const list=await call(0,'/mcp',{jsonrpc:'2.0',id:1,method:'tools/list'});
   assert.deepEqual(list.body.result.tools.find(row=>row.name==='delivery_policy_v1')?.inputSchema.required,['application_id']);

@@ -226,7 +226,10 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
       const row=await q('SELECT record,engine FROM proposals WHERE owner_id=? AND namespace=? AND task_id=?',owner,namespace,body.task_id).first();
       if (!row || JSON.parse(row.record).repository!==repository) return fail(404,'Task unavailable');
       if (body.mode==='manual') {
-        await q(`DELETE FROM verifier_policies WHERE ${scope} AND task_id=?`,...args,body.task_id).run();
+        await q(`INSERT INTO automatic_verifier_holds(owner_id,namespace,repository,task_id,marker_id,created_at)
+          VALUES (?,?,?,?,?,?) ON CONFLICT(owner_id,namespace,repository,task_id)
+          DO UPDATE SET marker_id=excluded.marker_id,created_at=excluded.created_at`,
+          ...args,body.task_id,crypto.randomUUID(),now).run();
         return ok({policy:{mode:'manual'}});
       }
       const {model,thinking,expires_at,max_repairs=0}=body;
@@ -244,10 +247,13 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
       const delivery_sequence=priorSequence??(stagedAvailable?(preferences.pre_pr_completion_check===true?'completion_first':'pr_first'):null);
       const configuration=JSON.stringify({mode:'independent',model,thinking,expires_at,max_repairs,
         ...(delivery_sequence&&delivery_sequence!=='legacy'?{delivery_sequence}:{})});
-      await q(`INSERT INTO verifier_policies (owner_id,namespace,repository,task_id,id,configuration,expires_at)
-        VALUES (?,?,?,?,?,?,?) ON CONFLICT(owner_id,namespace,repository,task_id)
-        DO UPDATE SET id=excluded.id,configuration=excluded.configuration,expires_at=excluded.expires_at
-        WHERE configuration<>excluded.configuration`,...args,body.task_id,crypto.randomUUID(),configuration,expires_at).run();
+      await q(`INSERT INTO verifier_policies (owner_id,namespace,repository,task_id,id,configuration,expires_at,owner_resumption_marker)
+        VALUES (?,?,?,?,?,?,?,(SELECT marker_id FROM automatic_verifier_holds WHERE ${scope} AND task_id=?))
+        ON CONFLICT(owner_id,namespace,repository,task_id)
+        DO UPDATE SET id=excluded.id,configuration=excluded.configuration,expires_at=excluded.expires_at,
+          owner_resumption_marker=excluded.owner_resumption_marker
+        WHERE configuration<>excluded.configuration OR excluded.owner_resumption_marker IS NOT NULL`,
+        ...args,body.task_id,crypto.randomUUID(),configuration,expires_at,...args,body.task_id).run();
       return ok({policy:JSON.parse(configuration),sequence_status:delivery_sequence==='pr_first'&&!initialPublicationPaths(prGrant?.initial_publication_paths)?
         'initial_file_scope_not_configured':delivery_sequence&&delivery_sequence!=='legacy'?'pinned':
         preferences.auto_pr===false?'automatic_pr_off':!stagedAvailable?'no_matching_delivery_grant':'existing_independent_policy'});

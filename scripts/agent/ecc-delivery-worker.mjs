@@ -10,7 +10,10 @@ const sites=Object.freeze({
   voyagewright:{url:'https://ecc-voyagewright-stage.kgamazing44.chatgpt.site/worker/mcp',repository:'Kgray44/treasurehuntSoT'},
 });
 const application=process.argv[2];
-if (!Object.hasOwn(sites,application)||process.argv.slice(3).some(value=>value!=='--once')) throw Error('Specify a known delivery application');
+const flags=process.argv.slice(3);
+if (!Object.hasOwn(sites,application)||flags.some(value=>!['--once','--qualify-leases'].includes(value))||
+    (flags.includes('--qualify-leases')&&application!=='voyagewright')) throw Error('Specify a known delivery application');
+const qualify=flags.includes('--qualify-leases');
 const {url,repository}=sites[application];
 const token=process.env.ECC_DELIVERY_SITE_TOKEN;
 const credential=process.env.ECC_DELIVERY_WORKER_KEY;
@@ -21,7 +24,7 @@ const transfer=[
   process.env.ECC_DELIVERY_TRANSFER_TOKEN,
 ];
 let root,gitBin,transferToken;
-if (transfer.some(Boolean)) {
+if (!qualify&&transfer.some(Boolean)) {
   if (!transfer.every(Boolean)||!transfer.slice(0,2).every(isAbsolute)||!availableTransferCredential(transfer[2])||
       [token,credential].includes(transfer[2])) throw Error('Transfer requires a trusted checkout root, executable and separate credential');
   [root,gitBin]=await Promise.all(transfer.slice(0,2).map(value=>realpath(value)));
@@ -31,7 +34,7 @@ if (transfer.some(Boolean)) {
       !(await stat(gitBin)).isFile()) throw Error('Transfer host configuration failed validation');
 }
 const verifierCustodyRoot=process.env.ECC_DELIVERY_VERIFIER_CUSTODY_ROOT;
-if(verifierCustodyRoot) {
+if(!qualify&&verifierCustodyRoot) {
   const overlaps=(parent,child)=>{
     const path=relative(parent,child);
     return !path||(!isAbsolute(path)&&path!=='..'&&!path.startsWith('..'+sep));
@@ -44,7 +47,7 @@ if(verifierCustodyRoot) {
       overlaps(verifierCustodyRoot,gitBin))
     throw Error('Verifier custody must use a separate trusted VoyageWright root');
 }
-const generationTask=process.env.ECC_DELIVERY_GENERATION_TASK;
+const generationTask=qualify?null:process.env.ECC_DELIVERY_GENERATION_TASK;
 if(generationTask&&(!root||!/^task_[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u.test(generationTask)))
   throw Error('Generation delivery needs a configured transfer host and exact Task');
 const generationScope=generationTask?{task_ids:[generationTask],supports_delivery_generations:true}:{};
@@ -97,6 +100,14 @@ async function transferOne() {
 let pause=30_000;
 while (!signal.aborted) {
   try {
+        if(qualify) {
+      const data=await rpc('delivery_lease_tick');
+      if(data.mode!=='qualification_only')throw Error('Lease qualification mode was not confirmed');
+      console.log(JSON.stringify({application,mode:data.mode,capacity:data.capacity,active:data.active}));
+      if(flags.includes('--once'))break;
+      await sleep(30_000,undefined,{signal}).catch(()=>{});
+      continue;
+    }
     const data=await rpc('delivery_tick');
     if (data.step) console.log(JSON.stringify({application,step:data.step,run:data.run?.id,state:data.run?.state}));
     if(root) {
