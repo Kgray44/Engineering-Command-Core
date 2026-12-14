@@ -1,5 +1,6 @@
 import {claimDeliveryLease} from './automatic-delivery-leases.mjs';
 import {deliveryPolicy} from './delivery-policy.mjs';
+import {pooledContinuationPaths} from './automatic-verifier-continuation.mjs';
 import {prepareAutomaticVerifierPolicy} from './automatic-verifier-bootstrap.mjs';
 import {verifierOperation} from './verifier.mjs';
 import {operationId} from './proposal-controls.mjs';
@@ -12,7 +13,7 @@ const isId=s=>typeof s==='string'&&operationId.test(s);
 export const automaticVerifierClaimOperation=pool;
 
 export async function automaticVerifierOperation({db,owner,namespace,repository,body,worker,configuration,
-  reviewDeliveryAccess,now=Date.now()}) {
+  reviewDeliveryAccess,taskValidate,now=Date.now()}) {
   if(worker!==true)return body?.op===pool?issue(403,'Dedicated Verifier worker required'):null;
   const scope={db,owner,namespace,repository};
   const q=(sql,...args)=>db.prepare(sql).bind(...args);
@@ -32,11 +33,17 @@ export async function automaticVerifierOperation({db,owner,namespace,repository,
           AND l.attempt_id=? AND l.revision=? AND l.expires_at>?`,...queryKeys,taskId,prior.task_version,prior.attempt_id,prior.revision,now).first();
       if(!exact)return null;
     }
-    return prepared.reviewAccess;
+    const readScope=prepared.reviewAccess, grant=readScope.automatic_delivery_verifier_grant;
+    const readContinuation=()=>pooledContinuationPaths({...scope,taskId,grant,policyId:prepared.policy_id,sequence:prepared.sequence,
+      roots:configuration?.roots,enabled:configuration?.publicationEnabled,now});
+    const paths=await readContinuation();
+    return paths?{...readScope,automatic_delivery_verifier_grant:{...grant,verifier_continuation_paths:paths},
+      continuationRecheck:async()=>JSON.stringify(await readContinuation())===JSON.stringify(paths)}:readScope;
   }
   const verify=(request,scopedAccess)=>verifierOperation({...scope,body:request,access:'worker',now,
     automaticPoolTask:scopedAccess.automatic_delivery_verifier_grant.task_id,
-    reviewDeliveryAccess:scopedAccess});
+    reviewDeliveryAccess:scopedAccess,
+    ...(scopedAccess.automatic_delivery_verifier_grant.verifier_continuation_paths?{taskValidate,automaticPoolContinuationRecheck:scopedAccess.continuationRecheck}:{})});
 
   if(body?.op!==pool){
     if(!isId(body?.id)||!['storage_wait','storage_resume','interrupt','heartbeat','events','report'].includes(body.op))return null;

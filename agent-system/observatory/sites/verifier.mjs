@@ -200,7 +200,7 @@ function publicReview(row, now) {
 }
 
 // An independent assessment record is not Task acceptance or GitHub authority.
-export async function verifierOperation({db,owner,namespace,repository,body,access,taskValidate,reviewDeliveryAccess,automaticPoolTask,now=Date.now()}) {
+export async function verifierOperation({db,owner,namespace,repository,body,access,taskValidate,reviewDeliveryAccess,automaticPoolTask,automaticPoolContinuationRecheck,now=Date.now()}) {
   const q=(sql,...args)=>db.prepare(sql).bind(...args);
   if (!repository || !['owner','worker','scheduler'].includes(access)) return fail(403,'Verifier access required');
   const args=[owner,namespace,repository];
@@ -491,6 +491,8 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
             // The publication binding picks the original protected head even
             // when this exact review is for a later, unpublished candidate.
           }
+          if(automaticPoolTask!==undefined&&(typeof automaticPoolContinuationRecheck!=='function'||
+            !await automaticPoolContinuationRecheck()))continue;
           const attempt=await taskOperation({db,owner,namespace,repository,access:'verifier',validate:taskValidate,
           projectAware:true,now,publishedVerifierRepair:snapshot.published_binding?{
             binding:snapshot.published_binding, paths:prGrant.verifier_continuation_paths,

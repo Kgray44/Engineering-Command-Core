@@ -159,10 +159,16 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
      return result({status:403,error:'Verifier credential required'},true);
    const reviewAccess=reviewDeliveryAccess(env,owner,namespace);
    const lane=env.OBSERVATORY_AUTOMATIC_POOL_LANE_RULESET_ID;
+   let nativeRoots=null;
+   if(typeof env.OBSERVATORY_AUTOMATIC_DELIVERY_SOURCE_ROOTS==='string'&&env.OBSERVATORY_AUTOMATIC_DELIVERY_SOURCE_ROOTS.length<=3600) {
+     try { nativeRoots=JSON.parse(env.OBSERVATORY_AUTOMATIC_DELIVERY_SOURCE_ROOTS); } catch { /* invalid binding fails closed */ }
+   }
    const route=await automaticVerifierOperation({db:env.DB,owner,namespace,repository,body:args.request,worker,
      configuration:{enabled:env.OBSERVATORY_AUTOMATIC_VERIFIER_BOOTSTRAP_ENABLED==='true'&&
        env.OBSERVATORY_AUTOMATIC_DELIVERY_LEASE_MODE==='qualify',
-       laneRuleset:typeof lane==='string'&&/^\d{1,15}$/.test(lane)?Number(lane):null},reviewDeliveryAccess:reviewAccess});
+              laneRuleset:typeof lane==='string'&&/^\d{1,15}$/.test(lane)?Number(lane):null,
+       publicationEnabled:env.OBSERVATORY_AUTOMATIC_DELIVERY_POOL_PUBLICATION_ENABLED==='true',roots:nativeRoots},
+     reviewDeliveryAccess:reviewAccess,taskValidate:validate});
    const response=route??await verifierOperation({db:env.DB,owner,namespace,repository,body:args.request,access:worker?'worker':'owner',taskValidate:validate,
      reviewDeliveryAccess:reviewAccess});
    if (worker && ['claim',automaticVerifierClaimOperation,'report'].includes(args.request.op) && response.status<400)
