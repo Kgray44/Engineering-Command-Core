@@ -145,3 +145,35 @@ test('modern implementation thread requires the named network-off workspace-only
     assert.equal(requests.filter(r=>r.method==='turn/start').length,0);
   }finally{connector.close();}
 });
+
+test('reports only a same-turn paired exec policy denial and does not retain tool content',async()=>{
+  const workspace=resolve('ecc-modern-isolated-checkout');
+  const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough(),kill(){}});
+  const effective={cwd:workspace,thread:{id:'modern-workspace-thread',ephemeral:false},
+    approvalPolicy:'never',runtimeWorkspaceRoots:[workspace],activePermissionProfile:{id:'ecc_workspace_only'},
+    sandbox:{type:'workspaceWrite',networkAccess:false,writableRoots:[],excludeTmpdirEnvVar:true,excludeSlashTmp:true}};
+  let scenario;
+  const emit=o=>child.stdout.write(JSON.stringify(o)+'\n');
+  child.stdin.on('data',chunk=>{
+    const req=JSON.parse(chunk);if(req.id===undefined)return;
+    if(req.method==='thread/start')assert.equal(req.params.experimentalRawEvents,true);
+    if(req.method!=='turn/start')return emit({id:req.id,result:req.method==='thread/start'?effective:{}});
+    const threadId=effective.thread.id, turnId='turn-active';
+    const raw=(item,turn=turnId)=>emit({method:'rawResponseItem/completed',params:{threadId,turnId:turn,item}});
+    raw({type:'custom_tool_call',name:'exec',call_id:'command-call'},scenario==='wrong-turn'?'stale-turn':turnId);
+    raw({type:'custom_tool_call_output',call_id:'command-call',output:[{type:'input_text',text:scenario==='normal-output'
+      ?'Command printed: rejected: blocked by policy'
+      :'Script error:\nexec_command failed: CreateProcess { private-path rejected: blocked by policy }'}]});
+    emit({id:req.id,result:{turn:{id:turnId}}});
+    emit({method:'turn/completed',params:{threadId,turn:{id:turnId,status:'completed'}}});
+  });
+  const c=openObservatoryConnector({cwd:workspace,strictWorkspaceProfile:true,spawnProcess:()=>child});
+  const run=()=>c.runWorkspaceTurn({cwd:workspace,prompt:'Read-only',onSession:()=>{},signal:new AbortController().signal});
+  try {
+    scenario='denied';const denied=await run();
+    assert.equal(denied.commandPolicyDenied,true);
+    assert.equal(JSON.stringify(denied).includes('private-path'),false);
+    scenario='wrong-turn';assert.equal((await run()).commandPolicyDenied,undefined);
+    scenario='normal-output';assert.equal((await run()).commandPolicyDenied,undefined);
+  } finally { c.close(); }
+});

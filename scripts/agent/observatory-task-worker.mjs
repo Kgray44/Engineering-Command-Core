@@ -688,7 +688,7 @@ const storageSteps=Object.freeze({
   storage_guard_unavailable:'The storage guard could not confirm a safe candidate checkpoint.',
 });
 const candidateFailure=(failure_kind,message)=>({failure:{failure_kind,failure:message}});
-export async function verifyCandidateHandoff({base,branch,hasDeliverables,read,admitStorage,checkpoint}) {
+export async function verifyCandidateHandoff({base,branch,hasDeliverables,commandPolicyDenied=false,read,admitStorage,checkpoint}) {
   let step='initial_read';
   let candidate;
   try {
@@ -715,7 +715,9 @@ export async function verifyCandidateHandoff({base,branch,hasDeliverables,read,a
   if (candidate.dirty)
     return candidateFailure('checkout','Candidate checkout still has unsaved changes. Files were retained for reconciliation.');
   if (hasDeliverables&&candidate.revision===base)
-    return candidateFailure('verification','Codex finished without a new revision for the declared deliverables.');
+    return commandPolicyDenied
+      ? candidateFailure('provider','Windows blocked a Codex command before PowerShell started. No new revision was produced; the checkout was retained.')
+      : candidateFailure('verification','Codex finished without a new revision for the declared deliverables.');
   return {candidate};
 }
 
@@ -964,6 +966,7 @@ export async function executeAppServer(connector, {cwd,task,attempt,onSession,on
     }
   }
   await publishProfile(result,1);
+  let commandPolicyDenied=result.commandPolicyDenied===true;
   if (result.status==='completed' && attempt.live_addenda && !signal.aborted) {
     const checkpoint = await onAddendumCheckpoint();
     if (checkpoint?.addenda.length) {
@@ -984,13 +987,14 @@ export async function executeAppServer(connector, {cwd,task,attempt,onSession,on
       });
       if (result.status === 'completed') await checkpoint.acknowledged();
       await publishProfile(result,2);
+      commandPolicyDenied ||= result.commandPolicyDenied===true;
     }
   }
   if (result.status==='completed') {
     try { await recordUsage(result.usage,'fresh_thread_total',{sessionId:result.sessionId}); }
     catch { console.error('App Server token telemetry could not be recorded.'); }
   }
-  return {ok:result.status==='completed',stopped:signal.aborted,providerStatus:result.status};
+  return {ok:result.status==='completed',stopped:signal.aborted,providerStatus:result.status,commandPolicyDenied};
 }
 
 export async function runClaim({ claim, send, workspace, executable, signal, admitStorage, recoveryKey,
@@ -1343,6 +1347,7 @@ export async function runClaim({ claim, send, workspace, executable, signal, adm
         await measureStage('candidate_git_verification','verification',async()=>{
           handoff=await verifyCandidateHandoff({
             base:attempt.revision,branch:identity.branch,hasDeliverables:task.deliverables?.length>0,
+            commandPolicyDenied:outcome.commandPolicyDenied===true,
             read:()=>identify(workspace,attempt.revision),admitStorage,
             checkpoint:candidate=>checkpointCandidate(workspace,candidate,task,attempt,linkedCheckout),
           });

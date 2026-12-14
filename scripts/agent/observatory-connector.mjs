@@ -36,6 +36,16 @@ async function untilAborted(promise, signal) {
   finally { signal.removeEventListener('abort',abort); }
 }
 
+function commandPolicyObservation(item, calls) {
+  if (typeof item?.call_id !== 'string' || !/^[A-Za-z0-9_.:-]{1,180}$/.test(item.call_id)) return false;
+  if (item.type === 'custom_tool_call' && item.name === 'exec' && calls.size < 128) calls.add(item.call_id);
+  if (item.type !== 'custom_tool_call_output' || !calls.delete(item.call_id) ||
+      !Array.isArray(item.output) || item.output.length > 16) return false;
+  return item.output.some(part => part?.type === 'input_text' && typeof part.text === 'string' &&
+    part.text.length <= 8192 &&
+    /^Script error:\s*exec_command failed: CreateProcess \{[^\r\n]*rejected: blocked by policy/i.test(part.text));
+}
+
 function connectorEnvironment() {
   const env = { ...process.env };
   delete env.AADS_TASK_WORKER_KEY;
@@ -182,8 +192,9 @@ export function openObservatoryConnector({ signal, cwd = process.cwd(), tool = t
     const settings={cwd:workspace,approvalPolicy:'never',
       ...(strictWorkspaceProfile?{permissions:workspacePermissionProfile}:{sandbox:'workspace-write'}),
       ...(model?{model}:{}),...(thinking?{config:{model_reasoning_effort:thinking}}:{})};
+    const rawCommandObservation=strictWorkspaceProfile&&!resumeSessionId;
     const started=await rpc(resumeSessionId?'thread/resume':'thread/start',
-      resumeSessionId?{...settings,threadId:resumeSessionId}:{...settings,ephemeral:false,...(projectId?{projectId}:{})},startupTimeoutMs);
+      resumeSessionId?{...settings,threadId:resumeSessionId}:{...settings,ephemeral:false,...(rawCommandObservation?{experimentalRawEvents:true}:{}),...(projectId?{projectId}:{})},startupTimeoutMs);
     const id=started?.thread?.id;
     const sameWorkspace=root=>typeof root==='string'&&relative(workspace,root)==='';
     const sandbox=started?.sandbox, roots=started?.runtimeWorkspaceRoots;
@@ -221,7 +232,8 @@ export function openObservatoryConnector({ signal, cwd = process.cwd(), tool = t
     const earlyTurns = new Map();
     const promptBytes = Buffer.byteLength(prompt);
     const createProfile = () => appServerTurnProfile(Boolean(resumeSessionId), promptBytes);
-    let profile, limitedStart = false;
+    let profile, limitedStart = false, commandPolicyDenied=false;
+    const commandCalls=new Set();
     let lastSampleAt = -Infinity, samples = 0;
     let noteWrites=Promise.resolve();
     async function publishUsage(total) {
@@ -256,7 +268,8 @@ export function openObservatoryConnector({ signal, cwd = process.cwd(), tool = t
       const usageUpdate=method==='thread/tokenUsage/updated';
       const completionUpdate=method==='turn/completed';
       const toolUpdate=method==='item/completed'&&['commandExecution','mcpToolCall'].includes(params.item?.type);
-      if (usageUpdate||completionUpdate||toolUpdate) {
+      const rawUpdate=rawCommandObservation&&method==='rawResponseItem/completed';
+      if (usageUpdate||completionUpdate||toolUpdate||rawUpdate) {
         const noticeTurn=completionUpdate?params.turn?.id:params.turnId;
         if (!identifier(noticeTurn)) return;
         if (!turnId) {
@@ -267,14 +280,19 @@ export function openObservatoryConnector({ signal, cwd = process.cwd(), tool = t
             const value=params.tokenUsage?.total?.totalTokens;
             if (captureFreshThreadUsage&&Number.isSafeInteger(value)&&value>=(early.usage?.tokenUsage.total.totalTokens??0)) early.usage=params;
           } else if (toolUpdate) early.profile.observeTool(params.item);
-          else early.status=params.turn.status;
+          else if (rawUpdate) {
+            early.commandCalls??=new Set();
+            if(commandPolicyObservation(params.item,early.commandCalls))early.commandPolicyDenied=true;
+          } else early.status=params.turn.status;
           earlyTurns.set(noticeTurn,early);
         } else if (noticeTurn===turnId) {
           if (usageUpdate) {
             profile.observeUsage(params.tokenUsage);
             if (captureFreshThreadUsage) observeUsage(params);
           } else if (toolUpdate) profile.observeTool(params.item);
-          else finish(params.turn.status);
+          else if (rawUpdate) {
+            if(commandPolicyObservation(params.item,commandCalls))commandPolicyDenied=true;
+          } else finish(params.turn.status);
         }
       }
       if (onDevelopmentNote&&method==='item/completed'&&params.item?.type==='agentMessage'&&
@@ -297,6 +315,8 @@ export function openObservatoryConnector({ signal, cwd = process.cwd(), tool = t
       const early=earlyTurns.get(turnId);
       earlyTurns.clear();
       profile=early?.profile??createProfile();
+      commandPolicyDenied=early?.commandPolicyDenied===true;
+      for(const call of early?.commandCalls??[])commandCalls.add(call);
       if (early?.usage) observeUsage(early.usage);
       if (early?.status) finish(early.status);
       await onTurnAccepted?.(turnId);
@@ -311,7 +331,7 @@ export function openObservatoryConnector({ signal, cwd = process.cwd(), tool = t
       if (status!=='completed'&&onUsageSnapshot&&usage&&JSON.stringify(usage)!==JSON.stringify(publishedUsage)) {
         await publishUsage(usage);
       }
-      return {status,usage,sessionId:id,turnId,profile:profile.measurements(status==='completed',limitedStart)};
+      return {status,usage,sessionId:id,turnId,...(commandPolicyDenied?{commandPolicyDenied:true}:{}),profile:profile.measurements(status==='completed',limitedStart)};
     } finally {
       runSignal.removeEventListener('abort',abort);
       threadListeners.delete(id);
