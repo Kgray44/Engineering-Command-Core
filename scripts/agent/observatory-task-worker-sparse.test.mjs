@@ -248,6 +248,12 @@ test('candidate handoff reports typed storage and the exact Git step without lea
   const readback=await verifyCandidateHandoff({...options,read:async()=>({branch,revision:base,dirty:false})});
   assert.equal(readback.failure.failure_kind,'verification');
   assert.match(readback.failure.failure,/without a new revision/i);
+  const denied=await verifyCandidateHandoff({...options,commandPolicyDenied:true,read:async()=>({branch,revision:base,dirty:false})});
+  assert.equal(denied.failure.failure_kind,'provider');
+  assert.match(denied.failure.failure,/Windows blocked a Codex command/);
+  const preserved=await verifyCandidateHandoff({...options,commandPolicyDenied:true,
+    read:async()=>({branch,revision:'b'.repeat(40),dirty:false})});
+  assert.equal(preserved.candidate.revision,'b'.repeat(40));
 });
 
 test('only a clean pinned continuation renews an expired owned VoyageWright worktree', async () => {

@@ -35,10 +35,11 @@ export async function generationTransferOperation({db,owner,namespace,repository
       WHERE h.owner_id=? AND h.namespace=? AND h.repository=? AND h.task_id=? AND h.kind='advance_reserved'
       AND json_extract(i.record,'$.repository')=h.repository
       AND json_extract(i.record,'$.same_pull_lane.ruleset_id')=?
+      AND coalesce(json_extract(i.record,'$.policy.automatic_lease_pool'),0)=?
       AND i.head_sha=json_extract(h.record,'$.previous_head')
       AND NOT EXISTS(SELECT 1 FROM delivery_generation_events n WHERE n.owner_id=h.owner_id AND n.namespace=h.namespace
         AND n.repository=h.repository AND n.integration_id=h.integration_id AND n.ordinal>h.ordinal)
-      ORDER BY s.started_at LIMIT 1`,owner,namespace,repository,grant.task_id,grant.lane_ruleset_id).first();
+      ORDER BY s.started_at LIMIT 1`,owner,namespace,repository,grant.task_id,grant.lane_ruleset_id,Number(Boolean(access.automatic_delivery_pool_guard))).first();
     if(pending) {
       const reserved=JSON.parse(pending.reserved), run=JSON.parse(pending.integration);
       const seen=await reconcileCurrentGeneration({db,owner,namespace,run,expected_generation:reserved.generation_id,
@@ -52,9 +53,10 @@ export async function generationTransferOperation({db,owner,namespace,repository
       WHERE a.owner_id=? AND a.namespace=? AND a.repository=? AND i.task_id=? AND a.send_event IS NOT NULL AND a.verified_at IS NULL
         AND json_extract(i.record,'$.repository')=a.repository
         AND json_extract(i.record,'$.same_pull_lane.ruleset_id')=?
+      AND coalesce(json_extract(i.record,'$.policy.automatic_lease_pool'),0)=?
         AND NOT EXISTS(SELECT 1 FROM delivery_generation_events n WHERE n.owner_id=h.owner_id AND n.namespace=h.namespace
           AND n.repository=h.repository AND n.integration_id=h.integration_id AND n.ordinal>h.ordinal)
-      ORDER BY a.expires_at LIMIT 1`,owner,namespace,repository,grant.task_id,grant.lane_ruleset_id).first();
+      ORDER BY a.expires_at LIMIT 1`,owner,namespace,repository,grant.task_id,grant.lane_ruleset_id,Number(Boolean(access.automatic_delivery_pool_guard))).first();
     if(!proof)return allowed(200,{observed:false,state:'idle'});
     return generationTransferOperation({db,owner,namespace,repository,worker,deliveryWorker,access,github,now,active,
       body:{...body,op:'generation_proof_readback',id:proof.integration_id,generation_id:proof.generation_id,
@@ -66,6 +68,7 @@ export async function generationTransferOperation({db,owner,namespace,repository
   const validGrant=()=>run.repository===repository&&task&&Array.isArray(access.automatic_delivery_tasks)&&
     access.automatic_delivery_tasks.includes(task)&&Date.parse(access.automatic_delivery_since)<=now&&grant?.task_id===task&&grant.repository===repository&&
     grant.lane_ruleset_id===run.same_pull_lane?.ruleset_id&&grant.expires_at>now&&grant.expires_at<=now+86400_000&&
+    Boolean(run.policy?.automatic_lease_pool)===Boolean(access.automatic_delivery_pool_guard)&&
     run.policy?.approval==='verified_delivery_defaults'&&['pr_first','completion_first'].includes(run.policy.sequence)&&
     run.published_branch==='aads/repair-pr/'+id&&run.target==='main';
   if(!validGrant())return deny(403,'Active exact delivery scope required');

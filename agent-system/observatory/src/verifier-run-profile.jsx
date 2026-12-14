@@ -685,7 +685,7 @@ export function VerifierRunProfile({
       {live && run.operational_status!=='report-pending' && (run.stage || currentStage) && <p className="vr-current-stage"><CircleDot size={15} aria-hidden="true"/>
         {run.activity ?? eventLabels[run.stage ?? currentStage.kind] ?? label(run.stage ?? currentStage.kind)}</p>}
       {(run.continuation_blocker ?? run.blocker ?? run.queue_reason ?? run.interruption_reason) && <p className="notice">
-        <CircleAlert size={16} aria-hidden="true"/>{run.continuation_blocker ?? run.blocker ?? run.queue_reason ?? label(run.interruption_reason)}</p>}
+        <CircleAlert size={16} aria-hidden="true"/>{run.continuation_blocker ?? run.blocker ?? run.queue_reason ?? (run.interruption_reason==='model_unavailable'?'This Codex account cannot use the selected Verifier model. Choose an available model before retrying.':label(run.interruption_reason))}</p>}
       <RunActions key={run.id} run={run} headers={headers} runHref={runHref} refresh={loadMore}/>
     </header>
     <SummaryMetrics run={run} criteria={criteria} findings={findings}/>

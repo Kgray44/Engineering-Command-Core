@@ -2,12 +2,15 @@ import assert from 'node:assert/strict';
 import {execFile,execFileSync} from 'node:child_process';
 import {mkdtemp, mkdir, readFile, readdir, rm, symlink, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
-import {isAbsolute, join} from 'node:path';
+import {dirname,isAbsolute, join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import test from 'node:test';
 import {promisify} from 'node:util';
+import {readNativeDeliveryInventory} from './ecc-delivery-native-inventory.mjs';
+import {qualifyNativeInitialInventory} from '../../agent-system/observatory/sites/initial-publication-scope.mjs';
 import {transferReviewedCandidate} from './integration-transfer.mjs';
 import {applyMigrations,openPartition} from '../../agent-system/observatory/sites/sqlite-runtime.mjs';
+import {integrationOperation} from '../../agent-system/observatory/sites/integration-runs.mjs';
 import {taskOperation} from '../../agent-system/observatory/sites/task-engine.mjs';
 import {verifierOperation} from '../../agent-system/observatory/sites/verifier.mjs';
 import {readVerifierDeliveryObjects,prepareVerifierCustody,verifierCustodyBudget} from './ecc-verifier-custody.mjs';
@@ -191,6 +194,7 @@ for (const scenario of ['complete','large','large-short-lease','missing','wrong-
         claim:{...options.claim,tree:f.tree}};
       const objects=join(result.cwd,'.git','objects');
       assert.deepEqual(await readVerifierDeliveryObjects(delivery),{objectDir:objects,shallowBase:f.base});
+      await qualifyReadOnlyNative(t,{f,options,result,linkedTask});
       const attest={claim:{...options.claim,purpose:'custody'},cwd:result.cwd,git:gitBin,custodyTree:result.tree};
       assert.deepEqual(await confirmVerifierCustody(attest),{
         kind:'custody_sealed',base:f.base,revision:f.revision,tree:f.tree,
@@ -648,3 +652,66 @@ test('turning cleanup off pauses disposal without losing a newly sealed managed 
   await assert.rejects(readFile(join(snapshot.cwd,'src','item.txt')),{code:'ENOENT'});
   assert.equal(await readFile(join(f.workspace,'src','item.txt'),'utf8'),'exact candidate\n');
 });
+
+
+async function qualifyReadOnlyNative(t,{f,options,result,linkedTask}) {
+  if(process.platform==='win32'&&!/^D:[\\/]/i.test(f.targetRoot)) {
+    t.diagnostic('Native inventory path qualification requires Windows D:; configure the test temp directory there.');
+    return;
+  }
+  const scratchRoot=join(dirname(f.targetRoot),'native-delivery-inventory');
+  await mkdir(scratchRoot);
+  const candidate={repository:options.repository,task_id:linkedTask,attempt_id:attempt,
+    revision:f.revision,base_revision:f.base,tree:f.tree,task_version:1,spec_version:1};
+  const steps=[];
+  const run=async(bin,args,opts)=>{
+    const current=args[args.indexOf('-C')+1], op=args[args.indexOf('-C')+2];
+    assert.ok(current.startsWith(scratchRoot));
+    assert.ok(!current.startsWith(result.cwd));
+    assert.equal(opts.env.GIT_NO_LAZY_FETCH,'1');
+    assert.equal(opts.env.GIT_CONFIG_NOSYSTEM,'1');
+    assert.ok(args.includes('protocol.allow=never'));
+    assert.ok(!['push','fetch','ls-remote','config','checkout'].includes(op),op);
+    steps.push(op);
+    return promisify(execFile)(bin,args,opts);
+  };
+  const {sqlite,DB:db}=openPartition(':memory:');
+  t.after(()=>sqlite.close());applyMigrations(sqlite);
+  const now=Date.now(), owner='fixture-owner', namespace='live', repository=options.repository;
+  const session=crypto.randomUUID(), branch='codex/aads-task-'+linkedTask.slice(5);
+  const taskRecord={id:linkedTask,repository,owner_acceptance:'not_reviewed'};
+  const engine={state:'verifying',event:{operation_id:crypto.randomUUID()},attempts:[{
+    id:attempt,state:'verifying',executor:'codex',revision:f.base,candidate_revision:f.revision,session_id:session,branch,
+    spec_version:1,finished_at:new Date(now).toISOString(),
+  }]};
+  sqlite.prepare('INSERT INTO proposals(owner_id,namespace,task_id,created_at,record,version,engine) VALUES(?,?,?,?,?,?,?)')
+    .run(owner,namespace,linkedTask,new Date(now).toISOString(),JSON.stringify(taskRecord),1,JSON.stringify(engine));
+  sqlite.prepare(`INSERT INTO verifier_reviews(owner_id,namespace,repository,id,task_id,task_version,attempt_id,revision,state,snapshot,report,report_digest,updated_at)
+    VALUES(?,?,?,?,?,?,?,?,'passed',?,?,?,?)`).run(owner,namespace,repository,crypto.randomUUID(),linkedTask,1,attempt,f.revision,
+      JSON.stringify({purpose:'custody',spec_version:1,base_revision:f.base,revision:f.revision,branch,implementation_session:session}),
+      JSON.stringify({outcome:'custody-sealed',tree:f.tree}),'e'.repeat(64),now);
+  const access={automatic_delivery_enabled:true,automatic_delivery_lease_qualification:true,automatic_delivery_tasks:null,automatic_delivery_lease_source_roots:['src/'],
+    automatic_delivery_since:new Date(now-1000).toISOString(),publish_enabled:true};
+  const qualified=(op,body)=>integrationOperation({db,owner,namespace,repository,access,worker:true,deliveryWorker:true,
+    now,body:{op,operation_id:crypto.randomUUID(),...body}});
+  assert.equal((await qualified('delivery_lease_tick')).body.active,1);
+  const preflight=(await qualified('delivery_lease_inventory_preflight')).body.candidates;
+  assert.deepEqual(preflight,[candidate]);
+  const call=(extra={})=>readNativeDeliveryInventory({candidate:preflight[0],custodyRoot:f.targetRoot,scratchRoot,gitBin,run,...extra});
+  const proof=await call();
+  const durable=await qualified('delivery_lease_inventory',proof);
+  assert.equal(durable.status,201);
+  assert.deepEqual(durable.body.receipt.paths,['src/item.txt']);
+  assert.equal(durable.body.receipt.tree,f.tree);
+  assert.equal((await qualified('delivery_lease_inventory_preflight')).body.candidates.length,0);
+  assert.equal(sqlite.prepare('SELECT count(*) AS n FROM integration_runs').get().n,0);
+  assert.deepEqual({...proof,raw_inventory:undefined},{task_id:linkedTask,task_version:1,attempt_id:attempt,
+    spec_version:1,revision:f.revision,base_revision:f.base,tree:f.tree,raw_inventory:undefined});
+  assert.deepEqual(qualifyNativeInitialInventory(proof.raw_inventory,['src/']),['src/item.txt']);
+  assert.deepEqual(steps,['init','show','cat-file','diff-tree']);
+  for(const changes of [{tree:'a'.repeat(40)},{revision:'b'.repeat(40)},{base_revision:'c'.repeat(40)},
+    {attempt_id:'attempt_00000000-0000-4000-8000-000000000099'},{revision:'--not-an-option'}])
+    await assert.rejects(call({candidate:{...candidate,...changes}}));
+  await assert.rejects(call({scratchRoot:f.targetRoot}),/custody scope/i);
+  assert.deepEqual(await readdir(scratchRoot),[]);
+}

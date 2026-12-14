@@ -1018,7 +1018,7 @@ test('Task checklist reads persisted Verifier goals and outcomes without opening
   assert.equal(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth),true);
 });
 
-test('live Task profile edits the four saved repository delivery switches', {timeout:30_000}, async t=>{
+test('live Task profile edits repository delivery defaults and simultaneous limit', {timeout:30_000}, async t=>{
   const {origin}=await start(t,{canonical:true,verifier:true});
   const register=await fetch(origin+'/api/task-engine/v1',{method:'POST',headers:{origin,'content-type':'application/json'},
     body:JSON.stringify({op:'register',operation_id:crypto.randomUUID(),fields:{title:'Live profile with delivery preferences',
@@ -1044,13 +1044,17 @@ test('live Task profile edits the four saved repository delivery switches', {tim
   const merge=section.getByRole('switch',{name:'Merge to main automatically'});
   const completion=section.getByRole('switch',{name:'Check completion before opening a PR'});
   assert.deepEqual(await Promise.all([ci.isChecked(),pr.isChecked(),merge.isChecked(),completion.isChecked()]),[false,true,false,true]);
+  const limit=section.getByRole('spinbutton',{name:'Simultaneous deliveries'});
+  assert.equal(await limit.inputValue(),'10');
+  await limit.fill('7');
   await ci.check();
   await section.getByRole('button',{name:'Save delivery settings'}).click();
   await section.getByText('Delivery settings saved.',{exact:true}).waitFor();
   const policy=await (await fetch(endpoint+'?delivery_policy=1')).json();
   assert.equal(policy.version,2);
-  assert.deepEqual(policy.settings,{...initial,auto_ci:true});
+  assert.deepEqual(policy.settings,{...initial,auto_ci:true,automatic_delivery_limit:7});
   await page.reload();
   await section.getByText('Showing saved repository settings.',{exact:true}).waitFor();
   assert.deepEqual(await Promise.all([ci.isChecked(),pr.isChecked(),merge.isChecked(),completion.isChecked()]),[true,true,false,true]);
+  assert.equal(await limit.inputValue(),'7');
 });

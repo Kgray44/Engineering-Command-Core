@@ -58,11 +58,18 @@ test('delivery preferences default on and persist independently on the Merge pag
   assert.equal(await merge.isChecked(),true);
   const completion=page.getByRole('switch',{name:'Check completion before opening a PR'});
   assert.equal(await completion.isChecked(),false);
+  const automaticLimit=page.getByRole('spinbutton',{name:'Simultaneous deliveries'});
+  assert.equal(await automaticLimit.inputValue(),'10');
+  assert.ok((await automaticLimit.boundingBox()).width>=64);
+  await automaticLimit.fill('11');
+  assert.equal(await page.getByRole('button',{name:'Save delivery settings'}).isEnabled(),false);
+  await automaticLimit.fill('6');
   await completion.check();
   await merge.uncheck();
   await page.getByRole('button',{name:'Save delivery settings'}).click();
   await page.getByText('Delivery settings saved.').waitFor();
   await preview.getByText('Inherits saved repository settings.',{exact:false}).waitFor();
+  await preview.getByText('6',{exact:true}).waitFor();
   assert.equal(await title.inputValue(),'Preserve the active Task draft');
   if(capture) await page.locator('form.delivery-settings').screenshot({path:join(capture,'settings-saved-mobile.png'),animations:'disabled'});
   await stage.close();
@@ -76,10 +83,11 @@ test('delivery preferences default on and persist independently on the Merge pag
   assert.equal(await pr.isChecked(),true);
   assert.equal(await merge.isChecked(),false);
   assert.equal(await completion.isChecked(),true);
+  assert.equal(await automaticLimit.inputValue(),'6');
   const persisted=await stage.run('/api/integrations/v1?delivery_policy');
   const {readiness,...savedPolicy}=persisted.body;
   assert.deepEqual({status:persisted.status,body:savedPolicy},{status:200,body:{version:1,
-    settings:{auto_ci:true,auto_pr:true,auto_merge:false,pre_pr_completion_check:true},
+    settings:{auto_ci:true,auto_pr:true,auto_merge:false,pre_pr_completion_check:true,automatic_delivery_limit:6},
     capabilities:{ci:false,pr:true,merge:false}}});
   assert.deepEqual(readiness,{scope:'repository',state:'held',reason:'automatic_delivery_unconfigured'});
   await page.getByText('Automatic delivery is not configured for this repository.',{exact:false}).waitFor();

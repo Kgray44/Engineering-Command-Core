@@ -1,9 +1,12 @@
+import {nativeInitialRoots} from './initial-publication-scope.mjs';
+import {poolTaskAllowed} from './automatic-delivery-task-scope.mjs';
 import {operationId} from './proposal-controls.mjs';
+import {maxAutomaticDeliveryLeases} from './automatic-delivery-leases.mjs';
 import {workerFreshMs} from './verifier-projection.mjs';
 
 const coreKeys = Object.freeze(['auto_ci','auto_pr','auto_merge']);
-export const deliveryKeys = Object.freeze([...coreKeys,'pre_pr_completion_check']);
-export const deliveryDefaults = Object.freeze({auto_ci:true,auto_pr:true,auto_merge:true,pre_pr_completion_check:false});
+export const deliveryKeys = Object.freeze([...coreKeys,'pre_pr_completion_check','automatic_delivery_limit']);
+export const deliveryDefaults = Object.freeze({auto_ci:true,auto_pr:true,auto_merge:true,pre_pr_completion_check:false,automatic_delivery_limit:maxAutomaticDeliveryLeases});
 
 const result=(status,body)=>({status,body});
 const fail=(status,error)=>result(status,{error});
@@ -24,6 +27,30 @@ async function deliveryReadiness({q,owner,namespace,repository,access,settings,t
   const start=Date.parse(access.automatic_delivery_since);
   if(access.automatic_delivery_enabled!==true||!Number.isFinite(start))return status('held','automatic_delivery_unconfigured');
   if(start>now)return status('held','start_time_hold',{until:new Date(start).toISOString()});
+  const pooled=repository==='Kgray44/treasurehuntSoT'&&access.automatic_delivery_pool_publication_enabled===true&&
+    access.automatic_delivery_lease_qualification===true&&access.automatic_verifier_bootstrap_enabled===true&&
+    access.publish_enabled===true&&access.transfer_enabled===true&&settings.auto_pr&&
+    Number.isSafeInteger(access.automatic_pool_lane_ruleset_id)&&access.automatic_pool_lane_ruleset_id>0&&
+    nativeInitialRoots(access.automatic_delivery_lease_source_roots);
+  if(pooled){
+    const allowed=access.automatic_delivery_tasks;
+    if(allowed!==null&&(!Array.isArray(allowed)||!allowed.length))return status('held','no_task_scope');
+    if(task&&!poolTaskAllowed(access,taskId))return status('held','task_outside_scope');
+    if(!task)return status('conditional','automatic_pool_candidate_gates');
+    const held=await q(`SELECT 1 AS active FROM automatic_verifier_holds WHERE owner_id=? AND namespace=? AND repository=? AND task_id=?`,
+      owner,namespace,repository,taskId);
+    if(held)return status('held','automatic_pool_manual_hold');
+    const attempt=engine?.attempts?.at(-1);
+    if(engine?.state!=='verifying'||engine.pending_spec||attempt?.state!=='verifying'||
+      attempt.branch!=='codex/aads-task-'+taskId.slice(5)||!(/^[a-f0-9]{40}$/.test(attempt.candidate_revision??'')))
+      return status('waiting','candidate_not_ready');
+    if(Date.parse(attempt.finished_at)<start)return status('held','candidate_before_window',{until:new Date(start).toISOString()});
+    const lease=await q(`SELECT 1 AS active FROM automatic_delivery_leases WHERE owner_id=? AND namespace=? AND repository=?
+      AND task_id=? AND task_version=? AND attempt_id=? AND revision=? AND expires_at>?`,
+      owner,namespace,repository,taskId,taskVersion,attempt.id,attempt.candidate_revision,now);
+    if(!lease)return status('waiting','automatic_pool_waiting');
+    return status('conditional','candidate_gates_still_apply');
+  }
   const allowed=access.automatic_delivery_tasks;
   if(allowed!==null&&(!Array.isArray(allowed)||!allowed.length))return status('held','no_task_scope');
   if(task&&Array.isArray(allowed)&&!allowed.includes(taskId))return status('held','task_outside_scope');
@@ -85,7 +112,8 @@ export async function deliveryPolicy({db,owner,namespace,repository,access,worke
   }
   const {settings,expected_version:version}=body;
   if (!Number.isSafeInteger(version)||version<0||!settings||typeof settings!=='object'||Array.isArray(settings)||
-      !Object.keys(settings).every(key=>deliveryKeys.includes(key)&&typeof settings[key]==='boolean')||
+      !Object.keys(settings).every(key=>deliveryKeys.includes(key)&&(key==='automatic_delivery_limit'?
+        Number.isSafeInteger(settings[key])&&settings[key]>=1&&settings[key]<=maxAutomaticDeliveryLeases:typeof settings[key]==='boolean'))||
       !coreKeys.every(key=>Object.hasOwn(settings,key))) {
     return fail(400,'Specify valid delivery preferences and the current version');
   }

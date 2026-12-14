@@ -200,12 +200,19 @@ function publicReview(row, now) {
 }
 
 // An independent assessment record is not Task acceptance or GitHub authority.
-export async function verifierOperation({db,owner,namespace,repository,body,access,taskValidate,reviewDeliveryAccess,now=Date.now()}) {
+export async function verifierOperation({db,owner,namespace,repository,body,access,taskValidate,reviewDeliveryAccess,automaticPoolTask,automaticPoolContinuationRecheck,now=Date.now()}) {
   const q=(sql,...args)=>db.prepare(sql).bind(...args);
   if (!repository || !['owner','worker','scheduler'].includes(access)) return fail(403,'Verifier access required');
   const args=[owner,namespace,repository];
   const prGrant=namespace==='live'?exactPRFirstGrant(reviewDeliveryAccess,repository,now):null;
   const select=`SELECT v.*, ${sourceCurrent} AS current FROM verifier_reviews v`;
+  if(automaticPoolTask!==undefined&&!Number.isSafeInteger(now))return fail(403,'Exact automatic Verifier Task required');
+  const currentPoolLease=alias=>automaticPoolTask===undefined?'':`AND EXISTS (SELECT 1 FROM automatic_delivery_leases l
+    WHERE l.owner_id=${alias}.owner_id AND l.namespace=${alias}.namespace AND l.repository=${alias}.repository
+      AND l.task_id=${alias}.task_id AND l.task_version=${alias}.task_version AND l.attempt_id=${alias}.attempt_id
+      AND l.revision=${alias}.revision AND l.expires_at>${now})
+    AND NOT EXISTS (SELECT 1 FROM automatic_verifier_holds h WHERE h.owner_id=${alias}.owner_id
+      AND h.namespace=${alias}.namespace AND h.repository=${alias}.repository AND h.task_id=${alias}.task_id)`;
   switch (body?.op) {
     case 'events':
     case 'heartbeat':
@@ -226,7 +233,10 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
       const row=await q('SELECT record,engine FROM proposals WHERE owner_id=? AND namespace=? AND task_id=?',owner,namespace,body.task_id).first();
       if (!row || JSON.parse(row.record).repository!==repository) return fail(404,'Task unavailable');
       if (body.mode==='manual') {
-        await q(`DELETE FROM verifier_policies WHERE ${scope} AND task_id=?`,...args,body.task_id).run();
+        await q(`INSERT INTO automatic_verifier_holds(owner_id,namespace,repository,task_id,marker_id,created_at)
+          VALUES (?,?,?,?,?,?) ON CONFLICT(owner_id,namespace,repository,task_id)
+          DO UPDATE SET marker_id=excluded.marker_id,created_at=excluded.created_at`,
+          ...args,body.task_id,crypto.randomUUID(),now).run();
         return ok({policy:{mode:'manual'}});
       }
       const {model,thinking,expires_at,max_repairs=0}=body;
@@ -244,10 +254,13 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
       const delivery_sequence=priorSequence??(stagedAvailable?(preferences.pre_pr_completion_check===true?'completion_first':'pr_first'):null);
       const configuration=JSON.stringify({mode:'independent',model,thinking,expires_at,max_repairs,
         ...(delivery_sequence&&delivery_sequence!=='legacy'?{delivery_sequence}:{})});
-      await q(`INSERT INTO verifier_policies (owner_id,namespace,repository,task_id,id,configuration,expires_at)
-        VALUES (?,?,?,?,?,?,?) ON CONFLICT(owner_id,namespace,repository,task_id)
-        DO UPDATE SET id=excluded.id,configuration=excluded.configuration,expires_at=excluded.expires_at
-        WHERE configuration<>excluded.configuration`,...args,body.task_id,crypto.randomUUID(),configuration,expires_at).run();
+      await q(`INSERT INTO verifier_policies (owner_id,namespace,repository,task_id,id,configuration,expires_at,owner_resumption_marker)
+        VALUES (?,?,?,?,?,?,?,(SELECT marker_id FROM automatic_verifier_holds WHERE ${scope} AND task_id=?))
+        ON CONFLICT(owner_id,namespace,repository,task_id)
+        DO UPDATE SET id=excluded.id,configuration=excluded.configuration,expires_at=excluded.expires_at,
+          owner_resumption_marker=excluded.owner_resumption_marker
+        WHERE configuration<>excluded.configuration OR excluded.owner_resumption_marker IS NOT NULL`,
+        ...args,body.task_id,crypto.randomUUID(),configuration,expires_at,...args,body.task_id).run();
       return ok({policy:JSON.parse(configuration),sequence_status:delivery_sequence==='pr_first'&&!initialPublicationPaths(prGrant?.initial_publication_paths)?
         'initial_file_scope_not_configured':delivery_sequence&&delivery_sequence!=='legacy'?'pinned':
         preferences.auto_pr===false?'automatic_pr_off':!stagedAvailable?'no_matching_delivery_grant':'existing_independent_policy'});
@@ -364,7 +377,7 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
       const sameWait=r=>r?.current&&r.state==='active'&&r.cancelled_at===null&&r.worker_id===body.worker_id&&
         r.storage_wait_operation===body.operation_id&&r.storage_wait_profile===body.storage_profile;
       const mayUpdate=`${whereScope} AND id=? AND receipt=? AND worker_id=? AND state='active' AND cancelled_at IS NULL
-        AND report_digest IS NULL AND ${sourceCurrent}
+        AND report_digest IS NULL AND ${sourceCurrent} ${currentPoolLease('v')}
         AND EXISTS (SELECT 1 FROM verifier_policies k WHERE k.owner_id=v.owner_id AND k.namespace=v.namespace
           AND k.repository=v.repository AND k.task_id=v.task_id AND k.id=v.policy_id AND k.expires_at>?)`;
       const identity=[...args,body.id,body.receipt,body.worker_id,now];
@@ -404,6 +417,8 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
       const scoped=body.op==='claim_task', taskScope=scoped?body.task_id:undefined;
       if(scoped&&(!isTaskId(taskScope)||!body.worker_id)||!scoped&&body.task_id!==undefined)
         return fail(400,'Exact task scope requires the scoped claim operation and a Verifier worker identity');
+      if(automaticPoolTask!==undefined&&taskScope!==automaticPoolTask)return fail(403,'Exact automatic Verifier Task required');
+      const matchingOrigin=(expression)=>`COALESCE(json_extract(${expression}),'')${automaticPoolTask?'=':'<>'}'automatic_delivery_pool'`;
       // All mutation phases use the same validated optional task scope. The
       // repository lease limit and owner authorization remain unchanged.
       const onlyTask=(column='task_id')=>taskScope===undefined?'':` AND ${column}=?`;
@@ -413,7 +428,7 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
           (taskScope===undefined||row.task_id===taskScope)&&(!row.worker_id||row.worker_id===body.worker_id) ?
           claimedReview(row,repository):null});
       }
-      const byReceipt=()=>q(`${select} WHERE ${whereScope} AND receipt=?`,...args,body.receipt).first();
+      const byReceipt=()=>q(`${select} WHERE ${whereScope} AND receipt=? AND ${matchingOrigin("v.snapshot,'$.policy.policy_origin'")} ${currentPoolLease('v')}`,...args,body.receipt).first();
       let phase='receipt_lookup',eligibleSql;
       try {
       const row=await byReceipt();
@@ -422,6 +437,7 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
       await q(`UPDATE verifier_reviews SET interrupted_at=?,interruption_reason='lease_expired',updated_at=?
         WHERE ${scope} AND id IN (SELECT id FROM verifier_reviews WHERE ${scope}
           AND state='active' AND lease_until<=? AND assigned_at IS NOT NULL AND interrupted_at IS NULL AND storage_wait_bytes IS NULL${onlyTask()}
+          AND ${matchingOrigin("snapshot,'$.policy.policy_origin'")}
           ORDER BY lease_until,id LIMIT 16)`,now,now,...args,...args,now,...taskArgs).run();
       // A stopped/expired native review gets at most one fresh, independently
       // leased successor. Keep the original receipt and events as evidence.
@@ -430,6 +446,7 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
         AND v.policy_id IS NOT NULL AND v.diagnostic_request_id IS NULL AND v.cancelled_at IS NULL
         AND v.report_digest IS NULL AND v.lease_until<=? AND v.interrupted_at IS NOT NULL
         AND v.interruption_reason IN ('execution_stopped','lease_expired')${onlyTask('v.task_id')}
+        AND ${matchingOrigin("v.snapshot,'$.policy.policy_origin'")}
         AND json_extract(v.snapshot,'$.recovery_of') IS NULL AND ${sourceCurrent}
         AND EXISTS (SELECT 1 FROM verifier_policies p WHERE p.owner_id=v.owner_id AND p.namespace=v.namespace
           AND p.repository=v.repository AND p.task_id=v.task_id AND p.id=v.policy_id AND p.expires_at>?)
@@ -456,6 +473,7 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
         phase='repair_list';
         const {results:repairs}=await q(`${select} WHERE ${whereScope} AND state='repair-required'
           AND policy_id IS NOT NULL AND ${sourceCurrent}${onlyTask('v.task_id')}
+          AND ${matchingOrigin("v.snapshot,'$.policy.policy_origin'")}
           AND EXISTS (SELECT 1 FROM verifier_policies p WHERE p.owner_id=v.owner_id AND p.namespace=v.namespace
             AND p.repository=v.repository AND p.task_id=v.task_id AND p.id=v.policy_id AND p.expires_at>?
             AND json_extract(p.configuration,'$.max_repairs')>0)
@@ -473,6 +491,8 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
             // The publication binding picks the original protected head even
             // when this exact review is for a later, unpublished candidate.
           }
+          if(automaticPoolTask!==undefined&&(typeof automaticPoolContinuationRecheck!=='function'||
+            !await automaticPoolContinuationRecheck()))continue;
           const attempt=await taskOperation({db,owner,namespace,repository,access:'verifier',validate:taskValidate,
           projectAware:true,now,publishedVerifierRepair:snapshot.published_binding?{
             binding:snapshot.published_binding, paths:prGrant.verifier_continuation_paths,
@@ -497,6 +517,7 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
             ELSE 'full' END AS purpose
         FROM verifier_policies k JOIN proposals p ON p.owner_id=k.owner_id AND p.namespace=k.namespace AND p.task_id=k.task_id
         WHERE k.owner_id=? AND k.namespace=? AND k.repository=? AND k.expires_at>?${onlyTask('k.task_id')}
+          AND ${matchingOrigin("k.configuration,'$.policy_origin'")}
           AND json_extract(p.engine,'$.state')='verifying'
           AND (COALESCE(json_extract(k.configuration,'$.delivery_sequence'),'legacy')<>'pr_first' OR k.task_id=?)
       )
@@ -523,6 +544,7 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
         AND id=(SELECT q.id FROM verifier_reviews q JOIN proposals p ON p.owner_id=q.owner_id
           AND p.namespace=q.namespace AND p.task_id=q.task_id AND p.version=q.task_version
           WHERE q.owner_id=v.owner_id AND q.namespace=v.namespace AND q.repository=v.repository AND q.state='queued' AND q.cancelled_at IS NULL${onlyTask('q.task_id')}
+          AND ${matchingOrigin("q.snapshot,'$.policy.policy_origin'")} ${currentPoolLease('q')}
           AND (${reviewPurposeSQL('q')}<>'custody' OR (?=1 AND q.task_id=?))
           AND (${reviewPurposeSQL('q')}<>'completion' OR ?=1)
           AND (json_type(q.snapshot,'$.published_binding') IS NULL OR ?=1)
@@ -563,7 +585,7 @@ export async function verifierOperation({db,owner,namespace,repository,body,acce
           (row.report_digest && row.report_digest===await sha256(JSON.stringify(report)))) return ok({review:publicReview(row,now)});
       if (row.state!=='active'||row.lease_until<=now) return fail(409,'Verifier claim is expired or already resolved');
       await q(`UPDATE verifier_reviews AS v SET state=?,report=?,report_digest=?,updated_at=?,completed_at=? WHERE ${whereScope}
-        AND id=? AND receipt=? AND state='active' AND lease_until>? AND ${sourceCurrent}
+        AND id=? AND receipt=? AND state='active' AND lease_until>? AND ${sourceCurrent} ${currentPoolLease('v')}
         AND NOT EXISTS (SELECT 1 FROM verifier_run_events e WHERE e.owner_id=v.owner_id AND e.namespace=v.namespace
           AND e.repository=v.repository AND e.review_id=v.id AND e.kind='candidate_validated' AND json_extract(e.payload,'$.tree')<>?)
         AND ((? <> 'custody-sealed' AND json_extract(v.snapshot,'$.delivery_generation_id') IS NULL) OR EXISTS (SELECT 1 FROM verifier_run_events e WHERE e.owner_id=v.owner_id

@@ -25,6 +25,20 @@ test('trace requires an independent completed native session and real non-overla
   assert.throws(()=>inspectVerifierTrace([...events,{type:'turn.failed'}],''),/failed/);
 });
 
+test('an explicit provider model rejection is actionable but ordinary tool and agent text is not authority',()=>{
+  const provider={type:'error',status:400,error:{type:'invalid_request_error',code:'model_not_found',
+    subreason:'model_not_in_accessible_catalog',message:'Internal provider response must stay private'}};
+  for(const event of [{type:'error',message:JSON.stringify(provider)},{type:'turn.failed',error:{message:JSON.stringify(provider)}}]){
+    assert.throws(()=>inspectVerifierTrace([start,event],''),error=>
+      verifierFailureClass(error)==='model_unavailable' &&
+      !error.message.includes('Internal provider response'));
+  }
+  for(const event of [{type:'turn.failed',error:{message:'model_not_found'}},
+    {type:'item.completed',item:{type:'command_execution',aggregated_output:JSON.stringify(provider)}}]){
+    assert.throws(()=>inspectVerifierTrace([start,event],''),error=>verifierFailureClass(error)!=='model_unavailable');
+  }
+});
+
 test('lost result response replays identical report without launching another review',async()=>{
   const {runVerifierCycle}=await import('./ecc-verifier-worker.mjs');
   let record, launches=0, sends=0, released=0;
@@ -260,20 +274,20 @@ test('Verifier does not treat a correctly correlated RPC rejection as a transien
   assert.equal(sends,1);
 });
 
-test('a durable interrupted review waits out a transport outage without rerunning the model',async()=>{
+for(const interruption of [undefined,'storage_reserve_lost','model_unavailable'])test('a durable interrupted review waits out a transport outage without rerunning the model: '+(interruption??'ordinary stop'),async()=>{
   const {runVerifierCycle}=await import('./ecc-verifier-worker.mjs');
-  const check={phase:'interrupt',receipt:'same-receipt',claim:{id:'same-review',lease_until:'2099-01-01T00:00:00Z'}};
+  const check={phase:'interrupt',receipt:'same-receipt',claim:{id:'same-review',lease_until:'2099-01-01T00:00:00Z'},...(interruption?{interrupt_reason:interruption}:{})};
   let record=check, calls=0;
   const options={store:{load:async()=>record,save:async value=>{record=value;}},
     workerId:'worker',resolveWorkspace:async()=>assert.fail('No checkout retry'),execute:async()=>assert.fail('No model retry'),
     transport:async value=>{
-      assert.deepEqual(value,{op:'interrupt',id:'same-review',receipt:'same-receipt',worker_id:'worker',reason:'execution_stopped'});
+      assert.deepEqual(value,{op:'interrupt',id:'same-review',receipt:'same-receipt',worker_id:'worker',reason:interruption??'execution_stopped'});
       if(calls++===0) throw new TypeError('fetch failed');
       return {accepted:true};
     }};
   assert.equal((await runVerifierCycle(options)).status,'receipt_deferred');
   assert.deepEqual(record,check);
-  assert.equal((await runVerifierCycle(options)).status,'interrupted');
+  assert.deepEqual(await runVerifierCycle(options),{status:'interrupted',claim_id:'same-review',...(interruption?{reason:interruption}:{})});
   assert.equal(record.phase,'complete');
 });
 
@@ -571,4 +585,29 @@ test('scoped worker never retries an older server as an unscoped claim',async()=
   assert.deepEqual(requests,['claim_task']);
   assert.equal(record.scope_task_id,taskId);
   assert.equal(record.phase,'claim');
+});
+
+
+test('automatic Verifier worker opts in to pool claims and refuses legacy journals or responses',async()=>{
+  const {runVerifierCycle}=await import('./ecc-verifier-worker.mjs');
+  let entry,polls=0;
+  const options={automaticPool:true,supportsCustody:true,workerId:crypto.randomUUID(),
+    store:{load:async()=>entry,save:async value=>{entry=value;}},
+    transport:async request=>{
+      if(request.op==='heartbeat')return {accepted:true};
+      polls++;
+      assert.equal(request.op,'claim_pool');
+      assert.equal(request.task_id,undefined); // The trusted queue chooses the Task.
+      return {claim:{id:'legacy-claim',policy:{mode:'independent'}}};
+    },
+    resolveWorkspace:async()=>assert.fail('legacy scope must not open a checkout'),
+  };
+  assert.equal((await runVerifierCycle(options)).status,'scope_mismatch');
+  assert.equal(polls,1);
+  assert.equal(entry.automatic_pool,true);
+  assert.equal((await runVerifierCycle({...options,automaticPool:false})).status,'scope_mismatch');
+  assert.equal(polls,1);
+  entry={phase:'claim',receipt:crypto.randomUUID()};
+  assert.equal((await runVerifierCycle(options)).status,'scope_mismatch');
+  assert.equal(polls,1);
 });

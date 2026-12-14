@@ -18,10 +18,11 @@ export async function discoverGenerationWork({db,owner,namespace,repository,acce
     AND json_extract(i.record,'$.repository')=?
     AND json_extract(i.record,'$.same_pull_lane.ruleset_id')=?
     AND json_extract(i.record,'$.policy.approval')='verified_delivery_defaults'
+    AND coalesce(json_extract(i.record,'$.policy.automatic_lease_pool'),0)=?
     AND json_extract(i.record,'$.policy.sequence') IN ('pr_first','completion_first')
     AND COALESCE(json_extract(i.record,'$.stopped'),0)=0
     AND json_extract(i.record,'$.published_branch')='aads/repair-pr/' || i.id
-    LIMIT 2`,owner,namespace,grant.task_id,repository,grant.lane_ruleset_id).all();
+    LIMIT 2`,owner,namespace,grant.task_id,repository,grant.lane_ruleset_id,Number(Boolean(access.automatic_delivery_pool_guard))).all();
   if(results.length!==1)return null;
   const run=JSON.parse(results[0].record), task_version=results[0].task_version;
   if(run.merge_attempt)return null;

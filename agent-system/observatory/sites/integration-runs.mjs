@@ -1,11 +1,14 @@
+import {dispatchAutomaticDeliveryPool} from './automatic-delivery-dispatch.mjs';
 import {mintLandedObservation} from './landed-observation.mjs';
 import {discoverGenerationWork,generationDiscoveryScope} from './delivery-generation-discovery.mjs';
 import {collectSentGenerationLanding} from './delivery-generation-merge.mjs';
 import {generationTransferOperation,generationTransferOperations} from './delivery-generation-worker.mjs';
-import { initialPublicationPaths, initialPublicationReceipt } from './initial-publication-scope.mjs';
+import { initialPublicationPaths, initialPublicationReceipt, nativeInitialRoots } from './initial-publication-scope.mjs';
 import { taskOperation } from './task-engine.mjs';
 import { reserveSamePullAdvance, settleSamePullAdvance } from './same-pull-ledger.mjs';
 import { allowedVerifierContinuationPaths, boundNativeContinuation, resolvePublishedVerifierRepair, resolveReviewedTaskRepair } from './same-pull-verifier.mjs';
+import {inventoryOperations,automaticDeliveryInventory} from './automatic-delivery-inventory.mjs';
+import {leaseQualificationOperation,qualifyDeliveryLeases} from './automatic-delivery-qualification.mjs';
 import { deliveryPolicy, nextDeliveryAction } from './delivery-policy.mjs';
 import { exactPRFirstGrant, reviewPurposeSQL } from './verifier-delivery-phase.mjs';
 import { isRevision, REPO } from './github.mjs';
@@ -125,6 +128,11 @@ function initialPathsFor(access,repository,task,now) {
 const samePaths=(a,b)=>JSON.stringify([...a].sort())===JSON.stringify([...b].sort());
 const exactTransferProof=(a,b)=>!!a && !!b && JSON.stringify(a)===JSON.stringify(b);
 
+function configuredDeliverySourceRoots(value) {
+  if(typeof value!=='string'||value.length>3600)return null;
+  try{return nativeInitialRoots(JSON.parse(value));}catch{return null;}
+}
+
 export function integrationAccess(env, owner, namespace) {
   const token = env.GITHUB_INTEGRATION_MERGE_TOKEN;
   const publishToken = env.GITHUB_INTEGRATION_PUBLISH_TOKEN;
@@ -143,8 +151,14 @@ export function integrationAccess(env, owner, namespace) {
       Number.isFinite(Date.parse(env.OBSERVATORY_AUTOMATIC_DELIVERY_SINCE)) ?
       { automatic_delivery_enabled:true, automatic_delivery_since:new Date(env.OBSERVATORY_AUTOMATIC_DELIVERY_SINCE).toISOString(),
         generations_enabled:env.OBSERVATORY_DELIVERY_GENERATIONS_ENABLED==='true',
+        automatic_delivery_lease_qualification:env.OBSERVATORY_AUTOMATIC_DELIVERY_LEASE_MODE==='qualify',
+        automatic_delivery_pool_publication_enabled:env.OBSERVATORY_AUTOMATIC_DELIVERY_POOL_PUBLICATION_ENABLED==='true',
+        automatic_verifier_bootstrap_enabled:env.OBSERVATORY_AUTOMATIC_VERIFIER_BOOTSTRAP_ENABLED==='true',
+        automatic_pool_lane_ruleset_id:typeof env.OBSERVATORY_AUTOMATIC_POOL_LANE_RULESET_ID==='string'&&
+          /^[1-9][0-9]{0,12}$/u.test(env.OBSERVATORY_AUTOMATIC_POOL_LANE_RULESET_ID)?Number(env.OBSERVATORY_AUTOMATIC_POOL_LANE_RULESET_ID):undefined,
         landed_collection_enabled:env.ECC_LANDED_RECEIPT_COLLECTION_ENABLED==='true',
         automatic_delivery_tasks:configuredDeliveryTasks(env.OBSERVATORY_AUTOMATIC_DELIVERY_SCOPE),
+        automatic_delivery_lease_source_roots:configuredDeliverySourceRoots(env.OBSERVATORY_AUTOMATIC_DELIVERY_SOURCE_ROOTS),
         automatic_delivery_verifier_grant:configuredVerifierGrant(env.OBSERVATORY_AUTOMATIC_DELIVERY_VERIFIER_GRANT) } : {}),
     ...(namespace === 'live' && env.OBSERVATORY_INTEGRATION_SOURCE_REPAIR_OWNER_ID === owner ? { repair_enabled: true } : {}) };
 }
@@ -368,13 +382,14 @@ async function tickDelivery(context) {
       access.automatic_delivery_tasks.length===1 && scoped?.length===1) {
     const {inspect,inspectLanded}=github??{};
     const observation=await collectSentGenerationLanding({db,owner,namespace,repository,taskId:scoped[0],
-      operation_id:body.operation_id,clock,read:async()=>({inspect,inspectLanded})});
+      operation_id:body.operation_id,clock,pooled:Boolean(access.automatic_delivery_pool_guard),read:async()=>({inspect,inspectLanded})});
     if(observation)return success({step:observation.state==='passed'?'merged':observation.reason});
   }
   const policy=await deliveryPolicy({...context,worker:false,body:{op:'delivery_policy'}});
   if (policy.status!==200) return policy;
   const {settings,capabilities}=policy.body;
   const active=async(merge=false)=>{
+    if(access.automatic_delivery_pool_guard&&!await access.automatic_delivery_pool_guard())return false;
     const current=await deliveryPolicy({...context,worker:false,body:{op:'delivery_policy'}});
     return current.status===200&&current.body.capabilities.pr&&
       (!merge||(current.body.settings.auto_merge&&current.body.capabilities.merge))&&
@@ -419,6 +434,7 @@ async function tickDelivery(context) {
     const task=eligibleDeliveryCandidate(row,repository,grant);
     if (!task) continue;
     const run=row.integration?JSON.parse(row.integration):null;
+    if(run&&Boolean(run.policy?.automatic_lease_pool)!==Boolean(access.automatic_delivery_pool_guard))continue;
     const existingPull=grant?.task_id===task.id?grant.existing_pr:undefined;
     if((existingPull!==undefined&&(!validExistingPullScope(existingPull)||existingPull.head_sha!==task.head_sha||
         task.authorization!=='scoped_independent_verifier'||(run&&!sameExistingPullScope(run.adopted_existing_pr,existingPull))))||
@@ -472,6 +488,7 @@ async function tickDelivery(context) {
         (JSON.parse(row.engine).verifier_repairs?.length??0)<stagedPolicy.max_repairs);
     if (!action&&!canQueueCIRepair) continue;
     const guard=async()=>{
+      if(access.automatic_delivery_pool_guard&&!await access.automatic_delivery_pool_guard())return false;
       const currentGrant=activeVerifierGrant(access,repository,clock());
       if(task.authorization==='scoped_independent_verifier'&&!currentGrant)return false;
       if(existingPull&&!sameExistingPullScope(currentGrant?.existing_pr,existingPull))return false;
@@ -524,14 +541,19 @@ async function tickDelivery(context) {
 export async function integrationOperation({db,owner,namespace,github,access,rerunJob,worker=false,body,
   repository=REPO,now,clock=now===undefined?Date.now:()=>now,automation,deliveryWorker=false,taskValidate,observeReadiness=false,verifierConfigured=false}) {
   now ??= clock();
+  if(body?.supports_automatic_delivery_pool===true&&!access?.automatic_delivery_pool_guard)
+    return dispatchAutomaticDeliveryPool({db,owner,namespace,github,access,rerunJob,worker,body,repository,now,
+      clock,automation,deliveryWorker,taskValidate,observeReadiness,verifierConfigured},integrationOperation);
   if (['delivery_policy','save_delivery_policy'].includes(body?.op)) return deliveryPolicy({db,owner,namespace,repository,access,worker,body,observeReadiness,verifierConfigured,now});
+  if (inventoryOperations.has(body?.op)) return automaticDeliveryInventory({db,owner,namespace,repository,access,body,worker,deliveryWorker,now});
+  if (body?.op === leaseQualificationOperation) return qualifyDeliveryLeases({db,owner,namespace,repository,access,body,worker,deliveryWorker,now});
   if (body?.op === 'delivery_tick') return worker && deliveryWorker ?
     tickDelivery({db,owner,namespace,repository,access,body,github,rerunJob,now,clock,taskValidate}) : errors(403,'Delivery executor authorization required');
   if(generationTransferOperations.has(body?.op)) {
     if(access?.generations_enabled!==true)return errors(403,'Scoped generation delivery is disabled');
     return generationTransferOperation({db,owner,namespace,repository,body,worker,deliveryWorker,access,github,now,
       active:async()=>{
-        if(!worker||!deliveryWorker)return false;
+        if(!worker||!deliveryWorker||access.automatic_delivery_pool_guard&&!await access.automatic_delivery_pool_guard())return false;
         const policy=await deliveryPolicy({db,owner,namespace,repository,access,worker:false,body:{op:'delivery_policy'}});
         return Boolean(policy.status===200&&policy.body.capabilities.pr&&generationDiscoveryScope({
           namespace,repository,access,body,settings:policy.body.settings,worker,deliveryWorker,now:clock()}));
@@ -559,12 +581,14 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
     if (!deliveryWorker) return true;
     const scoped = scopedDeliveryTasks(access, requested);
     return Boolean(run?.repository === repository && taskId(run.task?.id) &&
+      Boolean(run.policy?.automatic_lease_pool)===Boolean(access.automatic_delivery_pool_guard) &&
       Date.parse(access.automatic_delivery_since) <= now &&
       (scoped === null || scoped.includes(run.task.id)) &&
       (run.task.authorization!=='scoped_independent_verifier' || activeVerifierGrant(access,repository,clock())?.task_id===run.task.id));
   }
   async function deliveryTransferAllowed() {
     if (!deliveryWorker) return true;
+    if(access.automatic_delivery_pool_guard&&!await access.automatic_delivery_pool_guard())return false;
     const policy=await deliveryPolicy({db,owner,namespace,repository,access,worker:false,body:{op:'delivery_policy'}});
     return policy.status===200&&policy.body.settings.auto_pr===true;
   }
@@ -724,6 +748,7 @@ export async function integrationOperation({db,owner,namespace,github,access,rer
       id: action.operation_id, version: 1, repository, target: 'main', created_at: at,
       task:automation ? {...task,tree_sha:automation.tree,delivery_task_version:automation.task_version} : task, head_sha: task?.head_sha ?? action.head_sha, pr_number: action.pr_number ?? null,
       state: 'awaiting_pr', policy: { approval: automation ? 'verified_delivery_defaults' : 'explicit_owner_confirmation', repair_limit: action.repair_limit,
+        ...(access.automatic_delivery_pool_guard?{automatic_lease_pool:true}:{}),
         ...(automation?.stagedPolicy?{sequence:automation.stagedPolicy.sequence,verifier_policy_id:automation.stagedPolicy.id}:{}) },
     };
     const existingPull=laneGrant?.task_id===task?.id?laneGrant?.existing_pr:undefined;

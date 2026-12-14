@@ -44,7 +44,7 @@ export async function runVerifierCleanupOnly({checkpoint,runCleanup}) {
 
 export async function runOnce(env=process.env) {
   const cleanupOnly=env.ECC_VERIFIER_CLEANUP_ONLY==='1';
-  const taskId=env.ECC_VERIFIER_TASK_ID;
+  const taskId=env.ECC_VERIFIER_TASK_ID, automaticPool=env.ECC_VERIFIER_AUTOMATIC_LEASE_POOL==='1';
   if(!verifierJournalMatchesTask(null,taskId)||(taskId!==undefined&&cleanupOnly))throw Error('Invalid exact Verifier task scope');
   const app=env.ECC_VERIFIER_APPLICATION;
   const state=env.ECC_VERIFIER_STATE;
@@ -68,8 +68,10 @@ export async function runOnce(env=process.env) {
   const key=env.ECC_VERIFIER_WORKER_KEY;
   const token=env.ECC_VERIFIER_SITE_TOKEN;
   if(!key||key.length<32||!token||key===token) throw Error('Separate Verifier credentials are required');
+  if(automaticPool&&(app!=='voyagewright'||taskId!==undefined||cleanupOnly||!implementationRoot||!registryPath))
+    throw Error('Automatic Verifier pool needs dedicated VoyageWright registered custody');
   let scopedParentEnv;
-  if(taskId!==undefined&&process.platform==='win32') {
+  if((taskId!==undefined||automaticPool)&&process.platform==='win32') {
     // Scoped runs opt into their own existing D:-managed review and Codex
     // state. Validate the resolved targets before creating a lock or journal.
     const paths=[state,workspaces,scratchRoot,env.CODEX_HOME];
@@ -88,15 +90,15 @@ export async function runOnce(env=process.env) {
   const cleanupSupported=Boolean(implementationRoot&&process.platform==='win32'&&
     /^D:[\\/]/i.test(workspaceRoot)&&/^D:[\\/]/i.test(directory)&&
     isolatedVerifierScratch(workspaceRoot,[directory,await realpath(implementationRoot)]));
-  if(taskId!==undefined&&env.ECC_VERIFIER_CLEANUP_MODE&&env.ECC_VERIFIER_CLEANUP_MODE!=='off')
+  if((taskId!==undefined||automaticPool)&&env.ECC_VERIFIER_CLEANUP_MODE&&env.ECC_VERIFIER_CLEANUP_MODE!=='off')
     throw Error('Scoped Verifier workers cannot run repository-wide cleanup');
-  const cleanupMode=resolveVerifierCleanupMode(taskId===undefined?env.ECC_VERIFIER_CLEANUP_MODE:'off',cleanupSupported);
+  const cleanupMode=resolveVerifierCleanupMode(taskId===undefined&&!automaticPool?env.ECC_VERIFIER_CLEANUP_MODE:'off',cleanupSupported);
   if(cleanupOnly&&cleanupMode==='off') return {status:'cleanup_disabled'};
   const lockPath=join(directory,'supervisor.lock');
   let lock;
   try {lock=await open(lockPath,'wx',0o600);}
   catch(error){if(cleanupOnly&&error.code==='EEXIST')return {status:'cleanup_deferred'};throw error;}
-  const dataPath=join(directory,app+'-review.json');
+  const dataPath=join(directory,app+(automaticPool?'-automatic-review.json':'-review.json'));
   let releaseCustody;
   const releaseWorkspace=async()=>{
     if(!releaseCustody)return;
@@ -149,7 +151,7 @@ export async function runOnce(env=process.env) {
     const result=await runVerifierCycle({
       ...(implementationRoot?{checkStorage:requiredBytes=>verifierStorageReady({targetRoot:workspaceRoot,
         systemDrive:env.SystemDrive,requiredBytes:BigInt(requiredBytes)})}:{}),
-      workerId,releaseWorkspace,taskId,
+      workerId,releaseWorkspace,taskId,automaticPool,
       supportsCustody:Boolean(implementationRoot&&gitBin),
       storageScope:createHash('sha256').update(JSON.stringify([workspaceRoot,implementationRoot,registryPath,env.SystemDrive])).digest('hex'),
       store,
@@ -183,7 +185,7 @@ export async function runOnce(env=process.env) {
       },
     });
     const cleanup=await runCleanup(result.status,Boolean(releaseCustody));
-    return {status:result.status,review_id:result.review?.id??result.claim_id??null,...(cleanup?{cleanup}:{})};
+    return {status:result.status,review_id:result.review?.id??result.claim_id??null,...(['storage_reserve_lost','model_unavailable'].includes(result.reason)?{reason:result.reason}:{}),...(cleanup?{cleanup}:{})};
   } finally {
     await releaseWorkspace().catch(()=>{});
     await lock.close();

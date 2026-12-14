@@ -1,4 +1,6 @@
 import {collectLandedObservation,landedObservationReader} from './landed-observation.mjs';
+import {inventoryOperations} from './automatic-delivery-inventory.mjs';
+import {leaseQualificationOperation} from './automatic-delivery-qualification.mjs';
 import {generationTransferOperations} from './delivery-generation-worker.mjs';
 import { githubAppRepositoryReader } from './github-app-reader.mjs';
 import { readBounded } from './github.mjs';
@@ -10,6 +12,7 @@ import { mcpOwnerCommands,taskEngineToolSchema } from './task-engine-tool-schema
 import { integrationAccess, integrationOperation, integrationWorkerOps, reviewDeliveryAccess } from './integration-runs.mjs';
 import { githubIntegration } from './github-integration.mjs';
 import { integrationCIRerunner } from './ci-controls.mjs';
+import {automaticVerifierClaimOperation,automaticVerifierOperation} from './automatic-verifier-runtime.mjs';
 import { verifierOperation } from './verifier.mjs';
 import { augmentExecutionClaim, findExecutionMemory } from './execution-claim.mjs';
 import { executionScope } from './execution-routes.mjs';
@@ -23,12 +26,14 @@ const tools=[
 
  {name:'delivery_v1',description:'Advance one eligible independently reviewed Task using the live repository defaults. A dedicated delivery credential is required.',
    inputSchema:{type:'object',additionalProperties:false,required:['request'],properties:{
-     request:{type:'object',required:['op','operation_id'],properties:{op:{enum:['delivery_tick','integration_claim','integration_begin','integration_report']},operation_id:{type:'string',format:'uuid'}}},
+     request:{type:'object',required:['op','operation_id'],properties:{op:{enum:['delivery_tick','integration_claim','integration_begin','integration_report',leaseQualificationOperation,...inventoryOperations]},operation_id:{type:'string',format:'uuid'},
+       task_id:{type:'string'},task_version:{type:'integer'},attempt_id:{type:'string'},spec_version:{type:'integer'},
+       revision:{type:'string'},base_revision:{type:'string'},tree:{type:'string'},raw_inventory:{type:'string',maxLength:4140}}},
      delivery_key:{type:'string'}
    }}},
  {name:'verifier_v1',description:'Private scoped candidate assessment. Reports cannot authorize publication, acceptance, or merge.',
    inputSchema:{type:'object',additionalProperties:false,required:['request'],properties:{
-     request:{type:'object',required:['op'],properties:{op:{enum:['list','enroll','policy','cancel','reverify','claim','claim_task','report','events','heartbeat','interrupt','storage_wait','storage_resume','cleanup_eligibility']}}},
+     request:{type:'object',required:['op'],properties:{op:{enum:['list','enroll','policy','cancel','reverify','claim','claim_task',automaticVerifierClaimOperation,'report','events','heartbeat','interrupt','storage_wait','storage_resume','cleanup_eligibility']}}},
      verifier_key:{type:'string'},verification:{type:'string',format:'uuid'}
    }}},
  {name:'task_engine_v1',description:'List, inspect, register and edit canonical engineering Tasks. The authenticated owner can amend admitted Tasks, append exact-attempt addenda, schedule, dispatch, pause, resume, retry and cancel. Executor claim and reporting require a worker credential.',
@@ -111,14 +116,19 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
    if (!application||args.verification!==undefined||owner!==env.OBSERVATORY_TASK_ENGINE_OWNER_ID ||
        !isTaskWorkerKey(key)||[env.OBSERVATORY_TASK_WORKER_KEY,env.OBSERVATORY_VERIFIER_WORKER_KEY].includes(key)||
        !isTaskWorkerKey(args.delivery_key)||await sha256(args.delivery_key)!==await sha256(key) ||
-       !(['delivery_tick','integration_claim','integration_begin','integration_report'].includes(args.request?.op)||
-         generationTransferOperations.has(args.request?.op))) return result({status:403,error:'Separate live delivery authorization required'},true);
+       !(['delivery_tick','integration_claim','integration_begin','integration_report',leaseQualificationOperation].includes(args.request?.op)||
+         generationTransferOperations.has(args.request?.op)||inventoryOperations.has(args.request?.op))) return result({status:403,error:'Separate live delivery authorization required'},true);
    const rerunJob=integrationCIRerunner({env,owner,verification:null,fetcher,repository});
    const access={...integrationAccess(env,owner,'live'),ci_enabled:Boolean(rerunJob)};
    if(generationTransferOperations.has(args.request.op)&&!access.generations_enabled)
      return result({status:403,error:'Scoped generation delivery is disabled'},true);
    if(!access.automatic_delivery_enabled)
      return result({status:403,error:'Autonomous delivery worker unavailable'},true);
+   if(args.request.op===leaseQualificationOperation||inventoryOperations.has(args.request.op)) {
+     const response=await integrationOperation({db:env.DB,owner,namespace,repository,body:args.request,
+       access,worker:true,deliveryWorker:true});
+     return result({status:response.status,...response.body},response.status>=400);
+   }
    let readerStatus=null;
    const reader=githubAppRepositoryReader({issuer:env.ECC_GITHUB_CHECKS_APP_ID,installation:env.ECC_GITHUB_CHECKS_INSTALLATION_ID,
      secret:env.ECC_GITHUB_CHECKS_APP_PEM,repository,fetcher,diagnostic:status=>{readerStatus=status;}});
@@ -142,9 +152,17 @@ export async function mcp(request,env,{validate,validateEvent,taskRevision,fetch
    if(worker && (!isTaskWorkerKey(args.verifier_key) ||
       await sha256(args.verifier_key)!==await sha256(env.OBSERVATORY_VERIFIER_WORKER_KEY)))
      return result({status:403,error:'Verifier credential required'},true);
-   const response=await verifierOperation({db:env.DB,owner,namespace,repository,body:args.request,access:worker?'worker':'owner',taskValidate:validate,
-     reviewDeliveryAccess:reviewDeliveryAccess(env,owner,namespace)});
-   if (worker && ['claim','report'].includes(args.request.op) && response.status<400)
+   const reviewAccess=reviewDeliveryAccess(env,owner,namespace);
+   const lane=env.OBSERVATORY_AUTOMATIC_POOL_LANE_RULESET_ID;
+   const route=await automaticVerifierOperation({db:env.DB,owner,namespace,repository,body:args.request,worker,
+     configuration:{enabled:env.OBSERVATORY_AUTOMATIC_VERIFIER_BOOTSTRAP_ENABLED==='true'&&
+       env.OBSERVATORY_AUTOMATIC_DELIVERY_LEASE_MODE==='qualify',
+              laneRuleset:typeof lane==='string'&&/^\d{1,15}$/.test(lane)?Number(lane):null,
+       publicationEnabled:env.OBSERVATORY_AUTOMATIC_DELIVERY_POOL_PUBLICATION_ENABLED==='true',roots:reviewAccess.automatic_delivery_lease_source_roots},
+     reviewDeliveryAccess:reviewAccess,taskValidate:validate});
+   const response=route??await verifierOperation({db:env.DB,owner,namespace,repository,body:args.request,access:worker?'worker':'owner',taskValidate:validate,
+     reviewDeliveryAccess:reviewAccess});
+   if (worker && ['claim',automaticVerifierClaimOperation,'report'].includes(args.request.op) && response.status<400)
      await scheduleEngineeringKnowledge(context,env.DB,executionScope(application,owner,namespace), args.request.op==='report'?'verifier':undefined);
    if (worker && args.request.op==='claim' && response.status===200 && response.body.claim &&
        (response.body.claim.purpose??'full')==='full') {

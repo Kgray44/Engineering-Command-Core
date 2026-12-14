@@ -14,6 +14,14 @@ const localOnlyFlags = ['--disable','apps','--disable','plugins','--disable','re
 const localMcpName = /^[A-Za-z0-9_-]{1,64}$/;
 const runFile = promisify(execFile);
 
+const workspacePermissionProfile='ecc_workspace_only';
+const strictWorkspaceFlags=['-c','default_permissions=":read-only"',
+  '-c',`permissions.${workspacePermissionProfile}.filesystem.:root="read"`,
+  '-c',`permissions.${workspacePermissionProfile}.filesystem.:workspace_roots="write"`,
+  '-c',`permissions.${workspacePermissionProfile}.network.enabled=false`];
+const legacyWorkspaceFlags=['-c','sandbox_workspace_write.network_access=false','-c','sandbox_workspace_write.writable_roots=[]',
+  '-c','sandbox_workspace_write.exclude_tmpdir_env_var=true','-c','sandbox_workspace_write.exclude_slash_tmp=true'];
+
 const disconnected = () => Object.assign(Error('Codex connector is unavailable'), {code:'connector_disconnected'});
 
 async function untilAborted(promise, signal) {
@@ -26,6 +34,16 @@ async function untilAborted(promise, signal) {
   });
   try { return await Promise.race([promise,cancelled]); }
   finally { signal.removeEventListener('abort',abort); }
+}
+
+function commandPolicyObservation(item, calls) {
+  if (typeof item?.call_id !== 'string' || !/^[A-Za-z0-9_.:-]{1,180}$/.test(item.call_id)) return false;
+  if (item.type === 'custom_tool_call' && item.name === 'exec' && calls.size < 128) calls.add(item.call_id);
+  if (item.type !== 'custom_tool_call_output' || !calls.delete(item.call_id) ||
+      !Array.isArray(item.output) || item.output.length > 16) return false;
+  return item.output.some(part => part?.type === 'input_text' && typeof part.text === 'string' &&
+    part.text.length <= 8192 &&
+    /^Script error:\s*exec_command failed: CreateProcess \{[^\r\n]*rejected: blocked by policy/i.test(part.text));
 }
 
 function connectorEnvironment() {
@@ -51,11 +69,11 @@ export async function openLocalRepairConnector({ cwd, executable, signal, spawnP
 }
 
 export function openObservatoryConnector({ signal, cwd = process.cwd(), tool = telemetryTool, executable = 'codex',
-  spawnProcess = spawn, localOnly = false, disabledMcpServers = [], projectId } = {}) {
+  spawnProcess = spawn, localOnly = false, disabledMcpServers = [], projectId, strictWorkspaceProfile = false } = {}) {
   const env = connectorEnvironment();
+  if(strictWorkspaceProfile)Object.assign(env,{TEMP:cwd,TMP:cwd,TMPDIR:cwd});
   const child = spawnProcess(executable, ['app-server','--listen','stdio://',
-    '-c','sandbox_workspace_write.network_access=false','-c','sandbox_workspace_write.writable_roots=[]',
-    '-c','sandbox_workspace_write.exclude_tmpdir_env_var=true','-c','sandbox_workspace_write.exclude_slash_tmp=true',
+    ...(strictWorkspaceProfile?strictWorkspaceFlags:legacyWorkspaceFlags),
     ...(localOnly ? [...localOnlyFlags,...disabledMcpServers.flatMap(name=>{
       if (typeof name!=='string'||!localMcpName.test(name)) throw Error('Invalid local MCP server name');
       return ['-c','mcp_servers.'+name+'.enabled=false'];
@@ -124,7 +142,7 @@ export function openObservatoryConnector({ signal, cwd = process.cwd(), tool = t
     });
   }
   const initialized = (async () => {
-    await rpc('initialize', { clientInfo: { name: 'aads_telemetry', title: 'AADS Telemetry', version: '1.0.0' }, ...(projectId ? {capabilities:{experimentalApi:true}} : {}) }, startupTimeoutMs);
+    await rpc('initialize', { clientInfo: { name: 'aads_telemetry', title: 'AADS Telemetry', version: '1.0.0' }, ...(projectId||strictWorkspaceProfile ? {capabilities:{experimentalApi:true}} : {}) }, startupTimeoutMs);
     send({ method: 'initialized' });
   })();
   initialized.catch(() => {});
@@ -171,14 +189,21 @@ export function openObservatoryConnector({ signal, cwd = process.cwd(), tool = t
     runSignal.throwIfAborted();
     await initialized;
     if(model)await checkCodexOptions(model,thinking,runSignal);
-    const settings={cwd:workspace,sandbox:'workspace-write',approvalPolicy:'never',
+    const settings={cwd:workspace,approvalPolicy:'never',
+      ...(strictWorkspaceProfile?{permissions:workspacePermissionProfile}:{sandbox:'workspace-write'}),
       ...(model?{model}:{}),...(thinking?{config:{model_reasoning_effort:thinking}}:{})};
+    const rawCommandObservation=strictWorkspaceProfile&&!resumeSessionId;
     const started=await rpc(resumeSessionId?'thread/resume':'thread/start',
-      resumeSessionId?{...settings,threadId:resumeSessionId}:{...settings,ephemeral:false,...(projectId?{projectId}:{})},startupTimeoutMs);
+      resumeSessionId?{...settings,threadId:resumeSessionId}:{...settings,ephemeral:false,...(rawCommandObservation?{experimentalRawEvents:true}:{}),...(projectId?{projectId}:{})},startupTimeoutMs);
     const id=started?.thread?.id;
-    if (!identifier(id)||(resumeSessionId&&id!==resumeSessionId)||started.thread.ephemeral===true||started.sandbox?.type!=='workspaceWrite'||started.sandbox.networkAccess!==false||(started.cwd&&relative(workspace,started.cwd)!=='')||
-        !started.sandbox.writableRoots?.every(root=>relative(workspace,root)==='')) {
-      throw Error('App Server workspace policy was not confirmed');
+    const sameWorkspace=root=>typeof root==='string'&&relative(workspace,root)==='';
+    const sandbox=started?.sandbox, roots=started?.runtimeWorkspaceRoots;
+    if (!identifier(id)||(resumeSessionId&&id!==resumeSessionId)||started.thread.ephemeral===true||sandbox?.type!=='workspaceWrite'||
+        sandbox.networkAccess!==false||(started.cwd&&!sameWorkspace(started.cwd))||!sandbox.writableRoots?.every(sameWorkspace)||
+        (strictWorkspaceProfile&&(!sameWorkspace(started.cwd)||started.approvalPolicy!=='never'||
+          started.activePermissionProfile?.id!==workspacePermissionProfile||sandbox.excludeTmpdirEnvVar!==true||sandbox.excludeSlashTmp!==true||
+          !Array.isArray(roots)||roots.length!==1||!sameWorkspace(roots[0])))) {
+      throw settingsError('codex_workspace_policy_unconfirmed','App Server did not confirm the exact workspace policy');
     }
     if (localOnly) {
       const inventory = await rpc('mcpServerStatus/list', { threadId:id, limit:64 }, timeoutMs);
@@ -207,7 +232,8 @@ export function openObservatoryConnector({ signal, cwd = process.cwd(), tool = t
     const earlyTurns = new Map();
     const promptBytes = Buffer.byteLength(prompt);
     const createProfile = () => appServerTurnProfile(Boolean(resumeSessionId), promptBytes);
-    let profile, limitedStart = false;
+    let profile, limitedStart = false, commandPolicyDenied=false;
+    const commandCalls=new Set();
     let lastSampleAt = -Infinity, samples = 0;
     let noteWrites=Promise.resolve();
     async function publishUsage(total) {
@@ -242,7 +268,8 @@ export function openObservatoryConnector({ signal, cwd = process.cwd(), tool = t
       const usageUpdate=method==='thread/tokenUsage/updated';
       const completionUpdate=method==='turn/completed';
       const toolUpdate=method==='item/completed'&&['commandExecution','mcpToolCall'].includes(params.item?.type);
-      if (usageUpdate||completionUpdate||toolUpdate) {
+      const rawUpdate=rawCommandObservation&&method==='rawResponseItem/completed';
+      if (usageUpdate||completionUpdate||toolUpdate||rawUpdate) {
         const noticeTurn=completionUpdate?params.turn?.id:params.turnId;
         if (!identifier(noticeTurn)) return;
         if (!turnId) {
@@ -253,14 +280,19 @@ export function openObservatoryConnector({ signal, cwd = process.cwd(), tool = t
             const value=params.tokenUsage?.total?.totalTokens;
             if (captureFreshThreadUsage&&Number.isSafeInteger(value)&&value>=(early.usage?.tokenUsage.total.totalTokens??0)) early.usage=params;
           } else if (toolUpdate) early.profile.observeTool(params.item);
-          else early.status=params.turn.status;
+          else if (rawUpdate) {
+            early.commandCalls??=new Set();
+            if(commandPolicyObservation(params.item,early.commandCalls))early.commandPolicyDenied=true;
+          } else early.status=params.turn.status;
           earlyTurns.set(noticeTurn,early);
         } else if (noticeTurn===turnId) {
           if (usageUpdate) {
             profile.observeUsage(params.tokenUsage);
             if (captureFreshThreadUsage) observeUsage(params);
           } else if (toolUpdate) profile.observeTool(params.item);
-          else finish(params.turn.status);
+          else if (rawUpdate) {
+            if(commandPolicyObservation(params.item,commandCalls))commandPolicyDenied=true;
+          } else finish(params.turn.status);
         }
       }
       if (onDevelopmentNote&&method==='item/completed'&&params.item?.type==='agentMessage'&&
@@ -283,6 +315,8 @@ export function openObservatoryConnector({ signal, cwd = process.cwd(), tool = t
       const early=earlyTurns.get(turnId);
       earlyTurns.clear();
       profile=early?.profile??createProfile();
+      commandPolicyDenied=early?.commandPolicyDenied===true;
+      for(const call of early?.commandCalls??[])commandCalls.add(call);
       if (early?.usage) observeUsage(early.usage);
       if (early?.status) finish(early.status);
       await onTurnAccepted?.(turnId);
@@ -297,7 +331,7 @@ export function openObservatoryConnector({ signal, cwd = process.cwd(), tool = t
       if (status!=='completed'&&onUsageSnapshot&&usage&&JSON.stringify(usage)!==JSON.stringify(publishedUsage)) {
         await publishUsage(usage);
       }
-      return {status,usage,sessionId:id,turnId,profile:profile.measurements(status==='completed',limitedStart)};
+      return {status,usage,sessionId:id,turnId,...(commandPolicyDenied?{commandPolicyDenied:true}:{}),profile:profile.measurements(status==='completed',limitedStart)};
     } finally {
       runSignal.removeEventListener('abort',abort);
       threadListeners.delete(id);
