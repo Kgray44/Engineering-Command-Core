@@ -156,7 +156,7 @@ test('a bounded real rejection with checkout-wide Git inventory is accepted, not
 });
 
 
-for(const reason of ['execution_stopped','storage_reserve_lost'])test('a worker interruption releases its claim and cannot become application evidence: '+reason,async t=>{
+for(const reason of ['execution_stopped','storage_reserve_lost','model_unavailable'])test('a worker interruption releases its claim and cannot become application evidence: '+reason,async t=>{
   const {run,sqlite}=fixture(t);
   const worker_id=crypto.randomUUID(), receipt=crypto.randomUUID();
   const {body:{review}}=await run({op:'enroll',task_id,attempt_id,revision});

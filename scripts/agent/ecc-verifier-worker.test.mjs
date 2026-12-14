@@ -25,6 +25,20 @@ test('trace requires an independent completed native session and real non-overla
   assert.throws(()=>inspectVerifierTrace([...events,{type:'turn.failed'}],''),/failed/);
 });
 
+test('an explicit provider model rejection is actionable but ordinary tool and agent text is not authority',()=>{
+  const provider={type:'error',status:400,error:{type:'invalid_request_error',code:'model_not_found',
+    subreason:'model_not_in_accessible_catalog',message:'Internal provider response must stay private'}};
+  for(const event of [{type:'error',message:JSON.stringify(provider)},{type:'turn.failed',error:{message:JSON.stringify(provider)}}]){
+    assert.throws(()=>inspectVerifierTrace([start,event],''),error=>
+      verifierFailureClass(error)==='model_unavailable' &&
+      !error.message.includes('Internal provider response'));
+  }
+  for(const event of [{type:'turn.failed',error:{message:'model_not_found'}},
+    {type:'item.completed',item:{type:'command_execution',aggregated_output:JSON.stringify(provider)}}]){
+    assert.throws(()=>inspectVerifierTrace([start,event],''),error=>verifierFailureClass(error)!=='model_unavailable');
+  }
+});
+
 test('lost result response replays identical report without launching another review',async()=>{
   const {runVerifierCycle}=await import('./ecc-verifier-worker.mjs');
   let record, launches=0, sends=0, released=0;
@@ -260,7 +274,7 @@ test('Verifier does not treat a correctly correlated RPC rejection as a transien
   assert.equal(sends,1);
 });
 
-for(const interruption of [undefined,'storage_reserve_lost'])test('a durable interrupted review waits out a transport outage without rerunning the model: '+(interruption??'ordinary stop'),async()=>{
+for(const interruption of [undefined,'storage_reserve_lost','model_unavailable'])test('a durable interrupted review waits out a transport outage without rerunning the model: '+(interruption??'ordinary stop'),async()=>{
   const {runVerifierCycle}=await import('./ecc-verifier-worker.mjs');
   const check={phase:'interrupt',receipt:'same-receipt',claim:{id:'same-review',lease_until:'2099-01-01T00:00:00Z'},...(interruption?{interrupt_reason:interruption}:{})};
   let record=check, calls=0;

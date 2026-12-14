@@ -15,6 +15,7 @@ const verifierTransportCodes=new Map([
 export function verifierFailureClass(error) {
   if(Number.isInteger(error?.status)&&error.status>=400&&error.status<=599)return 'http_'+error.status;
   if(error?.code==='ecc_verifier_storage_reserve_lost')return 'storage_reserve_lost';
+  if(error?.code==='ecc_verifier_model_unavailable')return 'model_unavailable';
   if(error?.name==='TimeoutError')return 'transport_timeout';
   if(error?.code==='ecc_invalid_rpc_envelope')return 'gateway_envelope';
   if(error?.code==='ecc_rpc_denied')return 'rpc_denied';
@@ -187,12 +188,30 @@ export function verifierCommand({cwd,schema,model,thinking,parentEnv=process.env
   };
 }
 
+// Accept only terminal provider envelopes, never candidate/tool output or raw messages.
+function unavailableVerifierModel(events) {
+  for(const event of events) {
+    if(!['error','turn.failed'].includes(event?.type))continue;
+    let response=event;
+    const message=event.error?.message??event.message;
+    if(typeof message==='string'&&message.length<=8192) {
+      try { response=JSON.parse(message); } catch {}
+    }
+    if(response?.type==='error'&&response?.status===400&&
+       response.error?.type==='invalid_request_error'&&response.error.code==='model_not_found'&&
+       (response.error.subreason===undefined||response.error.subreason==='model_not_in_accessible_catalog'))
+      return Object.assign(Error('The selected Verifier model is unavailable on this Codex account'),
+        {code:'ecc_verifier_model_unavailable'});
+  }
+  return null;
+}
+
 export function inspectVerifierTrace(events, implementationSession) {
   const starts=events.filter(e=>e.type==='thread.started');
   if(starts.length!==1||!session.test(starts[0].thread_id??'')||starts[0].thread_id===implementationSession) {
     throw Error('Independent native session was not observed');
   }
-  if(events.some(e=>['turn.failed','error'].includes(e.type))) throw Error('Verifier execution failed');
+  if(events.some(e=>['turn.failed','error'].includes(e.type))) throw unavailableVerifierModel(events)??Error('Verifier execution failed');
   const turns=events.filter(e=>e.type==='turn.completed');
   if(turns.length!==1) throw Error('One completed native review turn is required');
   const finals=events.filter(e=>e.type==='item.completed'&&e.item?.type==='agent_message');
@@ -298,7 +317,7 @@ export async function executeVerifier({claim,cwd,schema,codex='codex',git='git',
       if (['thread.started','turn.completed','turn.failed','error'].includes(event.type)) events.push(event);
       else if (event.type==='item.completed' && event.item?.type==='agent_message') lastMessage=event;
     }
-    await completed;
+    await completed.catch(error=>{throw unavailableVerifierModel(events)??error;});
     if(reserveController.signal.aborted||(admittedScratch&&!await admittedScratch.stillSafe()))
       throw Error('Verifier scratch reserve was lost during review');
     if (pin(git,cwd,claim)!==tree) throw Error('Candidate changed during read-only verification');
@@ -508,7 +527,8 @@ export async function runVerifierCycle({store,transport,resolveWorkspace,execute
     } catch (error) {
       await flush();
       if (workerId && error.verifierStopped) {
-        const reason=verifierFailureClass(error)==='storage_reserve_lost'?'storage_reserve_lost':null;
+        const classified=verifierFailureClass(error);
+        const reason=['storage_reserve_lost','model_unavailable'].includes(classified)?classified:null;
         await save({...record,phase:'interrupt',...(reason?{interrupt_reason:reason}:{})});
       } else throw error;
     } finally {
@@ -532,13 +552,13 @@ export async function runVerifierCycle({store,transport,resolveWorkspace,execute
     }
   }
   if(record.phase==='interrupt') {
-    const reason=record.interrupt_reason==='storage_reserve_lost'?'storage_reserve_lost':'execution_stopped';
+    const reason=['storage_reserve_lost','model_unavailable'].includes(record.interrupt_reason)?record.interrupt_reason:'execution_stopped';
     const interruption=await durableMutation({op:'interrupt',...claimIdentity(),reason});
     if(!interruption)return {status:'receipt_deferred',claim_id:record.claim.id};
     if (!interruption.accepted && !interruption.expired) throw Error('Verifier interruption receipt not observed');
     const claim_id=record.claim.id;
     await save({phase:'complete',receipt:record.receipt,review_id:claim_id});
-    return {status:'interrupted',claim_id,...(reason==='storage_reserve_lost'?{reason}:{})};
+    return {status:'interrupted',claim_id,...(reason!=='execution_stopped'?{reason}:{})};
   }
   if(record.phase==='report') {
     await flush();

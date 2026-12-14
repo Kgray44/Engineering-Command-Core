@@ -46,20 +46,26 @@ transfers an object, or creates/updates a ref. The receipt endpoint rechecks
 the current exact independent tree, active lease, owner hold and source-root
 policy before persisting only a bounded immutable summary.
 
-## What remains before live publication
+## Protected publication and repair
 
-The existing PR-first and same-PR generation paths still require named,
-separate, exact publication and file authority plus scoped native workers.
-Explicit owner manual holds are durable and revoke new automatic admission.
-The internal bootstrap supports independently scoped custody or completion
-review without fabricating a pass. To enable automatic delivery rather than
-qualification, connect a server-owned per-Task grant projection to existing scope
-checks at every claim, mutation and readback, preserve protected exact GitHub
-paths and unknown-write reconciliation, and independently qualify both delivery
-orders using the actual hosted Verifier/worker and a protected disposable
-candidate. Never use the qualification flag to substitute for those checks.
+The separate pool publication flag enables server-derived, candidate-specific
+authority behind trusted worker ingress. Qualification-only runs still cannot
+publish. The PR-first path seals the exact candidate and its permitted source
+inventory, opens one protected PR, and starts independent full verification of
+the published revision. A repair continues the same Task and updates that PR;
+its new head needs fresh independent review and required GitHub checks before a
+protected merge. Post-merge checks are recorded against the actual landed tree.
+The optional completion-first setting runs a small independent check before
+publication; it does not replace the later full review or CI.
 
-The local fixture covers one exact lease through separated full review, a
-synthetic protected PR, pending and passing CI, protected merge and exact
-landed-tree readback. It mocks GitHub transport and is not evidence of a real
-hosted handoff or merge.
+Never treat an unavailable Verifier model as a candidate defect. The worker
+records a stable configuration blocker, without saving raw provider text or
+launching the same model in a repair attempt. Fix the provider selection and
+verify the exact candidate before advancing delivery.
+
+Fixture tests prove the individual state transitions and protection checks with
+simulated GitHub transport. Before enabling a live repository, qualify the
+actual hosted worker and dedicated Verifier on a protected disposable candidate:
+one PR, a real rejection and bounded same-PR continuation, fresh review and CI
+on the repaired head, protected merge, and exact landed receipts. Local provider
+tests alone do not satisfy this qualification.

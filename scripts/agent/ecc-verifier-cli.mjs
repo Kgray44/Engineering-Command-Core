@@ -185,7 +185,7 @@ export async function runOnce(env=process.env) {
       },
     });
     const cleanup=await runCleanup(result.status,Boolean(releaseCustody));
-    return {status:result.status,review_id:result.review?.id??result.claim_id??null,...(result.reason==='storage_reserve_lost'?{reason:result.reason}:{}),...(cleanup?{cleanup}:{})};
+    return {status:result.status,review_id:result.review?.id??result.claim_id??null,...(['storage_reserve_lost','model_unavailable'].includes(result.reason)?{reason:result.reason}:{}),...(cleanup?{cleanup}:{})};
   } finally {
     await releaseWorkspace().catch(()=>{});
     await lock.close();
