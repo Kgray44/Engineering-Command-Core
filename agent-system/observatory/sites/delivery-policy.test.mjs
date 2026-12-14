@@ -373,3 +373,24 @@ test('the owner can save an automatic delivery limit from one to ten; old client
     settings:{auto_ci:false,auto_pr:true,auto_merge:true}})).body.settings.automatic_delivery_limit,3);
   assert.equal((await run({op:'delivery_policy'},{repository:'Kgray44/treasurehuntSoT'})).body.settings.automatic_delivery_limit,10);
 });
+test('opt-in automatic lease readiness distinguishes a waiting candidate and an explicit owner hold from the old allowlist',async t=>{
+  const {sqlite,DB:db}=openPartition(':memory:');t.after(()=>sqlite.close());applyMigrations(sqlite);
+  const owner='owner', namespace='live', repository='Kgray44/treasurehuntSoT';
+  const now=Date.now(),taskId='task_'+crypto.randomUUID();
+  const access={automatic_delivery_enabled:true,automatic_delivery_lease_qualification:true,automatic_verifier_bootstrap_enabled:true,
+    automatic_delivery_pool_publication_enabled:true,automatic_pool_lane_ruleset_id:42,
+    automatic_delivery_lease_source_roots:['src/app/'],automatic_delivery_since:new Date(now-1000).toISOString(),
+    automatic_delivery_tasks:[],publish_enabled:true,transfer_enabled:true};
+  const engine={state:'verifying',event:{operation_id:crypto.randomUUID()},attempts:[{id:'attempt_'+crypto.randomUUID(),
+    executor:'codex',branch:'codex/aads-task-'+taskId.slice(5),state:'verifying',revision:'b'.repeat(40),
+    candidate_revision:'a'.repeat(40),spec_version:1,finished_at:new Date(now-100).toISOString()}]};
+  sqlite.prepare('INSERT INTO proposals(owner_id,namespace,task_id,version,created_at,record,engine) VALUES(?,?,?,?,?,?,?)')
+    .run(owner,namespace,taskId,1,new Date(now-200).toISOString(),JSON.stringify({id:taskId,repository,owner_acceptance:'not_reviewed'}),JSON.stringify(engine));
+  const read=async(task_id)=> (await deliveryPolicy({db,owner,namespace,repository,access,worker:false,
+    body:{op:'delivery_policy',task_id},observeReadiness:true,now})).body.readiness.reason;
+  assert.equal(await read(),'automatic_pool_candidate_gates');
+  assert.equal(await read(taskId),'automatic_pool_waiting');
+  sqlite.prepare('INSERT INTO automatic_verifier_holds(owner_id,namespace,repository,task_id,marker_id,created_at) VALUES(?,?,?,?,?,?)')
+    .run(owner,namespace,repository,taskId,crypto.randomUUID(),now);
+  assert.equal(await read(taskId),'automatic_pool_manual_hold');
+});

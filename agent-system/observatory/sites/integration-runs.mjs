@@ -148,6 +148,7 @@ export function integrationAccess(env, owner, namespace) {
         generations_enabled:env.OBSERVATORY_DELIVERY_GENERATIONS_ENABLED==='true',
         automatic_delivery_lease_qualification:env.OBSERVATORY_AUTOMATIC_DELIVERY_LEASE_MODE==='qualify',
         automatic_delivery_pool_publication_enabled:env.OBSERVATORY_AUTOMATIC_DELIVERY_POOL_PUBLICATION_ENABLED==='true',
+        automatic_verifier_bootstrap_enabled:env.OBSERVATORY_AUTOMATIC_VERIFIER_BOOTSTRAP_ENABLED==='true',
         automatic_pool_lane_ruleset_id:typeof env.OBSERVATORY_AUTOMATIC_POOL_LANE_RULESET_ID==='string'&&
           /^[1-9][0-9]{0,12}$/u.test(env.OBSERVATORY_AUTOMATIC_POOL_LANE_RULESET_ID)?Number(env.OBSERVATORY_AUTOMATIC_POOL_LANE_RULESET_ID):undefined,
         landed_collection_enabled:env.ECC_LANDED_RECEIPT_COLLECTION_ENABLED==='true',
