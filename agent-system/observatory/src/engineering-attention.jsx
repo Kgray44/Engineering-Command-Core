@@ -75,13 +75,13 @@ export function EngineeringAttention({ tasks, attempts, github, dispatch, worker
   const githubConnection = settings?.connections?.github;
   const githubReadConfigured = githubConnection?.integration_read_credential_configured ?? githubConnection?.credential_configured;
   const connections = [
-    { id: 'worker', label: dispatch.label, href: '#settings/workers', at: dispatch.at },
+    { id: 'worker', label: dispatch.label, href: '#system/workers', at: dispatch.at },
     ...(worker?.last_error ? [{ id: 'worker-receipt', label: 'Last worker issue · ' + label(worker.last_error.state),
-      at: worker.last_error.at, href: '#settings/workers' }] : []),
+      at: worker.last_error.at, href: '#system/workers' }] : []),
     ...(github?.main?.status !== 'available' ? [{ id: 'github', label: github?.main?.reason ?? 'GitHub main is unverified',
-      href: '#settings/github' }] : []),
+      href: '#system/github' }] : []),
     ...(githubReadConfigured === false ? [{ id: 'github-read', label: 'Dedicated GitHub read credential is missing',
-      href: '#settings/github' }] : []),
+      href: '#system/github' }] : []),
     ...(runError ? [{ id: 'integration-error', label: 'Integration history is unavailable', href: '#merge' }] : []),
   ];
   const integrationRow = run => ({

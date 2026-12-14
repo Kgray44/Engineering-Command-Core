@@ -58,7 +58,7 @@ export function activityGroup(kind, row) {
   return kind === 'pulls' ? row.base_ref : (row.workflow || row.label);
 }
 
-export function searchActivity(kind, items, { query = '', state = '', group = '', oldest = false, trigger = '', review = 'any' } = {}) {
+export function searchActivity(kind, items, { query = '', state = '', group = '', oldest = false, sort = '', trigger = '', review = 'any' } = {}) {
   const terms = query.trim().toLowerCase().split(/\s+/).filter(Boolean);
   const selected = items.filter(item => {
     if (state && activityState(kind, item) !== state) return false;
@@ -70,8 +70,15 @@ export function searchActivity(kind, items, { query = '', state = '', group = ''
       item.run_number, ...(item.pull_requests ?? []).map(value => '#' + (value.number ?? value))].join(' ').toLowerCase();
     return terms.every(term => contents.includes(term));
   });
+  if(kind==='pulls'&&sort==='updated') {
+    const updated=item=>{
+      const updated=Date.parse(item.updated_at), created=Date.parse(item.created_at);
+      return Number.isFinite(updated)?updated:Number.isFinite(created)?created:-Infinity;
+    };
+    return newestActivity(kind, selected).sort((a,b)=>updated(b)-updated(a));
+  }
   const ordered = newestActivity(kind, selected);
-  return oldest ? ordered.reverse() : ordered;
+  return (kind==='pulls'&&sort ? sort==='oldest' : oldest) ? ordered.reverse() : ordered;
 }
 
 export function pullRepositoryTotals(group) {

@@ -8,24 +8,29 @@ import { BackButton } from './workspace-popups.jsx';
 import { downloadFile } from './download-file.mjs';
 import { IntelligenceSettings } from './intelligence-settings.jsx';
 import { Sparkles } from 'lucide-react';
+import { TaskProfileDeliverySettings } from './merge-workspace.jsx';
 import { RepositoryOnboarding } from './repository-onboarding.jsx';
 import './engineering-settings.css';
 
 const SpectralTiles = lazy(() => import('./components/spectral-tiles'));
 
 const categories = [
-  ['intelligence', 'Intelligence', 'AI assistance, connection, usage, and spending', Sparkles],
-  ['general', 'General', 'Landing page and display preferences', Settings],
-  ['projects', 'Projects', 'Default layout, sorting, and priority', Boxes],
-  ['github', 'GitHub', 'Repository binding, access, and request budget', Github],
-  ['workers', 'Codex & Workers', 'Worker heartbeat and execution slots', Activity],
-  ['scheduling', 'Scheduling', 'Capacity and prerequisite policy', CalendarClock],
-  ['integration', 'Integration', 'Pull request filters and protected actions', GitMerge],
-  ['connections', 'Connections', 'Service, GitHub, worker, and connector observations', Link2],
+  ['intelligence', 'Intelligence', 'AI assistance, privacy, models, and spending', Sparkles],
+  ['general', 'General', 'Landing page, display, and refresh preferences', Settings],
+  ['projects', 'Projects', 'Default layout, sorting, priority, and templates', Boxes],
+  ['workers', 'Codex & Workers', 'Execution slots for new Codex tasks', Activity],
+  ['scheduling', 'Scheduling', 'Default Task priority and attempt time limit', CalendarClock],
+  ['integration', 'Integration', 'Automatic delivery and pull request preferences', GitMerge],
+  ['notifications', 'Notifications', 'Choose what appears in Needs attention', Bell],
+];
+const systemCategories = [
+  ['connections', 'Connections', 'Service, worker, and connector checks', Link2],
+  ['github', 'GitHub', 'Repository credentials, status, and request budget', Github],
+  ['workers', 'Worker status', 'Codex heartbeat and current execution slots', Activity],
+  ['scheduling', 'Scheduler status', 'Ready, scheduled, and blocked Tasks', CalendarClock],
   ['onboarding', 'Repository onboarding', 'Check whether a GitHub repository is registered and ready', Github],
-  ['security', 'Security', 'Application access and settings audit', ShieldCheck],
-  ['data', 'Data & Backup', 'Database, schema checks, and recovery evidence', Database],
-  ['notifications', 'Notifications', 'Engineering attention and delivery availability', Bell],
+  ['security', 'Security and audit', 'Application access and settings history', ShieldCheck],
+  ['data', 'Data health', 'Database integrity, recovery evidence, and telemetry', Database],
 ];
 const date = value => value ? new Date(value).toLocaleString() : 'Unverified';
 const configured = value => value ? 'Configured' : 'Unconfigured';
@@ -52,8 +57,6 @@ function Diagnostics({ category, settings, github, dispatch, worker, execution, 
   const telemetryReceipt = (execution?.sources ?? []).map(source => source.received_at).filter(Boolean).sort().at(-1);
   const identities = [['Application', settings.application.name], ['Settings scope', 'Signed-in owner in this application']];
   const rows = {
-    general: identities,
-    projects: [['Project repository', settings.application.repository], ['Manual card order', 'Saved for the signed-in owner in this application']],
     github: [['Repository', settings.application.repository], ['Read credential', configured(settings.connections.github.credential_configured)],
       ['Dedicated integration read credential', configured(settings.connections.github.integration_read_credential_configured)],
       ['Authentication', github?.api?.authentication ?? 'Unverified'], ['Main revision', github?.main?.revision], ['Main observation', githubState + ' · ' + date(observed)],
@@ -61,11 +64,9 @@ function Diagnostics({ category, settings, github, dispatch, worker, execution, 
     workers: [['Executor credential', configured(settings.connections.codex.credential_configured)], ['Dispatch', codex],
       ['Last worker heartbeat', date(dispatch?.at)],
       ['Last worker issue', worker?.last_error ? worker.last_error.state.replaceAll('_', ' ') + ' · ' + date(worker.last_error.at) : 'None reported'],
-      ['Slots in use', worker?.active_slots], ['Maximum slots', settings.capacity]],
-    scheduling: [['Task registry', engineState], ['Execution ceiling', settings.capacity],
+      ['Slots in use', worker?.active_slots], ['Execution slots', worker?.total_slots ?? settings.capacity]],
+    scheduling: [['Task registry', engineState], ['Execution slots', worker?.total_slots ?? settings.capacity],
       ['Prerequisites', 'The Task Engine checks dependency, milestone, and worker eligibility before claim.']],
-    integration: [['Protected merge', settings.integration.merge_enabled ? 'Authorized' : 'Unavailable'], ['Publication', settings.integration.publish_enabled ? 'Authorized' : 'Unavailable'],
-      ['Source repair', settings.integration.repair_enabled ? 'Owner authorized' : 'Unavailable'], ['Approval', 'Binds to the reviewed source revision']],
     connections: [['Backend and database', 'Verified · ' + date(settings.database_verified_at)], ['Site source revision', settings.revision],
       ['GitHub main', githubState + ' · ' + date(observed)], ['GitHub Actions', (github?.ci?.status ?? 'unverified') + ' · ' + date(github?.ci?.observed_at)],
       ['Latest GitHub Actions issue', github?.ci?.reason ?? 'None reported'], ['GitHub request budget', github?.api?.remaining],
@@ -75,7 +76,6 @@ function Diagnostics({ category, settings, github, dispatch, worker, execution, 
     security: [...identities, ['Credential access', 'Deployment-managed bindings'], ['Write access', 'Authenticated owner and same-origin mutation routes']],
     data: [['Database partition', 'Verified · ' + date(settings.database_verified_at)], ['Settings schema', 'Workspace preferences and audit available'],
       ['Backup and recovery', 'Requires deployment-side verification']],
-    notifications: [['Attention Center', <a href="#activity">Open engineering activity</a>], ['External delivery', 'Unavailable from this Site']],
   };
   return <Facts rows={rows[category] ?? []}/>;
 }
@@ -133,7 +133,7 @@ function ConnectionChecks({ settings, headers }) {
         ['Last successful service probe', date(results.service?.passedAt)],
         ['Last service probe failure', results.service?.failure ? results.service.failure + ' · ' + date(results.service.failedAt) : 'None observed in this session'],
         ['Site MCP tool registry', connector?.discovery_here ? results.discovery?.latest ?? 'Awaiting probe' :
-          connector?.connector_origin ? <a href={connector.connector_origin + '/#settings/connections'}>Verify on the shared connector Site</a> : 'Unavailable from this Site'],
+          connector?.connector_origin ? <a href={connector.connector_origin + '/#system/connections'}>Verify on the shared connector Site</a> : 'Unavailable from this Site'],
         ...(connector?.discovery_here ? [
           ['Last successful discovery', date(results.discovery?.passedAt)],
           ['Last discovery failure', results.discovery?.failure ? results.discovery.failure + ' · ' + date(results.discovery.failedAt) : 'None observed in this session'],
@@ -212,7 +212,7 @@ function DataChecks({ headers, revision }) {
         result.scope.application_id + '-data-check.json',
       )}>Download data check receipt</button>}
     </div>}
-    {revision && <a href={'https://github.com/Kgray44/Engineering-Command-Core/blob/' + revision + '/docs/operations.md#troubleshooting-and-recovery'}>Backup and recovery runbook</a>}
+    {revision && <a href={'https://github.com/Kgray44/Engineering-Command-Core/blob/' + revision + '/docs/workspace-settings.md#data-checks-and-recovery'}>Backup and recovery runbook</a>}
   </section>;
 }
 
@@ -304,7 +304,7 @@ function CustomProjectTemplates({ templates, busy, onSave }) {
   </section>;
 }
 
-export function EngineeringSettings({ category, headers, settings, onSettings, sidebarPreference, github, dispatch, worker, execution, engine, demo, telemetryRecovery, Panel }) {
+export function EngineeringSettings({ category, headers, settings, onSettings, sidebarPreference, demo, Panel }) {
   const reduced = useReducedMotion();
   const tileLayout = useRef(null);
   const active = categories.find(([id]) => id === category);
@@ -372,21 +372,15 @@ export function EngineeringSettings({ category, headers, settings, onSettings, s
     <BackButton label="Back to all settings" href="#settings"/>
     <h2>{active[1]}</h2>
     {category === 'intelligence' && <IntelligenceSettings headers={headers} Panel={Panel}/>}
-    {category !== 'intelligence' && settings && <Diagnostics {...{ category, settings, github, dispatch, worker, execution }} engineState={engine.status}/>}
-    {category === 'github' && /^[0-9a-f]{40}$/.test(settings?.revision ?? '') &&
-      <a href={'https://github.com/Kgray44/Engineering-Command-Core/blob/' + settings.revision + '/docs/deployment.md#staging-github-read-credentials'}>
-        GitHub credential setup and troubleshooting
-      </a>}
-    {category === 'onboarding' && <RepositoryOnboarding/>}
-    {category === 'connections' && settings && <ConnectionChecks headers={headers} settings={settings}/>}
-    {category === 'scheduling' && settings && <SchedulerObservations engine={engine}/>}
-    {category === 'integration' && <p><a href="#merge?view=settings">Open Task delivery defaults</a></p>}
-    {category === 'data' && settings && <DataChecks headers={headers} revision={settings.revision}/>}
+    {category === 'integration' && !headers?.['x-observatory-verification'] && <TaskProfileDeliverySettings/>}
+    {category === 'workers' && <p><a href="#system/workers">See worker status</a></p>}
+    {category === 'scheduling' && <p><a href="#system/scheduling">See the scheduler queue</a></p>}
     {settings && fields.length > 0 && <form className="form settings-preferences" onSubmit={event => { event.preventDefault(); if (dirty) update('save'); }}>
       {fields.map(([key, field]) => <label key={key}>{field.label}
         <select value={draft[key] ?? currentValue(key)} onChange={event => setDraft({ ...draft, [key]: event.target.value })}>
           {Object.entries(field.choices).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
         </select>
+        {field.description&&<small>{field.description}</small>}
       </label>)}
       <div className="integration-actions">
         <button className="primary-button" disabled={busy || !dirty}>Save changes</button>
@@ -401,17 +395,37 @@ export function EngineeringSettings({ category, headers, settings, onSettings, s
     </form>}
     {category === 'projects' && settings && <CustomProjectTemplates templates={saved.values.project_templates ?? []}
       busy={busy} onSave={templates => update('save', templates)}/>}
-    {category === 'data' && telemetryRecovery}
-    {category === 'security' && settings && <details><summary>Settings audit</summary>
-      {settings.audit.length ? <ol>{settings.audit.map(entry => <li key={entry.version}>Revision {entry.version} · {date(entry.updated_at)}</li>)}</ol>
-        : <p>No workspace preference changes recorded.</p>}
-    </details>}
-    <div className="integration-actions">
-      {category !== 'intelligence' && <button type="button" className="quiet-button" disabled={busy} onClick={refresh}>{settings ? 'Refresh settings' : 'Load settings'}</button>}
-      {category === 'connections' && <>
-        <a href="/previous-workspace#activity">Open activity</a><a href="#settings/github">Troubleshoot GitHub</a><a href="#settings/workers">Troubleshoot workers</a>
-      </>}
-    </div>
-    <p role="status">{message || (!settings ? 'Waiting for the settings service.' : '')}</p>
+    {category !== 'intelligence' && <button type="button" className="quiet-button" disabled={busy}
+      onClick={refresh}>{settings ? 'Refresh settings' : 'Load settings'}</button>}
+    <p role="status">{message || (!settings && category!=='intelligence' ? 'Waiting for the settings service.' : '')}</p>
   </motion.section>;
+}
+
+export function EngineeringSystemStatus({ category, headers, settings, github, dispatch, worker, execution, engine, demo, telemetryRecovery }) {
+  const active=systemCategories.find(([id])=>id===category);
+  if(demo)return <p className="notice">Open Live mode to see system status.</p>;
+  if(!active)return <div className="settings-grid" aria-label="System status sections">
+    {systemCategories.map(([id,title,description,Icon])=><a href={'#system/'+id} className="settings-card" key={id}>
+      <div className="settings-card-label"><Icon size={24} aria-hidden="true"/><h2>{title}</h2><p>{description}</p></div>
+    </a>)}
+  </div>;
+  return <section className="panel settings-detail" key={category}>
+    <BackButton label="Back to system status" href="#system"/>
+    <h2>{active[1]}</h2>
+    {category==='onboarding' ? <RepositoryOnboarding/> : !settings ?
+      <p role="status">Waiting for the system status service.</p> : <>
+      <Diagnostics {...{ category,settings,github,dispatch,worker,execution }} engineState={engine.status}/>
+      {category==='github' && /^[0-9a-f]{40}$/.test(settings.revision??'') &&
+        <a href={'https://github.com/Kgray44/Engineering-Command-Core/blob/' + settings.revision + '/docs/workspace-settings.md#github-connection-troubleshooting'}>
+          GitHub credential setup and troubleshooting
+        </a>}
+      {category==='connections'&&<ConnectionChecks headers={headers} settings={settings}/>}
+      {category==='scheduling'&&<SchedulerObservations engine={engine}/>}
+      {category==='data'&&<><DataChecks headers={headers} revision={settings.revision}/>{telemetryRecovery}</>}
+      {category==='security'&&<details><summary>Settings audit</summary>
+        {settings.audit.length ? <ol>{settings.audit.map(entry=><li key={entry.version}>Revision {entry.version}: {date(entry.updated_at)}</li>)}</ol>
+          : <p>No workspace preference changes recorded.</p>}
+      </details>}
+    </>}
+  </section>;
 }

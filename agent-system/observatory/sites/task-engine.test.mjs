@@ -1719,3 +1719,123 @@ test('a confirmed Cloud pre-dispatch failure remains retryable',async t=>{
   assert.equal((await report({cloud_outcome:'not_submitted'})).status,200);
   assert.equal((await command(await get(task),'retry',{changed_assumption:'Approved base restored'})).status,200);
 });
+
+test('the native worker starts a fifth real App Server process using authenticated execution-slot readback', {timeout:45_000}, async t=>{
+  const {applyMigrations,openPartition}=await import('./sqlite-runtime.mjs');
+  const {startStage}=await import('./staging-fixture.mjs');
+  const {randomUUID}=await import('node:crypto');
+  const {fileURLToPath}=await import('node:url');
+  const root=await realpath(await mkdtemp(join(tmpdir(),'ecc-slots-native-')));
+  const workRoot=join(root,'workspaces'), source=join(root,'source');
+  await mkdir(workRoot);await mkdir(source);
+  const shell=promisify(execFile);
+  const git=(cwd,...args)=>shell('git',args,{cwd,windowsHide:true}).then(r=>r.stdout.trim());
+  await git(source,'init','-b','main');
+  await git(source,'-c','user.email=fixture@example.test','-c','user.name=Fixture','-c','commit.gpgsign=false',
+    'commit','--allow-empty','-m','Synthetic capacity probe');
+  const revision=await git(source,'rev-parse','HEAD');
+  const applicationId='aetherwake', applicationRepository='Kgray44/Aetherwake';
+  const partition=openPartition(':memory:');
+  applyMigrations(partition.sqlite);
+  partition.sqlite.prepare('INSERT INTO application_partition VALUES(1,?,?,?)').run(applicationId,applicationRepository,'engineering');
+  const stage=await startStage(partition,{revision,applicationId,applicationRepository,verifierKey:'v'.repeat(64)});
+  let processHandle,closed;
+  t.after(async()=>{
+    if(processHandle?.connected) processHandle.send('stop');
+    if(closed) {
+      const stopped=await Promise.race([closed.then(()=>true),sleep(5500,undefined,{ref:false}).then(()=>false)]);
+      if(!stopped){processHandle.kill('SIGKILL');await closed;}
+    }
+    await stage.close();
+    partition.sqlite.close();
+    // Fixture owns this exact mkdtemp directory.
+    await rm(root,{recursive:true,force:true});
+  });
+  const setup=await stage.run('/api/settings',{op:'save',expected_version:0,values:{execution_slots:'5'}});
+  assert.equal(setup.status,200,JSON.stringify(setup.body));
+  const endpoint='/api/task-engine/v1', workspaces={}, ids=[];
+  for(let i=0;i<6;i++) {
+    const record=await stage.run(endpoint,{op:'register',operation_id:randomUUID(),fields:fields('Native slot '+(i+1))});
+    assert.equal(record.status,201,JSON.stringify(record.body));
+    const id=record.body.task.id;
+    ids.push(id);
+    const approved=await stage.run(endpoint,{op:'command',operation_id:randomUUID(),task_id:id,
+      expected_version:record.body.version,action:{type:'admit',executor:'codex'}});
+    assert.equal(approved.status,200,JSON.stringify(approved.body));
+    const checkout=join(workRoot,id);
+    await git(root,'clone','--quiet',source,checkout);
+    await git(checkout,'remote','set-url','origin','https://github.com/'+applicationRepository+'.git');
+    await git(checkout,'switch','-c','codex/aads-task-'+id.slice(5));
+    workspaces[id]=checkout;
+  }
+  const provider=join(root,'provider.mjs'), bootstrap=join(root,'bootstrap.mjs'), config=join(root,'config.json');
+  const starts=join(root,'started.jsonl');
+  // This fake emits normal App Server wire responses and holds every turn open.
+  // The real worker executable, claim transport, Git checks, storage subprocess,
+  // and five separate application-server child processes are exercised.
+  await writeFile(provider,`
+    import {appendFileSync} from 'node:fs';
+    import {createInterface} from 'node:readline';
+    import {randomUUID} from 'node:crypto';
+    const thread=randomUUID(), turn=randomUUID();
+    const timeout=setTimeout(()=>process.exit(0),30000);
+    const lines=createInterface({input:process.stdin});
+    lines.on('close',()=>clearTimeout(timeout));
+    for await(const line of lines) {
+      const event=JSON.parse(line);
+      if(event.id===undefined)continue;
+      let result={};
+      if(event.method==='thread/start') result={thread:{id:thread},cwd:process.cwd(),
+        sandbox:{type:'workspaceWrite',networkAccess:false,writableRoots:[process.cwd()]}};
+      if(event.method==='turn/start') {
+        appendFileSync(${JSON.stringify(starts)},JSON.stringify({pid:process.pid,thread})+'\\n');
+        result={turn:{id:turn,status:'inProgress'}};
+      }
+      process.stdout.write(JSON.stringify({id:event.id,result})+'\\n');
+    }
+  `);
+  await writeFile(bootstrap,`
+    import process from 'node:process';
+    import childProcess from 'node:child_process';
+    import {syncBuiltinESMExports} from 'node:module';
+    const spawn=childProcess.spawn;
+    childProcess.spawn=(file,args,options)=>file===process.execPath&&args[0]==='app-server'
+      ? spawn(file,[${JSON.stringify(provider)}],options) : spawn(file,args,options);
+    syncBuiltinESMExports();
+    const fetcher=globalThis.fetch;
+    globalThis.fetch=(url,options)=>{
+      if(url.origin!=='https://ecc-fixture.invalid'||url.pathname!=='/worker/mcp') throw Error('Unexpected outbound request');
+      return fetcher(${JSON.stringify(stage.origin)}+url.pathname,{...options,
+        headers:{...options.headers,'x-fixture-ingress':${JSON.stringify(stage.proof)}}});
+    };
+    process.on('message', message=>{if(message==='stop'){process.emit('SIGINT');process.disconnect();}});
+  `);
+  await writeFile(config,JSON.stringify({repository:applicationRepository,application_id:applicationId,
+    connector_namespace:'engineering_command_core_stage',worker_mcp_url:'https://ecc-fixture.invalid/worker/mcp',
+    worker_id:randomUUID(),codex_bin:process.execPath,workspace_root:workRoot,
+    workspaces,storage_check:[process.execPath,'-e','process.exit(0)'],executor_transport:'app_server'}));
+  const bin=fileURLToPath(new URL('../../../scripts/agent/observatory-task-worker.mjs',import.meta.url));
+  processHandle=spawn(process.execPath,['--import',pathToFileURL(bootstrap).href,bin,config],{
+    cwd:root,stdio:['ignore','ignore','pipe','ipc'],windowsHide:true,
+    env:{...process.env,AADS_TASK_WORKER_KEY:'w'.repeat(64),COMMAND_CORE_SITE_SERVICE_TOKEN:'synthetic-transport-only'},
+  });
+  let errors='';
+  processHandle.stderr.on('data',chunk=>{errors=(errors+chunk).slice(-2000);});
+  closed=once(processHandle,'close');
+  const guard=AbortSignal.timeout(19000);
+  const providerStarts=()=>existsSync(starts)?readFileSync(starts,'utf-8').trim().split('\n').filter(Boolean).map(JSON.parse):[];
+  try {
+    while(providerStarts().length<5) {
+      if(processHandle.exitCode!==null)throw Error('Worker exited before opening five fixtures');
+      await sleep(100,undefined,{signal:guard});
+    }
+  } catch(error) {throw Error('Native worker did not open five fixture processes: '+errors,{cause:error});}
+  const seen=providerStarts();
+  assert.equal(seen.length,5);
+  assert.equal(new Set(seen.map(item=>item.pid)).size,5);
+  assert.equal(new Set(seen.map(item=>item.thread)).size,5);
+  const live=await stage.run(endpoint,{op:'list'});
+  assert.equal(live.body.worker_dispatch.active_slots,5);
+  assert.equal(live.body.worker_dispatch.total_slots,5);
+  assert.equal(live.body.tasks.filter(row=>row.task.state==='running').length,5);
+});

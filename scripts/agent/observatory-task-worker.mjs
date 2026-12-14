@@ -8,7 +8,7 @@ import { performance } from 'node:perf_hooks';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { aetherwakeRepository, applicationId, repositoryName } from '../../agent-system/observatory/sites/application-config.mjs';
-import { taskExecutionCapacity } from '../../agent-system/observatory/task-execution-capacity.mjs';
+import { taskExecutionCapacity, executionCapacityFromPulse } from '../../agent-system/observatory/task-execution-capacity.mjs';
 import { taskDigest, writeSnapshot } from './context.mjs';
 import { createClaimTelemetryHooks, processHasExited, readInterruptedClaim, retainActiveClaim, reconcileAbandonedClaim } from './claim-telemetry.mjs';
 import { observeCodexStream } from './provider-events.mjs';
@@ -1608,6 +1608,7 @@ async function main(configPath) {
   }
   const managedConnection = { repository, call: args => delivery.call(args, name + '.sync_task_telemetry') };
   let nextPulse = 0;
+  let executionSlots = taskExecutionCapacity;
   let lastWorkerState;
   let pulseRequest;
   function pulse(state) {
@@ -1618,7 +1619,9 @@ async function main(configPath) {
       request: { op:'worker_pulse', worker_id:workerId, worker_state:state,
         conversation_continuation:appServer,supports_delivery_generations:appServer, ...(scope ? { task_ids:scope } : {}) },
       worker_key:credential, ...(verification ? { verification } : {}),
-    },tool).catch(() => { /* An unavailable observation must not block claims or leases. */ })
+    },tool).then(reply => {
+      executionSlots=executionCapacityFromPulse(reply);
+    }).catch(() => { /* Keep the last valid limit; the server still fences every claim. */ })
       .finally(() => { pulseRequest = undefined; });
   }
   let recoveryCursor = 0;
@@ -1667,7 +1670,7 @@ async function main(configPath) {
   }});
   try {
     while (!signal.aborted) {
-      if (active.size < taskExecutionCapacity) {
+      if (active.size < executionSlots) {
         try {
           await admitStorage();
           if (await workIntegration().catch(() => {
@@ -1716,7 +1719,7 @@ async function main(configPath) {
                 console.error('Attempt reporting failed. The Task lease will require reconciliation.');
               }).finally(() => active.delete(job));
             active.add(job);
-            pulse(active.size === taskExecutionCapacity ? 'busy' : 'available');
+            pulse(active.size >= executionSlots ? 'busy' : 'available');
             continue;
           }
           pulse(result.dispatch_state === 'busy' ? 'busy' : 'available');
