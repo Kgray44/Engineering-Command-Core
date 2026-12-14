@@ -111,3 +111,37 @@ test('sends typed Local overrides and records the provider-confirmed settings on
     assert.equal(requests.filter(x=>x.method==='turn/start').length,0);
   } finally { connector.close(); }
 });
+
+test('modern implementation thread requires the named network-off workspace-only profile before starting a turn',async()=>{
+  const workspace=resolve('ecc-modern-isolated-checkout');
+  const child=Object.assign(new EventEmitter(),{stdin:new PassThrough(),stdout:new PassThrough(),kill(){}});
+  const requests=[];
+  const effective={cwd:workspace,thread:{id:'modern-workspace-thread',ephemeral:false},
+    approvalPolicy:'never',runtimeWorkspaceRoots:[workspace],activePermissionProfile:{id:'ecc_workspace_only'},
+    sandbox:{type:'workspaceWrite',networkAccess:false,writableRoots:[],excludeTmpdirEnvVar:true,excludeSlashTmp:true}};
+  child.stdin.on('data',chunk=>{
+    const req=JSON.parse(chunk);if(req.id===undefined)return;requests.push(req);
+    child.stdout.write(JSON.stringify({id:req.id,result:['thread/start','thread/resume'].includes(req.method)?effective:{}})+'\n');
+  });
+  let args;
+  const connector=openObservatoryConnector({cwd:workspace,strictWorkspaceProfile:true,spawnProcess:(_binary,a)=>{args=a;return child;}});
+  const run=resumeSessionId=>connector.runWorkspaceTurn({cwd:workspace,prompt:'Smoke test',resumeSessionId,
+    onSession:()=>{throw Error('At model turn boundary');},signal:new AbortController().signal});
+  try{
+    assert.ok(args.includes('default_permissions=":read-only"'));
+    assert.ok(args.includes('permissions.ecc_workspace_only.network.enabled=false'));
+    await assert.rejects(run(),/At model turn boundary/);
+    await assert.rejects(run('modern-workspace-thread'),/At model turn boundary/);
+    for(const req of requests.filter(r=>['thread/start','thread/resume'].includes(r.method))){
+      assert.equal(req.params.permissions,'ecc_workspace_only');
+      assert.equal(req.params.sandbox,undefined);
+      assert.equal(req.params.approvalPolicy,'never');
+    }
+    effective.sandbox.excludeTmpdirEnvVar=false;
+    await assert.rejects(run(),{code:'codex_workspace_policy_unconfirmed'});
+    effective.sandbox.excludeTmpdirEnvVar=true;
+    effective.runtimeWorkspaceRoots=[resolve('unrelated-workspace')];
+    await assert.rejects(run(),{code:'codex_workspace_policy_unconfirmed'});
+    assert.equal(requests.filter(r=>r.method==='turn/start').length,0);
+  }finally{connector.close();}
+});

@@ -14,6 +14,14 @@ const localOnlyFlags = ['--disable','apps','--disable','plugins','--disable','re
 const localMcpName = /^[A-Za-z0-9_-]{1,64}$/;
 const runFile = promisify(execFile);
 
+const workspacePermissionProfile='ecc_workspace_only';
+const strictWorkspaceFlags=['-c','default_permissions=":read-only"',
+  '-c',`permissions.${workspacePermissionProfile}.filesystem.:root="read"`,
+  '-c',`permissions.${workspacePermissionProfile}.filesystem.:workspace_roots="write"`,
+  '-c',`permissions.${workspacePermissionProfile}.network.enabled=false`];
+const legacyWorkspaceFlags=['-c','sandbox_workspace_write.network_access=false','-c','sandbox_workspace_write.writable_roots=[]',
+  '-c','sandbox_workspace_write.exclude_tmpdir_env_var=true','-c','sandbox_workspace_write.exclude_slash_tmp=true'];
+
 const disconnected = () => Object.assign(Error('Codex connector is unavailable'), {code:'connector_disconnected'});
 
 async function untilAborted(promise, signal) {
@@ -51,11 +59,11 @@ export async function openLocalRepairConnector({ cwd, executable, signal, spawnP
 }
 
 export function openObservatoryConnector({ signal, cwd = process.cwd(), tool = telemetryTool, executable = 'codex',
-  spawnProcess = spawn, localOnly = false, disabledMcpServers = [], projectId } = {}) {
+  spawnProcess = spawn, localOnly = false, disabledMcpServers = [], projectId, strictWorkspaceProfile = false } = {}) {
   const env = connectorEnvironment();
+  if(strictWorkspaceProfile)Object.assign(env,{TEMP:cwd,TMP:cwd,TMPDIR:cwd});
   const child = spawnProcess(executable, ['app-server','--listen','stdio://',
-    '-c','sandbox_workspace_write.network_access=false','-c','sandbox_workspace_write.writable_roots=[]',
-    '-c','sandbox_workspace_write.exclude_tmpdir_env_var=true','-c','sandbox_workspace_write.exclude_slash_tmp=true',
+    ...(strictWorkspaceProfile?strictWorkspaceFlags:legacyWorkspaceFlags),
     ...(localOnly ? [...localOnlyFlags,...disabledMcpServers.flatMap(name=>{
       if (typeof name!=='string'||!localMcpName.test(name)) throw Error('Invalid local MCP server name');
       return ['-c','mcp_servers.'+name+'.enabled=false'];
@@ -124,7 +132,7 @@ export function openObservatoryConnector({ signal, cwd = process.cwd(), tool = t
     });
   }
   const initialized = (async () => {
-    await rpc('initialize', { clientInfo: { name: 'aads_telemetry', title: 'AADS Telemetry', version: '1.0.0' }, ...(projectId ? {capabilities:{experimentalApi:true}} : {}) }, startupTimeoutMs);
+    await rpc('initialize', { clientInfo: { name: 'aads_telemetry', title: 'AADS Telemetry', version: '1.0.0' }, ...(projectId||strictWorkspaceProfile ? {capabilities:{experimentalApi:true}} : {}) }, startupTimeoutMs);
     send({ method: 'initialized' });
   })();
   initialized.catch(() => {});
@@ -171,14 +179,20 @@ export function openObservatoryConnector({ signal, cwd = process.cwd(), tool = t
     runSignal.throwIfAborted();
     await initialized;
     if(model)await checkCodexOptions(model,thinking,runSignal);
-    const settings={cwd:workspace,sandbox:'workspace-write',approvalPolicy:'never',
+    const settings={cwd:workspace,approvalPolicy:'never',
+      ...(strictWorkspaceProfile?{permissions:workspacePermissionProfile}:{sandbox:'workspace-write'}),
       ...(model?{model}:{}),...(thinking?{config:{model_reasoning_effort:thinking}}:{})};
     const started=await rpc(resumeSessionId?'thread/resume':'thread/start',
       resumeSessionId?{...settings,threadId:resumeSessionId}:{...settings,ephemeral:false,...(projectId?{projectId}:{})},startupTimeoutMs);
     const id=started?.thread?.id;
-    if (!identifier(id)||(resumeSessionId&&id!==resumeSessionId)||started.thread.ephemeral===true||started.sandbox?.type!=='workspaceWrite'||started.sandbox.networkAccess!==false||(started.cwd&&relative(workspace,started.cwd)!=='')||
-        !started.sandbox.writableRoots?.every(root=>relative(workspace,root)==='')) {
-      throw Error('App Server workspace policy was not confirmed');
+    const sameWorkspace=root=>typeof root==='string'&&relative(workspace,root)==='';
+    const sandbox=started?.sandbox, roots=started?.runtimeWorkspaceRoots;
+    if (!identifier(id)||(resumeSessionId&&id!==resumeSessionId)||started.thread.ephemeral===true||sandbox?.type!=='workspaceWrite'||
+        sandbox.networkAccess!==false||(started.cwd&&!sameWorkspace(started.cwd))||!sandbox.writableRoots?.every(sameWorkspace)||
+        (strictWorkspaceProfile&&(!sameWorkspace(started.cwd)||started.approvalPolicy!=='never'||
+          started.activePermissionProfile?.id!==workspacePermissionProfile||sandbox.excludeTmpdirEnvVar!==true||sandbox.excludeSlashTmp!==true||
+          !Array.isArray(roots)||roots.length!==1||!sameWorkspace(roots[0])))) {
+      throw settingsError('codex_workspace_policy_unconfirmed','App Server did not confirm the exact workspace policy');
     }
     if (localOnly) {
       const inventory = await rpc('mcpServerStatus/list', { threadId:id, limit:64 }, timeoutMs);

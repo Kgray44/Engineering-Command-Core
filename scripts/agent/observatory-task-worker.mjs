@@ -1312,6 +1312,7 @@ export async function runClaim({ claim, send, workspace, executable, signal, adm
       ['codex_catalog_unavailable','The Local Codex worker could not verify its model catalog. The selected override was not used.'],
       ['codex_settings_unsupported','This Local Codex worker does not offer the selected model or thinking level. No fallback was run.'],
       ['codex_settings_mismatch','Codex did not confirm the selected model or thinking level. No fallback was run.'],
+      ['codex_workspace_policy_unconfirmed','Codex did not confirm write access limited to the task checkout. No model turn ran.'],
     ]).get(error?.code);
     outcome = {ok:false, ...(modelFailure ? {modelFailure} : {}), ...(checkout ? {checkout, checkoutDuration:Math.round(performance.now()-provisioningStarted)} : {})};
   } finally {
@@ -1487,6 +1488,9 @@ async function main(configPath) {
   const scope = config.auto_provision?.task_ids ?? (author ? undefined : [...workspaces.keys()]);
   const appServer = config.executor_transport === 'app_server';
   const stagingModel = config.staging_codex_model;
+  const strictWorkspaceProfile=config.app_server_workspace_profile==='workspace-only';
+  if(config.app_server_workspace_profile!==undefined&&(!appServer||!strictWorkspaceProfile||!config.worker_mcp_url))
+    throw Error('Named workspace policy requires a private staged App Server worker');
   const stagingProjectId = config.staging_codex_project_id;
   if (stagingProjectId !== undefined && (!config.worker_mcp_url || !appServer ||
       config.staging_claim_mode!=='owner_admitted' || !validCodexProjectId(stagingProjectId))) {
@@ -1698,7 +1702,7 @@ async function main(configPath) {
                   execute:async options=>{
                     // The persistent conversation belongs to this attempt process.
                     // Release its Desktop session when the turn exits.
-                    const executor=openObservatoryConnector({cwd:options.cwd,executable:config.codex_bin,projectId:stagingProjectId,
+                    const executor=openObservatoryConnector({cwd:options.cwd,executable:config.codex_bin,projectId:stagingProjectId,strictWorkspaceProfile,
                       ...(stagingModel ? { spawnProcess: (file, args, settings) =>
                         spawn(file, [...args, '-c', 'model=' + JSON.stringify(stagingModel)], settings) } : {}) });
                     try {
